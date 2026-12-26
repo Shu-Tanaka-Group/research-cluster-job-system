@@ -33,7 +33,13 @@ git diff <old-tag>...<new-tag> -- k8s/base/configmap-cjob-config.yaml
 
 ## Step 2: イメージのビルドと push
 
-サーバーコンポーネント（Python）に変更がある場合に実行する。変更の有無は `git diff <old-tag>...<new-tag> -- server/src/` で確認できる。
+サーバーコンポーネント（Python）に変更がある場合に実行する。変更の有無は次のコマンドで確認する。
+
+```bash
+git diff <old-tag>...<new-tag> -- server/src/ server/pyproject.toml server/uv.lock 'server/Dockerfile.*'
+```
+
+`server/pyproject.toml` と `server/uv.lock` は、cjob 自身の `version` がリリースのたびに変わる。それ以外の差分は依存パッケージの変更であり、`server/src/` に変更がなくても全コンポーネントのビルドが必要になる（[build.md](build.md) 参照）。
 
 ```bash
 read -r VERSION < VERSION
