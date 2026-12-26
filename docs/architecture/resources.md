@@ -114,12 +114,17 @@ per-node bin-packing プレチェックの詳細は [dispatcher.md](dispatcher.m
 
 | 設定 | 設定箇所 | 値 | 管理主体 | 適用単位 | 説明 |
 |---|---|---|---|---|---|
-| `FAIR_SHARE_WINDOW_DAYS` | ConfigMap | 7 | Dispatcher / Submit API | 全体 | DRF の消費量集計に使用するスライディングウィンドウの日数。Dispatcher が直近 N 日分の日別消費量を合計して dominant share を計算する。Submit API は `GET /v1/usage`（`cjob usage`）で返す日数として使用する |
-| `USAGE_RETENTION_DAYS` | ConfigMap | 7 | Dispatcher | 全体 | `namespace_daily_usage` の保持日数。DRF 以外の用途で消費量データを参照する場合に、`FAIR_SHARE_WINDOW_DAYS` より長い期間を設定できる。`FAIR_SHARE_WINDOW_DAYS` 以上に設定する（下記の制約を参照） |
+| `FAIR_SHARE_WINDOW_DAYS` | ConfigMap | 7 | Dispatcher / Submit API | 全体 | DRF の消費量集計に使用するスライディングウィンドウの日数。Dispatcher が直近 N 日分の日別消費量を合計して dominant share を計算する。Submit API は `GET /v1/usage`（`cjob usage`）で返す日数として使用する。1 以上に設定する（下記の制約を参照） |
+| `USAGE_RETENTION_DAYS` | ConfigMap | 7 | Dispatcher | 全体 | `namespace_daily_usage` の保持日数。DRF 以外の用途で消費量データを参照する場合に、`FAIR_SHARE_WINDOW_DAYS` より長い期間を設定できる。`FAIR_SHARE_WINDOW_DAYS` 以上かつ 1 以上に設定する（下記の制約を参照） |
 
-**制約:** `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` が必須である（等号可）。これを破ると、DRF ウィンドウ内のデータが集計より先に削除される。その結果、DRF のスコアと `cjob usage` / `cjobctl usage list` の集計値が、警告なしに過小評価される。
+**制約:** 次の 2 つを満たす必要がある。破っても警告は出ない。
 
-この制約は `cjobctl config set` が検証する（[cjobctl.md](cjobctl.md) §5.5 参照）。サーバの起動時には検証しないため、ConfigMap を `cjobctl` を経由せず `kubectl` で直接変更した場合は検出されない点に注意する。
+- **`USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS`（等号可）**: 破ると、DRF ウィンドウ内のデータが集計より先に削除される。その結果、DRF のスコアと `cjob usage` / `cjobctl usage list` の集計値が過小評価される
+- **両キーとも 1 以上**: 0 以下の値に有効な用途はない。破ると次の動作になる
+  - `USAGE_RETENTION_DAYS` が 0 以下: Dispatcher が dispatch 候補を取得するたびに、当日分を含む消費量が削除される。削除された消費量は復元できない
+  - `FAIR_SHARE_WINDOW_DAYS` が 0 以下: 当日分も集計対象から外れる。DRF のスコアに過去の消費量が反映されず、`cjob usage` と `cjobctl usage list` のウィンドウ集計も空になる
+
+これらの制約は `cjobctl config set` が検証する（[cjobctl.md](cjobctl.md) §5.5 参照）。サーバの起動時には検証しないため、ConfigMap を `cjobctl` を経由せず `kubectl` で直接変更した場合は検出されない点に注意する。
 
 DRF 正規化に使用するクラスタ全体のリソース容量は、`node_resources` テーブル（[database.md](database.md) §6）から `SUM()` で動的に取得する。従来の `CLUSTER_TOTAL_CPU_MILLICORES` / `CLUSTER_TOTAL_MEMORY_MIB` / `CLUSTER_TOTAL_GPUS` は廃止された。`node_resources` の CPU・memory は DaemonSet Pod の request 分を差し引いた effective allocatable である（[watcher.md](watcher.md) §1.1 参照）。
 

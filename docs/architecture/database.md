@@ -216,7 +216,7 @@ GROUP BY u.namespace, u.flavor
 
 Dispatcher が `fetch_dispatchable_jobs()` を実行する直前に、保持期間外の古い行を削除する。保持期間は `USAGE_RETENTION_DAYS`（デフォルト 7）で制御する。DRF 計算ウィンドウ（`FAIR_SHARE_WINDOW_DAYS`）とは別のキーで設定するため、将来 DRF 以外の用途で消費量データを参照する場合に、より長い期間のデータを保持できる。
 
-`USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` が必須である（等号可）。破ると DRF ウィンドウ内のデータが先に削除され、スコアが過小評価される（[resources.md](resources.md) §2 参照）。
+`USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` が必須である（等号可）。破ると DRF ウィンドウ内のデータが先に削除され、スコアが過小評価される。また、両キーとも 1 以上でなければならない（[resources.md](resources.md) §2 参照）。
 
 ```sql
 DELETE FROM namespace_daily_usage

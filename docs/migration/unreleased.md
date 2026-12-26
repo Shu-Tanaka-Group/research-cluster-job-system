@@ -89,23 +89,37 @@ overlay で `cjob-config` を丸ごと定義し直している場合は、この
 
 `cjobctl config set` でこのキーを変更するには、`cjobctl` を新しいバージョンに更新する必要がある。
 
-## 消費量の保持日数が DRF ウィンドウ以上であることを確認する
+## 消費量の保持日数と DRF ウィンドウが制約を満たすことを確認する
 
-> 関連: issue #220
+> 関連: issue #220 / issue #247
 
-`USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` を必須の制約とし、`cjobctl config set` で検証するようになった（[resources.md](../architecture/resources.md) §2 参照）。検証は `config set` の実行時にのみ行われ、すでに制約を破っている設定は検出されないため、現在の値を確認する。
+`USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` と、両キーが 1 以上であることを必須の制約とし、`cjobctl config set` で検証するようになった（[resources.md](../architecture/resources.md) §2 参照）。検証は `config set` の実行時にのみ行われ、すでに制約を破っている設定は検出されないため、現在の値を確認する。
 
 ```bash
 cjobctl config show | grep -E 'USAGE_RETENTION_DAYS|FAIR_SHARE_WINDOW_DAYS'
 ```
 
-表示されないキーは、コード既定値の 7 とみなす。`USAGE_RETENTION_DAYS` が `FAIR_SHARE_WINDOW_DAYS` 以上であれば、作業は不要である。
+表示されないキーは、コード既定値の 7 とみなす。両方が 1 以上で、かつ `USAGE_RETENTION_DAYS` が `FAIR_SHARE_WINDOW_DAYS` 以上であれば、作業は不要である。
 
-下回っている場合は、`USAGE_RETENTION_DAYS` を `FAIR_SHARE_WINDOW_DAYS` 以上に変更し、Dispatcher を再起動する。overlay の `cjob-config` にも同じ値を反映し、`USAGE_RETENTION_DAYS` が定義されていなければ追記する。追記しないと、次回の `kubectl apply -k` で base の値（7）に戻る。
+満たしていない場合は、次の順に変更する。overlay の `cjob-config` にも同じ値を反映し、変更したキーが定義されていなければ追記する。追記しないと、次回の `kubectl apply -k` で base の値（7）に戻る。
 
-```bash
-cjobctl config set USAGE_RETENTION_DAYS <FAIR_SHARE_WINDOW_DAYS 以上の値>
-cjobctl system restart dispatcher
-```
+1. `USAGE_RETENTION_DAYS` が 1 未満、または `FAIR_SHARE_WINDOW_DAYS` を下回っている場合は、`USAGE_RETENTION_DAYS` を変更する。手順 2 も行う場合は、そこで設定する値以上にする
+
+   ```bash
+   cjobctl config set USAGE_RETENTION_DAYS <1 以上かつ FAIR_SHARE_WINDOW_DAYS 以上の値>
+   ```
+
+2. `FAIR_SHARE_WINDOW_DAYS` が 1 未満の場合は、`FAIR_SHARE_WINDOW_DAYS` を変更する
+
+   ```bash
+   cjobctl config set FAIR_SHARE_WINDOW_DAYS <1 以上かつ USAGE_RETENTION_DAYS 以下の値>
+   ```
+
+3. Dispatcher を再起動する。手順 2 を行った場合は、Submit API も再起動する
+
+   ```bash
+   cjobctl system restart dispatcher
+   cjobctl system restart submit-api   # 手順 2 を行った場合のみ
+   ```
 
 すでに削除された消費量は復元されない。DRF のスコアと `cjob usage` の値は、変更後に消費量が `FAIR_SHARE_WINDOW_DAYS` 日分蓄積されるまで、実際より小さくなる。
