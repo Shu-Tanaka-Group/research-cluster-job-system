@@ -140,7 +140,20 @@ cjob logs 3 --index 5
 cjob logs --follow 3 --index 5
 ```
 
-### 2.7 Cancelling a sweep
+### 2.7 When Some Tasks Fail
+
+Even if a task fails, the remaining tasks still run. Failed tasks are not retried. If at least one task has failed when all tasks have finished, the job status becomes `FAILED`.
+
+You can check the numbers of the failed tasks in `failed_indexes` of `cjob status`. Check the cause in the log for that number.
+
+```bash
+cjob status 3
+cjob logs 3 --index 5
+```
+
+If tasks are failing for a cause common to all of them, such as a bug in your program, you can stop the remaining tasks by cancelling the job as follows.
+
+### 2.8 Cancelling a sweep
 
 Cancelling a sweep job stops all in-progress tasks. It is not possible to cancel a specific task number only.
 

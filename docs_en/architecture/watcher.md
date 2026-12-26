@@ -377,7 +377,7 @@ If the state also transitions in the same cycle, both are combined into one `UPD
 Follows the K8s Job's `status.conditions` (same logic as regular jobs). The final status is determined at the point where a `Complete` or `Failed` condition appears.
 
 - When K8s returns `Complete`: **FAILED** if `failed_count > 0`, **SUCCEEDED** if `failed_count == 0`.
-- When K8s returns `Failed` (e.g. Pod exit code non-zero, startup failure): **FAILED**.
+- When K8s returns `Failed`: **FAILED**. For a sweep in which some tasks failed, K8s returns `Failed` (with the reason `FailedIndexes`) after all tasks have finished.
 
 Time limit excess is enforced by the Watcher rather than by K8s `activeDeadlineSeconds` (§3 Step 9). Sweep jobs are handled the same way as regular jobs: a single time limit applies to the whole Job, measured from `started_at` (the time the first Pod entered RUNNING).
 

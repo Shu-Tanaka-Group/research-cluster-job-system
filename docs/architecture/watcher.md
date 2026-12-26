@@ -375,7 +375,7 @@ WHERE namespace = :namespace
 K8s Job の `status.conditions` に従う（通常ジョブと同じロジック）。`Complete` または `Failed` の condition が出現した時点で最終ステータスを決定する。
 
 - K8s が `Complete` を返した場合: `failed_count > 0` なら **FAILED**、`failed_count == 0` なら **SUCCEEDED**
-- K8s が `Failed` を返した場合（Pod の exit code 非0・起動失敗等）: **FAILED**
+- K8s が `Failed` を返した場合: **FAILED**。一部のタスクが失敗した sweep では、K8s は全タスクの終了後に `Failed`（reason は `FailedIndexes`）を返す
 
 制限時間の超過は K8s の `activeDeadlineSeconds` ではなく Watcher が強制する（§3 ステップ 9）。sweep ジョブも通常ジョブと同じ扱いで、`started_at`（最初の Pod が RUNNING になった時刻）を起点に Job 全体へ 1 つの制限時間が適用される。
 

@@ -196,14 +196,18 @@ def build_k8s_job(job: Job, settings: Settings) -> k8s_client.V1Job:
     # Watcher が started_at 起点で強制する (watcher.md §3 ステップ 9)。
     job_spec_kwargs = {
         "ttl_seconds_after_finished": settings.TTL_SECONDS_AFTER_FINISHED,
-        "backoff_limit": 0,
         "template": k8s_client.V1PodTemplateSpec(spec=pod_spec),
     }
     if is_sweep:
+        # backoff_limit は設定しない。backoff_limit_per_index と併用しても Job
+        # 全体の失敗回数の上限として働き、0 では最初のタスクの失敗で残りの
+        # タスクが打ち切られる (dispatcher.md §3.2)。
         job_spec_kwargs["completion_mode"] = "Indexed"
         job_spec_kwargs["completions"] = job.completions
         job_spec_kwargs["parallelism"] = job.parallelism
         job_spec_kwargs["backoff_limit_per_index"] = 0
+    else:
+        job_spec_kwargs["backoff_limit"] = 0
 
     return k8s_client.V1Job(
         api_version="batch/v1",
