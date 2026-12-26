@@ -1,10 +1,12 @@
-"""Consistency between config.py, the Deployments and the base ConfigMap.
+"""Consistency between the code, the Deployments and the base ConfigMap.
 
 See docs/deployment.md section 6.2.
 """
 
+import importlib
 import logging
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -31,13 +33,17 @@ COMPONENTS = [
 ]
 
 
-def _env(component):
+def _container(component):
     manifest = (K8S_BASE / component / "deployment.yaml").read_text()
     deployment = next(
         doc for doc in yaml.safe_load_all(manifest) if doc["kind"] == "Deployment"
     )
     (container,) = deployment["spec"]["template"]["spec"]["containers"]
-    return container["env"]
+    return container
+
+
+def _env(component):
+    return _container(component)["env"]
 
 
 def _config_map_refs(component):
@@ -94,6 +100,36 @@ def test_code_defaults_match_base_config_map():
     assert {key: getattr(parsed, key) for key in data} == {
         key: Settings.model_fields[key].default for key in data
     }
+
+
+def _liveness_probe(component):
+    """Return (probe, file path, staleness threshold in seconds)."""
+    probe = _container(component)["livenessProbe"]
+    match = re.search(r"stat -c %Y (\S+)\) \)\) -lt (\d+)", probe["exec"]["command"][-1])
+    assert match is not None
+    return probe, match[1], int(match[2])
+
+
+@pytest.mark.parametrize("component", ["dispatcher", "watcher"])
+class TestLivenessProbe:
+    def test_probe_checks_the_file_the_main_loop_touches(self, component):
+        main = importlib.import_module(f"cjob.{component}.main")
+        _, path, _ = _liveness_probe(component)
+        assert path == str(main.LIVENESS_PATH)
+
+    def test_loop_interval_is_well_below_the_threshold(self, component):
+        _, _, threshold = _liveness_probe(component)
+        interval = int(_base_config_map()["DISPATCH_BUDGET_CHECK_INTERVAL_SEC"])
+        assert interval * 2 <= threshold
+
+
+def test_watcher_restarts_within_job_ttl():
+    # docs/architecture/watcher.md section 3
+    pod_restart_max = 120
+    probe, _, threshold = _liveness_probe("watcher")
+    detection_max = threshold + probe["periodSeconds"] * probe["failureThreshold"]
+    ttl = int(_base_config_map()["TTL_SECONDS_AFTER_FINISHED"])
+    assert ttl > detection_max + pod_restart_max
 
 
 class TestWarnMissingConfigKeys:

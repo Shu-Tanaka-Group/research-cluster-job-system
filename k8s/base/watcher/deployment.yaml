@@ -143,4 +143,7 @@ spec:
             exec:
               command: ["sh", "-c", "test $(( $(date +%s) - $(stat -c %Y /tmp/liveness) )) -lt 120"]
             initialDelaySeconds: 30
-            periodSeconds: 30
+            # Detection time (120 + 10 * 3) must leave room for a restart within
+            # the K8s Job TTL. See docs/architecture/watcher.md section 3.
+            periodSeconds: 10
+            failureThreshold: 3

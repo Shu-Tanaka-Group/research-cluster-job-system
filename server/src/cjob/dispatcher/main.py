@@ -150,6 +150,9 @@ def run():
                 if _shutdown:
                     break
                 dispatch_one(session, job, settings)
+                # Touch per job so that the probe threshold does not depend on
+                # DISPATCH_BATCH_SIZE (dispatcher.md §2.1).
+                LIVENESS_PATH.touch()
         except Exception:
             logger.exception("Error in dispatch cycle")
             session.rollback()

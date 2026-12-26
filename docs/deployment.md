@@ -469,7 +469,7 @@ flavor 既定イメージ（管理者定義）をこれらより優先する（[
 
 設計上の要点:
 - Replica 1 固定（複数にすると二重 dispatch が発生するため）
-- Liveness probe はファイルタイムスタンプ方式: メインループが `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` ごとに `/tmp/liveness` をタッチし、最終更新から 120 秒以上経過した場合はループ停止とみなして再起動する
+- Liveness probe はファイルタイムスタンプ方式: メインループがジョブ 1 件の dispatch ごとと 1 サイクルの完了ごとに `/tmp/liveness` をタッチし、どちらも 120 秒以上進まない場合はループ停止とみなして再起動する。`DISPATCH_BATCH_SIZE` を増やしてもしきい値の変更は不要である（[dispatcher.md](architecture/dispatcher.md) §2.1 参照）
 - `dispatcher-sa` を使用（Watcher と共用、§9 参照）
 
 ### 13.5 Watcher Deployment
@@ -478,7 +478,8 @@ flavor 既定イメージ（管理者定義）をこれらより優先する（[
 
 設計上の要点:
 - Replica 1 固定（複数にすると二重 DB 更新が発生するため）
-- Liveness probe はファイルタイムスタンプ方式: メインループが定期的に `/tmp/liveness` をタッチし、最終更新から 120 秒以上経過した場合はループ停止とみなして再起動する
+- Liveness probe はファイルタイムスタンプ方式: メインループの開始前と 1 サイクルの完了ごとに `/tmp/liveness` をタッチし、最終更新から 120 秒以上経過した状態が続いた場合はループ停止とみなして再起動する
+- Liveness probe は `periodSeconds: 10` / `failureThreshold: 3` とする。停止の検知を最大 150 秒（120 + 10 × 3）に抑え、K8s Job の TTL（300 秒）が切れる前に復帰できるようにするためである（[watcher.md](architecture/watcher.md) §3「`ttlSecondsAfterFinished` と Watcher の停止時間の関係」参照）。一方、待機を含む 1 サイクルの所要時間がおよそ 140 秒を超えると、正常に動作していても再起動される
 - `serviceAccountName: dispatcher-sa` を指定し、Dispatcher と ServiceAccount を共用する（§9 参照）
 - リソース設定: `requests.memory: 128Mi` / `limits.memory: 1Gi`。K8s Job 取得のページネーションと軽量 dataclass 化（[watcher.md](architecture/watcher.md) §5 参照）により平常時のメモリ使用量は 256Mi 以下に抑えられるが、同時存在 Job 数が数千件規模のバースト時の安全マージンとして limit を 1Gi に設定する
 

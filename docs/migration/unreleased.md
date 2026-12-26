@@ -56,3 +56,17 @@ cjobctl config show | grep -E 'RESOURCE_QUOTA_SYNC_INTERVAL_SEC|FAIR_SHARE_WINDO
 ```
 
 Dispatcher と Submit API の再起動は、Step 4 の適用時に Deployment の変更に伴って自動的に行われる。
+
+## Watcher の liveness probe の短縮を適用する
+
+> 関連: issue #223
+
+Watcher の Deployment の livenessProbe を `periodSeconds: 10` / `failureThreshold: 3` に変更した。起動直後の猶予を確保する変更は Watcher のイメージ側に含まれるため、[標準移行手順](../migration.md) Step 4 のとおり `?ref=` と `newTag` を揃えて Watcher の Deployment を再適用すること。新しい Deployment と旧イメージを組み合わせると、最初のサイクルに許される時間が約 50 秒に縮み、再起動を繰り返すおそれがある。
+
+適用後、Watcher が再起動を繰り返していないこと（`RESTARTS` が増え続けないこと）を確認する。
+
+```bash
+kubectl get pod -n cjob-system -l app=watcher
+```
+
+`TTL_SECONDS_AFTER_FINISHED` を既定値（300）より短くしている場合は、Watcher の停止中に完了したジョブが FAILED として記録されやすくなる。[watcher.md](../architecture/watcher.md) §3 の関係式を満たすか確認する。
