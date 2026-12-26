@@ -1,6 +1,7 @@
 import logging
+from collections.abc import Callable
 
-from sqlalchemy import func, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
 from cjob.config import get_settings
@@ -550,141 +551,134 @@ def get_job(
     )
 
 
-def cancel_single(
-    session: Session, namespace: str, job_id: int
-) -> dict:
-    job = session.get(Job, (namespace, job_id))
-    if job is None:
-        return {"not_found": True}
+def _change_statuses(
+    session: Session, namespace: str, job_ids: list[int] | None,
+    allowed: set[str], new_status: str, event_type: str,
+) -> list[int]:
+    """Move jobs whose status is in ``allowed`` to ``new_status``.
 
-    if job.status in CANCELLABLE_STATUSES:
-        job.status = "CANCELLED"
-        session.add(
-            JobEvent(namespace=namespace, job_id=job_id, event_type="CANCELLED")
+    ``job_ids`` of None means every job in the namespace. Returns the IDs of
+    the changed jobs. The status check is part of the UPDATE so that a
+    concurrent change by the Dispatcher, the Watcher or another request is not
+    overwritten (docs/architecture/api.md section 5).
+    """
+    stmt = update(Job).where(Job.namespace == namespace, Job.status.in_(allowed))
+    if job_ids is not None:
+        stmt = stmt.where(Job.job_id.in_(job_ids))
+    changed = sorted(
+        session.scalars(
+            stmt.values(status=new_status)
+            .returning(Job.job_id)
+            .execution_options(synchronize_session="fetch")
         )
-        session.flush()
-        JOBS_COMPLETED_TOTAL.labels(status="cancelled").inc()
-        return {"job_id": job_id, "status": "CANCELLED"}
+    )
+    for job_id in changed:
+        session.add(
+            JobEvent(namespace=namespace, job_id=job_id, event_type=event_type)
+        )
+    session.flush()
+    return changed
 
-    return {"job_id": job_id, "status": job.status, "skipped": True}
+
+def _change_status(
+    session: Session, namespace: str, job_id: int,
+    allowed: set[str], new_status: str, event_type: str,
+) -> dict:
+    """Apply _change_statuses to one job and describe the outcome."""
+    if _change_statuses(
+        session, namespace, [job_id], allowed, new_status, event_type
+    ):
+        return {"job_id": job_id, "status": new_status}
+
+    status = session.scalar(
+        select(Job.status).where(Job.namespace == namespace, Job.job_id == job_id)
+    )
+    if status is None:
+        return {"not_found": True}
+    return {"job_id": job_id, "status": status, "skipped": True}
 
 
-def cancel_bulk(
-    session: Session, namespace: str, job_ids: list[int]
-) -> CancelResponse:
-    cancelled = []
-    skipped = []
-    not_found = []
+def _apply_to_jobs(
+    operation: Callable[[Session, str, int], dict],
+    session: Session, namespace: str, job_ids: list[int],
+) -> tuple[list[int], list[int], list[int]]:
+    """Run a single-job operation on each job.
 
+    Returns the IDs of the changed, skipped and missing jobs.
+    """
+    changed: list[int] = []
+    skipped: list[int] = []
+    not_found: list[int] = []
     for jid in job_ids:
-        result = cancel_single(session, namespace, jid)
+        result = operation(session, namespace, jid)
         if result.get("not_found"):
             not_found.append(jid)
         elif result.get("skipped"):
             skipped.append(jid)
         else:
-            cancelled.append(jid)
+            changed.append(jid)
+    return changed, skipped, not_found
 
+
+def cancel_single(
+    session: Session, namespace: str, job_id: int
+) -> dict:
+    result = _change_status(
+        session, namespace, job_id, CANCELLABLE_STATUSES, "CANCELLED", "CANCELLED"
+    )
+    if not (result.get("not_found") or result.get("skipped")):
+        JOBS_COMPLETED_TOTAL.labels(status="cancelled").inc()
+    return result
+
+
+def cancel_bulk(
+    session: Session, namespace: str, job_ids: list[int]
+) -> CancelResponse:
+    cancelled, skipped, not_found = _apply_to_jobs(
+        cancel_single, session, namespace, job_ids
+    )
     return CancelResponse(cancelled=cancelled, skipped=skipped, not_found=not_found)
 
 
 def hold_single(
     session: Session, namespace: str, job_id: int
 ) -> dict:
-    job = session.get(Job, (namespace, job_id))
-    if job is None:
-        return {"not_found": True}
-
-    if job.status in HOLDABLE_STATUSES:
-        job.status = "HELD"
-        session.add(
-            JobEvent(namespace=namespace, job_id=job_id, event_type="HELD")
-        )
-        session.flush()
-        return {"job_id": job_id, "status": "HELD"}
-
-    return {"job_id": job_id, "status": job.status, "skipped": True}
+    return _change_status(
+        session, namespace, job_id, HOLDABLE_STATUSES, "HELD", "HELD"
+    )
 
 
 def hold_bulk(
     session: Session, namespace: str, job_ids: list[int] | None
 ) -> HoldResponse:
-    held = []
-    skipped = []
-    not_found = []
-
     if job_ids is None:
-        jobs = (
-            session.query(Job)
-            .filter(Job.namespace == namespace, Job.status.in_(HOLDABLE_STATUSES))
-            .all()
+        held = _change_statuses(
+            session, namespace, None, HOLDABLE_STATUSES, "HELD", "HELD"
         )
-        for job in jobs:
-            result = hold_single(session, namespace, job.job_id)
-            if result.get("skipped"):
-                skipped.append(job.job_id)
-            else:
-                held.append(job.job_id)
-    else:
-        for jid in job_ids:
-            result = hold_single(session, namespace, jid)
-            if result.get("not_found"):
-                not_found.append(jid)
-            elif result.get("skipped"):
-                skipped.append(jid)
-            else:
-                held.append(jid)
+        return HoldResponse(held=held, skipped=[], not_found=[])
 
+    held, skipped, not_found = _apply_to_jobs(hold_single, session, namespace, job_ids)
     return HoldResponse(held=held, skipped=skipped, not_found=not_found)
 
 
 def release_single(
     session: Session, namespace: str, job_id: int
 ) -> dict:
-    job = session.get(Job, (namespace, job_id))
-    if job is None:
-        return {"not_found": True}
-
-    if job.status in RELEASABLE_STATUSES:
-        job.status = "QUEUED"
-        session.add(
-            JobEvent(namespace=namespace, job_id=job_id, event_type="RELEASED")
-        )
-        session.flush()
-        return {"job_id": job_id, "status": "QUEUED"}
-
-    return {"job_id": job_id, "status": job.status, "skipped": True}
+    return _change_status(
+        session, namespace, job_id, RELEASABLE_STATUSES, "QUEUED", "RELEASED"
+    )
 
 
 def release_bulk(
     session: Session, namespace: str, job_ids: list[int] | None
 ) -> ReleaseResponse:
-    released = []
-    skipped = []
-    not_found = []
-
     if job_ids is None:
-        jobs = (
-            session.query(Job)
-            .filter(Job.namespace == namespace, Job.status.in_(RELEASABLE_STATUSES))
-            .all()
+        released = _change_statuses(
+            session, namespace, None, RELEASABLE_STATUSES, "QUEUED", "RELEASED"
         )
-        for job in jobs:
-            result = release_single(session, namespace, job.job_id)
-            if result.get("skipped"):
-                skipped.append(job.job_id)
-            else:
-                released.append(job.job_id)
-    else:
-        for jid in job_ids:
-            result = release_single(session, namespace, jid)
-            if result.get("not_found"):
-                not_found.append(jid)
-            elif result.get("skipped"):
-                skipped.append(jid)
-            else:
-                released.append(jid)
+        return ReleaseResponse(released=released, skipped=[], not_found=[])
 
+    released, skipped, not_found = _apply_to_jobs(release_single, session, namespace, job_ids)
     return ReleaseResponse(released=released, skipped=skipped, not_found=not_found)
 
 

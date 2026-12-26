@@ -1,7 +1,7 @@
 """Integration tests for concurrent job status changes on real PostgreSQL.
 
-The Watcher must not overwrite a status that another
-connection committed after they read the job (watcher.md §3). Row
+The Watcher and the Submit API must not overwrite a status that another
+connection committed after they read the job (watcher.md §3, api.md §5). Row
 locks behave differently on SQLite, so these tests need PostgreSQL.
 """
 
@@ -14,6 +14,7 @@ import pytest
 from sqlalchemy import event, text
 from sqlalchemy.orm import Session
 
+from cjob.api.services import cancel_single, hold_bulk, hold_single, release_single
 from cjob.metrics import JOBS_COMPLETED_TOTAL, JOBS_UNSCHEDULABLE_REQUEUED_TOTAL
 from cjob.models import Base, Job, JobEvent, NamespaceDailyUsage
 from cjob.watcher.reconciler import (
@@ -326,3 +327,51 @@ class TestWatcherRowLocks:
         assert waited
         delete_k8s_job.assert_called_once()
         assert _job(engine, 1).status == "DELETING"
+
+
+# ── Submit API ──
+
+
+class TestApiDoesNotOverwrite:
+    @pytest.mark.parametrize(
+        "operation, initial, concurrent",
+        [
+            (cancel_single, "RUNNING", "SUCCEEDED"),
+            (cancel_single, "RUNNING", "FAILED"),
+            (hold_single, "QUEUED", "DISPATCHING"),
+            (release_single, "HELD", "CANCELLED"),
+        ],
+    )
+    def test_keeps_concurrent_status(
+        self, engine, session, race, operation, initial, concurrent
+    ):
+        _insert_job(engine, status=initial)
+        counters = _counters()
+        race(lambda: _set_status(engine, concurrent))
+
+        result = operation(session, NS, 1)
+        session.commit()
+
+        assert result == {"job_id": 1, "status": concurrent, "skipped": True}
+        assert _job(engine).status == concurrent
+        assert _count(engine, JobEvent) == 0
+        assert _counters() == counters
+
+    def test_cancel_still_applies_when_job_moves_on(self, engine, session, race):
+        _insert_job(engine, status="QUEUED")
+        race(lambda: _set_status(engine, "DISPATCHING"))
+
+        assert cancel_single(session, NS, 1) == {"job_id": 1, "status": "CANCELLED"}
+        session.commit()
+        assert _job(engine).status == "CANCELLED"
+
+    def test_hold_all_leaves_out_jobs_that_moved_on(self, engine, session, race):
+        _insert_job(engine, 1, status="QUEUED")
+        _insert_job(engine, 2, status="QUEUED")
+        race(lambda: _set_status(engine, "DISPATCHING", 1))
+
+        result = hold_bulk(session, NS, None)
+        session.commit()
+
+        assert result.held == [2]
+        assert _job(engine, 1).status == "DISPATCHING"
