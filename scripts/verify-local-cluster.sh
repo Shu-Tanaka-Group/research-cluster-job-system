@@ -65,10 +65,9 @@ retry() {
 }
 
 k() { KUBECONFIG="$VERIFY_KUBECONFIG" kubectl --context "$CONTEXT" "$@"; }
-colima_verify() { KUBECONFIG="$VERIFY_KUBECONFIG" colima "$@" --profile "$PROFILE"; }
-# colima_verify cannot be used here: Colima only parses the flags before "--"
-vm() { KUBECONFIG="$VERIFY_KUBECONFIG" colima ssh --profile "$PROFILE" -- "$@"; }
-n() { KUBECONFIG="$VERIFY_KUBECONFIG" colima nerdctl --profile "$PROFILE" -- --namespace k8s.io "$@"; }
+colima_verify() { KUBECONFIG="$VERIFY_KUBECONFIG" colima --profile "$PROFILE" "$@"; }
+vm() { colima_verify ssh -- "$@"; }
+n() { colima_verify nerdctl -- --namespace k8s.io "$@"; }
 
 # --- safety -----------------------------------------------------------------
 
