@@ -206,7 +206,61 @@ fn validate_resource_flavors(value: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// Code defaults of the server (`server/src/cjob/config.py`). Components run
+/// with these when the key is absent from the ConfigMap.
+pub(crate) const DEFAULT_FAIR_SHARE_WINDOW_DAYS: i32 = 7;
+const DEFAULT_USAGE_RETENTION_DAYS: i32 = 7;
+
+/// Reject an update that results in `USAGE_RETENTION_DAYS <
+/// FAIR_SHARE_WINDOW_DAYS`, which would delete usage rows still inside the DRF
+/// window. `key` is whichever of the two is being set.
+fn validate_retention_covers_window(
+    key: &str,
+    value: &str,
+    data: &BTreeMap<String, String>,
+    w: &mut dyn Write,
+) -> Result<()> {
+    let setting_window = key == "FAIR_SHARE_WINDOW_DAYS";
+    let (other_key, other_default) = if setting_window {
+        ("USAGE_RETENTION_DAYS", DEFAULT_USAGE_RETENTION_DAYS)
+    } else {
+        ("FAIR_SHARE_WINDOW_DAYS", DEFAULT_FAIR_SHARE_WINDOW_DAYS)
+    };
+
+    let new: i64 = value.parse()?; // already checked by validate_value
+    let (other, source) = match data.get(other_key) {
+        None => (i64::from(other_default), "not set, default"),
+        Some(raw) => match raw.trim().parse::<i64>() {
+            Ok(n) => (n, "current"),
+            Err(_) => {
+                writeln!(
+                    w,
+                    "Warning: the current '{}' in the ConfigMap is not an integer; skipping the consistency check.",
+                    other_key
+                )?;
+                return Ok(());
+            }
+        },
+    };
+
+    let (violated, relation, action) = if setting_window {
+        (new > other, "exceeds", "raise")
+    } else {
+        (new < other, "is less than", "lower")
+    };
+    if violated {
+        bail!(
+            "'{}' value {} {} '{}' ({}: {}); {} '{}' first",
+            key, new, relation, other_key, source, other, action, other_key
+        );
+    }
+    Ok(())
+}
+
 /// Validate a value against the rest of the ConfigMap.
+///
+/// `USAGE_RETENTION_DAYS` and `FAIR_SHARE_WINDOW_DAYS` are delegated to
+/// `validate_retention_covers_window`.
 ///
 /// `RESOURCE_FLAVORS` and `DEFAULT_FLAVOR` must stay consistent, so both keys
 /// verify the post-update combination. When the counterpart key is missing or
@@ -266,6 +320,9 @@ fn validate_against_configmap(
                 );
             }
             Ok(())
+        }
+        "USAGE_RETENTION_DAYS" | "FAIR_SHARE_WINDOW_DAYS" => {
+            validate_retention_covers_window(key, value, data, w)
         }
         _ => Ok(()),
     }
@@ -640,6 +697,101 @@ mod tests {
         );
     }
 
+    // --- USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS ---
+
+    #[test]
+    fn setting_window_accepts_up_to_retention() {
+        let data = cm(&[("USAGE_RETENTION_DAYS", "30")]);
+        for value in ["7", "30"] {
+            let (result, warnings) = check("FAIR_SHARE_WINDOW_DAYS", value, &data);
+            assert!(result.is_ok(), "{}", value);
+            assert_eq!(warnings, "");
+        }
+    }
+
+    #[test]
+    fn setting_window_rejects_longer_than_retention() {
+        let data = cm(&[("USAGE_RETENTION_DAYS", "7")]);
+        let (result, _) = check("FAIR_SHARE_WINDOW_DAYS", "8", &data);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "'FAIR_SHARE_WINDOW_DAYS' value 8 exceeds 'USAGE_RETENTION_DAYS' (current: 7); raise 'USAGE_RETENTION_DAYS' first"
+        );
+    }
+
+    #[test]
+    fn setting_retention_accepts_down_to_window() {
+        let data = cm(&[("FAIR_SHARE_WINDOW_DAYS", "14")]);
+        for value in ["14", "30"] {
+            let (result, warnings) = check("USAGE_RETENTION_DAYS", value, &data);
+            assert!(result.is_ok(), "{}", value);
+            assert_eq!(warnings, "");
+        }
+    }
+
+    #[test]
+    fn setting_retention_rejects_shorter_than_window() {
+        let data = cm(&[("FAIR_SHARE_WINDOW_DAYS", "14")]);
+        let (result, _) = check("USAGE_RETENTION_DAYS", "13", &data);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "'USAGE_RETENTION_DAYS' value 13 is less than 'FAIR_SHARE_WINDOW_DAYS' (current: 14); lower 'FAIR_SHARE_WINDOW_DAYS' first"
+        );
+    }
+
+    #[test]
+    fn retention_check_uses_code_default_when_counterpart_is_unset() {
+        // Components run with the code default (7), so the check must not be skipped
+        let data = cm(&[]);
+        for (key, rejected) in [("FAIR_SHARE_WINDOW_DAYS", "8"), ("USAGE_RETENTION_DAYS", "6")] {
+            let (result, warnings) = check(key, "7", &data);
+            assert!(result.is_ok(), "{}", key);
+            assert_eq!(warnings, "");
+
+            let (result, _) = check(key, rejected, &data);
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("(not set, default: 7)"), "{}", err);
+        }
+    }
+
+    #[test]
+    fn retention_check_warns_when_counterpart_is_not_an_integer() {
+        for (key, other, value) in [
+            ("FAIR_SHARE_WINDOW_DAYS", "USAGE_RETENTION_DAYS", "30"),
+            ("USAGE_RETENTION_DAYS", "FAIR_SHARE_WINDOW_DAYS", "3"),
+        ] {
+            let (result, warnings) = check(key, value, &cm(&[(other, "7d")]));
+            assert!(result.is_ok(), "{}", key);
+            assert!(
+                warnings.contains(&format!("'{}' in the ConfigMap is not an integer", other)),
+                "{}",
+                warnings
+            );
+        }
+    }
+
+    #[test]
+    fn retention_check_ignores_surrounding_whitespace_in_counterpart() {
+        let data = cm(&[("USAGE_RETENTION_DAYS", "7\n")]);
+        let (result, warnings) = check("FAIR_SHARE_WINDOW_DAYS", "8", &data);
+        assert!(result.is_err());
+        assert_eq!(warnings, "");
+    }
+
+    #[test]
+    fn retention_defaults_match_base_configmap() {
+        // The server tests check that the base ConfigMap matches the code defaults
+        let data = base_config_data();
+        assert_eq!(
+            data["FAIR_SHARE_WINDOW_DAYS"],
+            DEFAULT_FAIR_SHARE_WINDOW_DAYS.to_string()
+        );
+        assert_eq!(
+            data["USAGE_RETENTION_DAYS"],
+            DEFAULT_USAGE_RETENTION_DAYS.to_string()
+        );
+    }
+
     // --- CONFIG_KEYS vs. k8s/base manifests ---
 
     fn read_base(path: &str) -> String {
@@ -647,12 +799,14 @@ mod tests {
         std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("{}: {}", full, e))
     }
 
+    fn base_config_data() -> BTreeMap<String, String> {
+        let cm: ConfigMap = serde_yaml::from_str(&read_base("configmap-cjob-config.yaml")).unwrap();
+        cm.data.unwrap()
+    }
+
     #[test]
     fn base_configmap_keys_are_all_known() {
-        let cm: ConfigMap = serde_yaml::from_str(&read_base("configmap-cjob-config.yaml")).unwrap();
-        let unknown: Vec<String> = cm
-            .data
-            .unwrap()
+        let unknown: Vec<String> = base_config_data()
             .into_keys()
             // Only documents the value hardcoded in the NetworkPolicy; no component reads it
             .filter(|k| k != "PROMETHEUS_NAMESPACE_LABEL")

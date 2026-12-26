@@ -216,7 +216,9 @@ Old days outside the window naturally fall out of the aggregation. Each day, the
 
 ### 5.4 Deletion of Old Rows
 
-Immediately before the Dispatcher executes `fetch_dispatchable_jobs()`, it deletes old rows outside the retention period. The retention period is controlled by `USAGE_RETENTION_DAYS` (default 7). It is independent from the DRF calculation window (`FAIR_SHARE_WINDOW_DAYS`), allowing longer retention of consumption data for future use cases beyond DRF (e.g., usage statistics).
+Immediately before the Dispatcher executes `fetch_dispatchable_jobs()`, it deletes old rows outside the retention period. The retention period is controlled by `USAGE_RETENTION_DAYS` (default 7). It is configured with a separate key from the DRF calculation window (`FAIR_SHARE_WINDOW_DAYS`), allowing longer retention of consumption data for future use cases beyond DRF (e.g., usage statistics).
+
+`USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` is required (equality is allowed). If this is violated, data within the DRF window is deleted first and the scores are underestimated (see [resources.md](resources.md) §2).
 
 ```sql
 DELETE FROM namespace_daily_usage
@@ -230,7 +232,7 @@ WHERE usage_date <= CURRENT_DATE - :retention_days;
 - **Separate columns per resource type**: CPU, memory, and GPU have different consumption patterns, so they are separated to allow the Dispatcher to set weights flexibly
 - **BIGINT sufficiency**: Even `time_limit_seconds` (max 604800) × `cpu_millicores` (max 300000) gives at most approximately 1.8 × 10^11 per day. BIGINT (max 9.2 × 10^18) is sufficient
 - **flavor column**: DRF calculation independently computes dominant share per flavor, so consumption is recorded separately per flavor. `drf_weight` is applied at calculation time rather than at recording time, so weight changes immediately reflect in existing historical data
-- **Separate retention period**: Making `USAGE_RETENTION_DAYS` independent from `FAIR_SHARE_WINDOW_DAYS` allows longer retention of consumption data for use cases beyond DRF (usage statistics, etc.)
+- **Separate retention period**: Making `USAGE_RETENTION_DAYS` a separate key from `FAIR_SHARE_WINDOW_DAYS` allows longer retention of consumption data for use cases beyond DRF (usage statistics, etc.). However, `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` must be satisfied (see §5.4)
 - **Row count estimate**: namespace count × window days × flavor count. Approximately 20 namespaces × 7 days × 3 flavors = ~420 rows, making aggregation query cost negligible
 
 ## 6. `node_resources` Table

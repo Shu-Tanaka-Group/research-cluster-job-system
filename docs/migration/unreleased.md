@@ -88,3 +88,24 @@ Watcher が、イメージを取得できないジョブを FAILED に遷移さ�
 overlay で `cjob-config` を丸ごと定義し直している場合は、このキーを追記する。追記しなくても Watcher は既定値で動作するが、起動時に WARNING を出力する。
 
 `cjobctl config set` でこのキーを変更するには、`cjobctl` を新しいバージョンに更新する必要がある。
+
+## 消費量の保持日数が DRF ウィンドウ以上であることを確認する
+
+> 関連: issue #220
+
+`USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` を必須の制約とし、`cjobctl config set` で検証するようになった（[resources.md](../architecture/resources.md) §2 参照）。検証は `config set` の実行時にのみ行われ、すでに制約を破っている設定は検出されないため、現在の値を確認する。
+
+```bash
+cjobctl config show | grep -E 'USAGE_RETENTION_DAYS|FAIR_SHARE_WINDOW_DAYS'
+```
+
+表示されないキーは、コード既定値の 7 とみなす。`USAGE_RETENTION_DAYS` が `FAIR_SHARE_WINDOW_DAYS` 以上であれば、作業は不要である。
+
+下回っている場合は、`USAGE_RETENTION_DAYS` を `FAIR_SHARE_WINDOW_DAYS` 以上に変更し、Dispatcher を再起動する。overlay で値を定義している場合は、overlay にも同じ値を反映する。
+
+```bash
+cjobctl config set USAGE_RETENTION_DAYS <FAIR_SHARE_WINDOW_DAYS 以上の値>
+cjobctl system restart dispatcher
+```
+
+すでに削除された消費量は復元されない。DRF のスコアと `cjob usage` の値は、変更後に消費量が `FAIR_SHARE_WINDOW_DAYS` 日分蓄積されるまで、実際より小さくなる。

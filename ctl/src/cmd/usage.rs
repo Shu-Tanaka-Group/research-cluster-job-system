@@ -6,6 +6,7 @@ use kube::Api;
 use tokio_postgres::Client;
 
 use super::cluster::parse_resource_quantity;
+use super::config::set::DEFAULT_FAIR_SHARE_WINDOW_DAYS;
 
 struct FlavorCap {
     cpu: f64,
@@ -103,8 +104,8 @@ async fn fetch_window_days(k8s_client: &kube::Client, system_ns: &str) -> i32 {
         Ok(cm) => cm
             .data
             .and_then(|d| d.get("FAIR_SHARE_WINDOW_DAYS").and_then(|v| v.parse().ok()))
-            .unwrap_or(7),
-        Err(_) => 7,
+            .unwrap_or(DEFAULT_FAIR_SHARE_WINDOW_DAYS),
+        Err(_) => DEFAULT_FAIR_SHARE_WINDOW_DAYS,
     }
 }
 

@@ -625,7 +625,7 @@ For details and tuning guidelines on Dispatcher job dispatch order, frequency, a
 | `DISPATCH_FETCH_MULTIPLIER` | SQL candidate fetch multiplier (fetches `DISPATCH_BATCH_SIZE × multiplier`, then narrows down to `DISPATCH_BATCH_SIZE` after filtering) |
 | `DISPATCH_ROUND_SIZE` | Balance control between round-robin and DRF (consumption-based fairness) |
 | `FAIR_SHARE_WINDOW_DAYS` | Number of days in the DRF consumption aggregation window |
-| `USAGE_RETENTION_DAYS` | Retention days for `namespace_daily_usage` (independent of `FAIR_SHARE_WINDOW_DAYS`) |
+| `USAGE_RETENTION_DAYS` | Retention days for `namespace_daily_usage` (set to `FAIR_SHARE_WINDOW_DAYS` or higher) |
 
 ### 11.3 Resource Limit Adjustments
 
