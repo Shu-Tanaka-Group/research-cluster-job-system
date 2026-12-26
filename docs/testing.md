@@ -94,7 +94,7 @@ uv run --directory server --extra integration --extra api --with httpx python -m
 
 ## 3. ローカルクラスタでの起動確認
 
-使い捨てのローカルクラスタに、ローカルでビルドしたイメージと検証用 overlay を適用し、各コンポーネントの起動とジョブ 1 件の完了を確認する。
+使い捨てのローカルクラスタに、ローカルでビルドしたイメージと検証用 overlay を適用し、各コンポーネントの起動と、ジョブの実行結果および使用量の記録を確認する。
 
 §1 のテストは、Dispatcher / Watcher の `load_incluster_config()` より後の処理、イメージの起動、kubelet による env の解決、RBAC、probe、Kustomize の合成を対象に含まない。本手順はこれらを補う。
 
@@ -111,11 +111,16 @@ PR で実行するかどうかは、変更したファイルのパスだけで�
 
 ### 前提条件
 
-- macOS に次のコマンドがあること: `colima`（0.10.3 以上）/ `docker` / `kubectl` / `curl`
+- macOS に次のコマンドがあること: `colima`（0.10.3 以上）/ `kubectl` / `curl`
 - GitHub・Docker Hub・PyPI・Kueue のイメージレジストリ（`registry.k8s.io`）に接続できること
 - 専用の仮想マシンに CPU 4 コア・メモリ 8 GiB を割り当てられること
 
 Colima の default プロファイルが起動している必要はない。
+
+Colima は、containerd と BuildKit の設定としてホストの `~/.config/containerd/config.toml` と `~/.config/buildkit/buildkitd.toml` を使う。
+
+- ファイルがなければ Colima が既定の内容で作成する。`down` の後も残るため、不要であれば手動で削除する
+- すでにある場合は、その内容が検証用クラスタにも適用される。クラスタの起動やイメージのビルドに失敗する場合は、内容を確認する
 
 ### 実行方法
 
@@ -146,10 +151,23 @@ scripts/verify-local-cluster.sh all
 | # | 項目 | 判定方法 |
 |---|---|---|
 | 1 | 全コンポーネントが Ready になり、再起動しない | Deployment の rollout が完了し、`STABLE_SECONDS` の経過後も Pod が入れ替わらず、再起動回数が 0 である。Dispatcher / Watcher は、livenessProbe のコマンドが成功し、メインループが直近 45 秒以内に 1 サイクルを完了している（livenessProbe による停止の検知には最大 210 秒かかるため、`/tmp/liveness` の更新時刻を直接確認する） |
-| 2 | ジョブが完了する | ユーザー namespace の Pod から Submit API にジョブを投入し、`SUCCEEDED` になる。標準出力が PVC 上のログに書かれている |
+| 2 | ジョブの結果と使用量が正しく記録される | ユーザー namespace の Pod から Submit API に次の表のジョブを 1 件ずつ投入し、それぞれの終了状態と使用量の増加量が期待どおりになる |
 | 3 | ログに異常がない | 全コンポーネントのログに `WARNING` 以上の行と traceback がない。`Config keys not set in ConfigMap` の警告、DB 接続エラー、RBAC の拒否（403）はいずれもこれに含まれる |
 | 4 | 任意キーがなくても起動する | ConfigMap を `RESOURCE_FLAVORS` のみにして再起動し、全コンポーネントが `Config keys not set in ConfigMap` の警告を出して Ready になる。その後の 20 秒間（メインループの約 2 サイクル）に再起動せず、ログにこの警告以外の `WARNING` 以上の行と traceback がない |
 | 5 | `RESOURCE_FLAVORS` がなければ起動しない | ConfigMap から `RESOURCE_FLAVORS` を削除して再起動し、全コンポーネントが `CreateContainerConfigError` になる |
+
+項目 2 では、次のジョブを投入する（[`smoke_job.py`](../k8s/overlay-local-verify/smoke_job.py)）。
+
+| ジョブ | 終了状態 | 使用量の増加 | 追加で確認する内容 |
+|---|---|---|---|
+| 成功するジョブ（`echo`） | `SUCCEEDED` | 1 Pod 分 | 標準出力が PVC 上のログに書かれている |
+| 失敗するジョブ（`exit 1`） | `FAILED` | 1 Pod 分 | 使用量が完了フォールバックで加算される（`started_at` が null である） |
+| 起動できないジョブ（`/bin/bash` のない `busybox` イメージ） | `FAILED` | なし | — |
+| 一部のタスクが失敗する sweep（`completions` 3、`parallelism` 2、index 0 だけが失敗） | `FAILED` | 2 Pod 分（`parallelism`） | `succeeded_count` が 2、`failed_count` が 1、`failed_indexes` が `0` である |
+
+- 1 Pod 分の使用量は `time_limit_seconds × リソース量` である。加算の規則は [watcher.md](architecture/watcher.md) §3 ステップ 2 を参照
+- 使用量は、投入前と終了後の `GET /v1/usage` の合計値（CPU とメモリ）の差で判定する。`check` は同じクラスタで繰り返し実行でき、以前の実行分も合計に含まれるためである。Watcher は、遅くとも終了状態と同じトランザクションで使用量を記録するため、終了状態を確認した後の待ち時間は要らない
+- 失敗するジョブは、実行中に Watcher のスキャンが重なると `RUNNING` への遷移時に使用量が加算され、完了時に Pod の状態から未起動かどうかを判定する処理を通らない。この場合は最大 3 回まで投入し、一度も通らなければ失敗とする
 
 項目 2 は、項目 1 と 3 だけでは検出できない不具合を対象とする。Submit API の `/healthz` は DB と K8s API のどちらにも接続せず、Dispatcher はジョブを dispatch するまで K8s API を呼ばない。このため、Ready であることやログにエラーがないことは、DB 接続や RBAC が正しいことを意味しない。
 
@@ -160,7 +178,8 @@ cjob の適用時には、PostgreSQL の再起動回数が 0 であることも�
 | 項目 | 内容 |
 |---|---|
 | クラスタ | Colima の専用プロファイル `cjob-verify` で起動する k3s（1 ノード）。統合テスト（§2）が使う default プロファイルとは別の仮想マシンである |
-| イメージ | プロファイル内の Docker でビルドする。k3s が同じ Docker を使うため、レジストリへの push は不要である |
+| コンテナランタイム | containerd。docker ランタイム（cri-dockerd）では、起動に失敗したコンテナの `startedAt` に作成時刻が入り、Watcher が起動失敗を判定できないためである（[watcher.md](architecture/watcher.md) §3 ステップ 2） |
+| イメージ | `server/` のうちビルドに必要なファイルを仮想マシンにコピーし、仮想マシン内の `nerdctl` でビルドする。仮想マシンにはホストのディレクトリをマウントしないため、コピーが必要である。k3s が使う containerd の namespace（`k8s.io`）に直接作成するため、レジストリへの push は不要である |
 | overlay | [`k8s/overlay-local-verify/`](../k8s/overlay-local-verify/kustomization.yaml)。StorageClass を k3s 標準の `local-path` に、`cli-binary` PVC の accessMode を `ReadWriteOnce` に変更する（`local-path` は `ReadWriteMany` に対応しない）。ノードが 1 台でシステムコンポーネントと共用するため、`JOB_NODE_TAINT` は空にする |
 | Kueue | [deployment.md](deployment.md) §15 と同じバージョンと `integrations` の設定を使う |
 | 検証用リソース | ResourceFlavor / ClusterQueue と、ユーザー namespace `verify-user`（LocalQueue / ResourceQuota / PVC / 投入用 Pod）。[`cluster-resources.yaml`](../k8s/overlay-local-verify/cluster-resources.yaml) で定義する |
@@ -179,6 +198,8 @@ cjob の適用時には、PostgreSQL の再起動回数が 0 であることも�
 - amd64 のイメージ。Apple Silicon の Mac では arm64 のイメージをビルドするため、amd64 に固有の依存パッケージの問題は検出できない
 - `cjob` / `cjobctl` の動作。ジョブの投入には Submit API を直接呼ぶ
 - K8s Job の削除（`cjob cancel` など）の RBAC
+- ノードが Pod の受け入れを拒否した場合の使用量。スケジューラを通さずにノードを指定する必要があり、Submit API からは再現できない
+- `cjob reset` の後に同じ名前の K8s Job が作られた場合の、以前の Pod との区別。以前の Pod の終了処理中に新しいジョブを失敗させる必要があり、安定して再現できない
 - 既存の DB に対するスキーマの移行
 
 ## 4. テストカバレッジ

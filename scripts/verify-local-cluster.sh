@@ -18,7 +18,7 @@ STATE_DIR="$REPO_ROOT/.local-verify"
 VERIFY_KUBECONFIG="$STATE_DIR/kubeconfig"
 
 PROFILE="cjob-verify"
-# Colima uses this name for the VM, the node, and the docker / kubectl contexts
+# Colima uses this name for the VM, the node, and the kubectl context
 CONTEXT="colima-$PROFILE"
 
 # First version confirmed to write the kubeconfig only to $KUBECONFIG
@@ -40,6 +40,8 @@ NS="cjob-system"
 USER_NS="verify-user"
 COMPONENTS="submit-api dispatcher watcher"
 IMAGE_TAG="local-verify"
+# Build context inside the VM
+VM_BUILD_DIR="/tmp/cjob-server"
 MISSING_KEYS_WARNING="Config keys not set in ConfigMap"
 
 log() { printf '\n==> %s\n' "$*"; }
@@ -63,14 +65,15 @@ retry() {
 }
 
 k() { KUBECONFIG="$VERIFY_KUBECONFIG" kubectl --context "$CONTEXT" "$@"; }
-d() { env -u DOCKER_HOST docker --context "$CONTEXT" "$@"; }
-colima_verify() { KUBECONFIG="$VERIFY_KUBECONFIG" colima "$@" --profile "$PROFILE"; }
+colima_verify() { KUBECONFIG="$VERIFY_KUBECONFIG" colima --profile "$PROFILE" "$@"; }
+vm() { colima_verify ssh -- "$@"; }
+n() { colima_verify nerdctl -- --namespace k8s.io "$@"; }
 
 # --- safety -----------------------------------------------------------------
 
 check_tools() {
     local tool version
-    for tool in colima docker kubectl curl; do
+    for tool in colima kubectl curl; do
         command -v "$tool" >/dev/null || die "$tool not found"
     done
     version="$(colima version | awk '/^colima version/ {print $3}')"
@@ -110,11 +113,13 @@ start_cluster() {
     log "Starting Colima profile $PROFILE (k3s $K3S_VERSION)"
     mkdir -p "$STATE_DIR"
     chmod 700 "$STATE_DIR"
+    # --runtime containerd: with docker, the Watcher cannot tell that a container
+    # failed to start (docs/architecture/watcher.md section 3)
     # --activate=false: keep the current docker / kubectl contexts
     # --template=false: do not inherit the user's default settings
     colima_verify start \
         --kubernetes --kubernetes-version "$K3S_VERSION" \
-        --runtime docker --cpus 4 --memory 8 --disk 40 \
+        --runtime containerd --cpus 4 --memory 8 --disk 40 \
         --mount none --activate=false --ssh-config=false --template=false
     # The node may not be registered yet when colima returns
     assert_local_server
@@ -124,9 +129,21 @@ start_cluster() {
     k label node "$CONTEXT" cjob.io/flavor=cpu --overwrite
 }
 
+# The VM cannot read the host's files (--mount none).
+copy_build_context() {
+    vm rm -rf "$VM_BUILD_DIR"
+    vm mkdir "$VM_BUILD_DIR"
+    # Without the macOS extended attributes, which the tar in the VM warns about
+    (cd "$REPO_ROOT/server" &&
+        COPYFILE_DISABLE=1 tar --no-xattrs --exclude __pycache__ -cf - \
+            pyproject.toml uv.lock src Dockerfile.*) |
+        vm tar -xf - -C "$VM_BUILD_DIR"
+}
+
+# Build in the containerd namespace that k3s uses, so that no registry is needed.
 build_image() {
-    d build -t "cjob-$1:$IMAGE_TAG" \
-        -f "$REPO_ROOT/server/Dockerfile.${1#submit-}" "$REPO_ROOT/server"
+    n build -t "cjob-$1:$IMAGE_TAG" \
+        -f "$VM_BUILD_DIR/Dockerfile.${1#submit-}" "$VM_BUILD_DIR"
 }
 
 install_kueue() {
@@ -149,6 +166,7 @@ install_kueue() {
 prepare_cluster() {
     local c job jobs="" failed=""
     log "Building images and installing Kueue $KUEUE_VERSION"
+    copy_build_context
     for c in $COMPONENTS; do
         build_image "$c" >"$STATE_DIR/build-$c.log" 2>&1 &
         jobs="$jobs build-$c:$!"
@@ -245,10 +263,10 @@ pod_restarts() {
 
 component_logs() { k -n "$NS" logs -l "app=$1" --tail=-1; }
 
-check_job() {
-    log "[2] Running a job"
+check_jobs() {
+    log "[2] Running jobs"
     k -n "$USER_NS" exec -i submit-client -- python - <"$OVERLAY/smoke_job.py"
-    ok "the job succeeded"
+    ok "the jobs finished and added usage as expected"
 }
 
 # Abort if the Pods differ from <before>, the earlier output of pod_restarts, or
@@ -266,7 +284,7 @@ $after"
     fi
 }
 
-# The time spent on the job counts toward STABLE_SECONDS.
+# The time spent on the jobs counts toward STABLE_SECONDS.
 check_stable() {
     local before="$1" started="$2" remaining
     log "[1] Checking that no component restarts for ${STABLE_SECONDS}s"
@@ -380,7 +398,7 @@ cmd_check() {
     deploy_cjob
     before="$(pod_restarts)"
     started=$SECONDS
-    check_job
+    check_jobs
     check_stable "$before" "$started"
     check_main_loops
     check_logs

@@ -47,7 +47,7 @@
 |---|---|---|
 | 1. 起動テスト | マニフェストから組み立てた env で各コンポーネントの起動処理を実行する（`server/tests/test_deployment_config.py`）。通常のテスト実行に含まれる | 実装時 |
 | 2. 実環境との照合 | overlay の一時コピーで `?ref=` を対象コミットの SHA に変え、`kubectl diff -k` と `kubectl apply -k --dry-run=server` を実行する。実環境は変更されない | デプロイ前 |
-| 3. ローカルクラスタでの起動 | 使い捨てのクラスタに適用し、起動とジョブ 1 件の完了を確認する（`scripts/verify-local-cluster.sh`、[testing.md](../docs/testing.md) §3） | 該当するパスを変更した PR の作成前と、リリース前 |
+| 3. ローカルクラスタでの起動 | 使い捨てのクラスタに適用し、起動、ジョブの実行結果、使用量の記録を確認する（`scripts/verify-local-cluster.sh`、[testing.md](../docs/testing.md) §3） | 該当するパスを変更した PR の作成前と、リリース前 |
 
 - `k8s/base/` の Deployment・ConfigMap、`config.py` の設定キー、または起動処理を変更した場合は、段階 1 のテストで確認できる範囲を広げられないか検討し、可能ならテストを同コミットに含める
 - 段階 2 は実環境に接続するため、Claude は実行せず、コマンドを提示してユーザーに依頼する。`--dry-run=server` を外すと実環境に適用されることを必ず添える
