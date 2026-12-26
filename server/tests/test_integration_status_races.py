@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from cjob.api.schemas import JobSubmitRequest, ResourceSpec, SweepSubmitRequest
 from cjob.api.services import (
     cancel_single,
+    delete_jobs,
     hold_bulk,
     hold_single,
     release_single,
@@ -547,3 +548,46 @@ class TestResetAndSubmit:
         with Session(engine) as other:
             other.execute(text("SET LOCAL lock_timeout = '2s'"))
             assert reset(other, "bob")[0] == 202
+
+
+class TestDeleteDoesNotOverwrite:
+    @pytest.mark.parametrize(
+        "job_ids, skipped", [([1], [(1, "deleting")]), (None, [])]
+    )
+    def test_keeps_job_marked_by_concurrent_reset(self, engine, job_ids, skipped):
+        _insert_job(engine, status="SUCCEEDED")
+
+        _, response = _overlap(
+            engine, _reset, lambda s: delete_jobs(s, NS, job_ids)
+        )
+
+        assert response.deleted == response.log_dirs == []
+        assert [(i.job_id, i.reason) for i in response.skipped] == skipped
+        assert _job(engine).status == "DELETING"
+
+    def test_delete_all_with_more_jobs_than_statement_parameters(self, session):
+        """PostgreSQL accepts at most 65535 parameters per statement."""
+        session.execute(
+            text(
+                'INSERT INTO jobs (namespace, job_id, "user", image, command, cwd, '
+                "cpu, memory, time_limit_seconds, status) "
+                "SELECT :ns, i, 'alice', 'test:1.0', 'true', '/', '1', '1Gi', 60, "
+                "'SUCCEEDED' FROM generate_series(1, 65536) i"
+            ),
+            {"ns": NS},
+        )
+
+        assert len(delete_jobs(session, NS, None).deleted) == 65536
+
+    def test_job_finished_after_the_delete(self, engine, session, race):
+        _insert_job(engine, status="RUNNING")
+        race(
+            lambda: _set_status(engine, "SUCCEEDED"),
+            before="SELECT jobs.status",
+        )
+
+        response = delete_jobs(session, NS, [1])
+        session.commit()
+
+        assert [(i.job_id, i.reason) for i in response.skipped] == [(1, "running")]
+        assert _job(engine).status == "SUCCEEDED"

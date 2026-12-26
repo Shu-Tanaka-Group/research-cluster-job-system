@@ -1,7 +1,7 @@
 import logging
 from collections.abc import Callable
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.orm import Session
 
 from cjob.config import get_settings
@@ -816,44 +816,49 @@ def set_bulk(
 def delete_jobs(
     session: Session, namespace: str, job_ids: list[int] | None
 ) -> DeleteResponse:
+    """Delete completed jobs. ``job_ids`` of None means every completed job.
+
+    The status check is part of the DELETE so that a job that a concurrent reset
+    marked as DELETING is left to the Watcher (docs/architecture/api.md section 13).
+    Given IDs are deleted one by one because PostgreSQL limits the number of
+    parameters of a statement.
+    """
+    stmt = (
+        delete(Job)
+        .where(Job.namespace == namespace, Job.status.in_(DELETABLE_STATUSES))
+        .returning(Job.job_id, Job.log_dir)
+        .execution_options(synchronize_session="fetch")
+    )
     deleted = []
     skipped = []
     not_found = []
-    log_dirs = []
 
     if job_ids is None:
-        # Delete all completed jobs in namespace
-        jobs = (
-            session.query(Job)
-            .filter(Job.namespace == namespace, Job.status.in_(DELETABLE_STATUSES))
-            .all()
-        )
-        targets = [(j.job_id, j.status, j.log_dir) for j in jobs]
+        deleted = sorted(session.execute(stmt).tuples())
     else:
-        targets = []
         for jid in job_ids:
-            job = session.get(Job, (namespace, jid))
-            if job is None:
+            row = session.execute(stmt.where(Job.job_id == jid)).tuples().first()
+            if row is not None:
+                deleted.append(row)
+                continue
+            status = session.scalar(
+                select(Job.status).where(
+                    Job.namespace == namespace, Job.job_id == jid
+                )
+            )
+            if status is None:
                 not_found.append(jid)
             else:
-                targets.append((job.job_id, job.status, job.log_dir))
+                # A completed status here means that the job finished after the DELETE.
+                reason = {"DELETING": "deleting", "HELD": "held"}.get(status, "running")
+                skipped.append(SkippedItem(job_id=jid, reason=reason))
 
-    for jid, status, log_dir in targets:
-        if status in DELETABLE_STATUSES:
-            session.query(Job).filter(
-                Job.namespace == namespace, Job.job_id == jid
-            ).delete()
-            deleted.append(jid)
-            if log_dir:
-                log_dirs.append(log_dir)
-        elif status == "DELETING":
-            skipped.append(SkippedItem(job_id=jid, reason="deleting"))
-        elif status == "HELD":
-            skipped.append(SkippedItem(job_id=jid, reason="held"))
-        elif status in ACTIVE_STATUSES:
-            skipped.append(SkippedItem(job_id=jid, reason="running"))
-
-    return DeleteResponse(deleted=deleted, skipped=skipped, not_found=not_found, log_dirs=log_dirs)
+    return DeleteResponse(
+        deleted=[jid for jid, _ in deleted],
+        skipped=skipped,
+        not_found=not_found,
+        log_dirs=[log_dir for _, log_dir in deleted if log_dir],
+    )
 
 
 def reset(session: Session, namespace: str) -> tuple[int, dict]:
