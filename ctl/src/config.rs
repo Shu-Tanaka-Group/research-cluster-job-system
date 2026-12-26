@@ -12,7 +12,8 @@ pub struct Config {
 pub struct DatabaseConfig {
     pub database: String,
     pub user: String,
-    pub password: String,
+    /// Needed only when pg_hba.conf requires a password for loopback connections.
+    pub password: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -55,5 +56,39 @@ impl Config {
             PathBuf::from(home).join(".config")
         };
         Ok(config_dir.join("cjobctl").join("config.toml"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_database_config_with_password() {
+        let config: Config = toml::from_str(
+            r#"
+            [database]
+            database = "cjob"
+            user = "cjob"
+            password = "secret"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.database.password.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn test_database_config_without_password() {
+        let config: Config = toml::from_str(
+            r#"
+            [database]
+            database = "cjob"
+            user = "cjob"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.database.database, "cjob");
+        assert_eq!(config.database.user, "cjob");
+        assert_eq!(config.database.password, None);
     }
 }

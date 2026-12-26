@@ -139,11 +139,12 @@ Create `~/.config/cjobctl/config.toml`.
 [database]
 database = "cjob"
 user = "cjob"
-password = "xxx"
 
 [kubernetes]
 namespace = "cjob-system"
 ```
+
+In the standard configuration, the DB password does not need to be set. For the conditions under which `password` is needed, see [cjobctl.md](architecture/cjobctl.md) §4.
 
 When executing DB commands, `kubectl port-forward` is automatically started and stopped (`kubectl` must be in PATH).
 

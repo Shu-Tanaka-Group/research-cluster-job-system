@@ -72,13 +72,27 @@ Notes:
 [database]
 database = "cjob"
 user = "cjob"
-password = "xxx"
 
 [kubernetes]
 namespace = "cjob-system"   # default when omitted
 ```
 
 `host` / `port` are managed by automatic port-forward, so no configuration is needed.
+
+`password` in `[database]` is optional and is not set in the standard configuration (`k8s/base/postgres/statefulset.yaml`). This is because PostgreSQL sees a connection made via `kubectl port-forward` as coming from a loopback address inside the Pod, and the `pg_hba.conf` that the `postgres:16` image creates at initialization allows connections from loopback with `trust` (no password). To avoid keeping an unused DB password in plain text on the administrator's local PC, do not include it unless it is needed.
+
+`password` is needed in configurations where `pg_hba.conf` requires a password for connections from loopback as well (for example, when the DB was initialized with `POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256`). Since `POSTGRES_INITDB_ARGS` takes effect only when the DB is initialized, judge by the actual contents of `pg_hba.conf`, not by whether the environment variable is present. In such a configuration, set it as follows.
+
+```toml
+[database]
+database = "cjob"
+user = "cjob"
+password = "<password>"
+```
+
+If `password` is omitted in such a configuration, DB commands fail with `Failed to connect to database via port-forward`, and `password missing` is shown as the cause.
+
+In the standard configuration, anyone who can run `port-forward` in the `cjob-system` namespace can connect to the DB without a password. What protects DB operations by cjobctl is Kubernetes permissions, not the DB password.
 
 The configuration file is looked up at `$XDG_CONFIG_HOME/cjobctl/config.toml`, defaulting to `~/.config/cjobctl/config.toml` when `XDG_CONFIG_HOME` is not set (the same rule as the `cjob` CLI). The OS-specific standard configuration directory (such as `~/Library/Application Support` on macOS) is not used; the path is identical on all platforms.
 
@@ -841,6 +855,6 @@ For the SQL queries executed by each command, refer to the corresponding files u
 | Target users | General users | Cluster administrators |
 | Execution environment | User Pod inside K8s cluster | Administrator's local PC |
 | Communication target | Submit API (HTTP) | PostgreSQL (direct) + K8s API |
-| Authentication | ServiceAccount JWT | kubeconfig + DB password |
+| Authentication | ServiceAccount JWT | kubeconfig (plus the DB password in configurations where the DB requires it; see §4) |
 | Operation scope | Only jobs in own namespace | All namespaces |
 | Distribution method | `cjob update` (via Submit API) | Build from source |

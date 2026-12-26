@@ -94,12 +94,13 @@ Integration tests are automatically skipped in environments where Docker is not 
 | `src/main.rs` | `parse_duration` / `parse_time_limit_range` / `shell_quote` / `pick_fallback_image`, etc. | 39 | Parsing time specifications (seconds / s / m / h / d suffixes / whitespace / invalid values / overflow) / parsing time_limit range specifications (h / m / d / mixed units / seconds / open-ended / no colon / empty range / invalid values / lower-bound >= upper-bound error) / obtaining the submitting Pod image (`CJOB_IMAGE` preferred / `JUPYTER_IMAGE` fallback / empty string treated as unset / None when both are unset) |
 | `src/display.rs` | `format_duration` / `format_time_limit` | 16 | Time display formatting (days / hours / minutes) / remaining time calculation for RUNNING / non-RUNNING / fallback for invalid dates |
 | **Rust (cjobctl)** | | | |
+| `src/config.rs` | Loading `DatabaseConfig` | 2 | Configuration file with `password` (backward compatibility) / configuration file with `password` omitted |
 | `src/cmd/cli_deploy.rs` | `run` (validation) | 4 | Error on --release + pre-release / validation order for stable and pre-release × release flag |
 | `src/cmd/cli_list.rs` | `parse_versions` / `sort_versions` | 9 | Parsing ls output (latest excluded / empty input / unparseable entries) / sorting (descending / pre-release priority / reproducing the design doc output example) |
 | `src/cmd/cli_set_latest.rs` | `run` (validation) | 2 | Rejection of pre-release versions (beta / rc) |
 | `src/cmd/config/set.rs` | `validate_resource_flavors` / `validate_against_configmap` | 30 | Structural validation of `RESOURCE_FLAVORS`. Success cases (names returned in definition order / `gpu_resource_name` omitted or null / `image` specified, omitted, or null / multi-line ConfigMap value) / invalid JSON / non-array / empty array / non-object element / required field missing, empty, or non-string / empty `gpu_resource_name` / empty or non-string `image` / unknown field / duplicate `name` / `label_selector` form (no `=`, two `=`, one side empty) / all violations reported together. Consistency with `DEFAULT_FLAVOR` (when setting `RESOURCE_FLAVORS`: match, mismatch, warning when unset, surrounding whitespace ignored; when setting `DEFAULT_FLAVOR`: match, mismatch, warning and skip when `RESOURCE_FLAVORS` is unset or broken) / unrelated keys pass through |
 
-**Total: Python 515 + Python integration 33 + Rust (cli) 72 + Rust (cjobctl) 58 = 678 tests**
+**Total: Python 515 + Python integration 33 + Rust (cli) 72 + Rust (cjobctl) 60 = 680 tests**
 
 ### Not Tested
 

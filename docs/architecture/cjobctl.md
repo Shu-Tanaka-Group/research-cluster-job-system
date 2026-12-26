@@ -70,13 +70,27 @@ clusters:
 [database]
 database = "cjob"
 user = "cjob"
-password = "xxx"
 
 [kubernetes]
 namespace = "cjob-system"   # 省略時デフォルト
 ```
 
 `host` / `port` は自動 port-forward が管理するため設定不要。
+
+`[database]` の `password` は省略可能であり、標準構成（`k8s/base/postgres/statefulset.yaml`）では設定しない。`kubectl port-forward` 経由の接続は PostgreSQL からは Pod 内の loopback アドレスからの接続に見え、`postgres:16` イメージが初期化時に作る `pg_hba.conf` は loopback からの接続を `trust`（パスワードなし）で許可するためである。使われない DB パスワードを管理者のローカル PC に平文で置かないよう、必要な場合以外は記載しない。
+
+`password` が必要になるのは、`pg_hba.conf` が loopback からの接続にもパスワードを求める構成（`POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256` を指定して初期化した場合など）である。`POSTGRES_INITDB_ARGS` は DB の初期化時にのみ効くため、判断は環境変数の有無ではなく、実際の `pg_hba.conf` の内容で行う。この構成では次のように設定する。
+
+```toml
+[database]
+database = "cjob"
+user = "cjob"
+password = "<password>"
+```
+
+この構成で `password` を省略すると、DB コマンドは `Failed to connect to database via port-forward` で失敗し、原因として `password missing` が表示される。
+
+標準構成では、`cjob-system` namespace で `port-forward` を実行できる人は、パスワードなしで DB に接続できる。cjobctl による DB 操作を保護しているのは DB パスワードではなく、Kubernetes の権限である。
 
 設定ファイルの探索先は `$XDG_CONFIG_HOME/cjobctl/config.toml`、`XDG_CONFIG_HOME` が未設定の場合は `~/.config/cjobctl/config.toml` をデフォルトとする（`cjob` CLI と同じ規則）。OS ごとの標準設定ディレクトリ（macOS の `~/Library/Application Support` 等）は使用せず、全プラットフォームで同一のパスとする。
 
@@ -839,6 +853,6 @@ ctl/
 | 対象ユーザー | 一般ユーザー | クラスタ管理者 |
 | 実行環境 | K8s クラスタ内の User Pod | 管理者のローカル PC |
 | 通信先 | Submit API（HTTP） | PostgreSQL（直接）+ K8s API |
-| 認証 | ServiceAccount JWT | kubeconfig + DB パスワード |
+| 認証 | ServiceAccount JWT | kubeconfig（DB が要求する構成では DB パスワードも使用。§4 参照） |
 | 操作範囲 | 自身の namespace のジョブのみ | 全 namespace |
 | 配布方法 | `cjob update`（Submit API 経由） | ソースからビルド |
