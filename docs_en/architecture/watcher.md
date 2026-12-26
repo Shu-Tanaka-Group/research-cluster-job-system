@@ -11,6 +11,7 @@ The Watcher / Reconciler reflects the execution state on the Kubernetes side int
 - Transitioning to `RUNNING` / `SUCCEEDED` / `FAILED`
 - Enforcing the time limit (`time_limit_seconds`)
 - Requeueing jobs stalled in `DISPATCHED` back to `QUEUED` (guard for unschedulable jobs)
+- Transitioning jobs whose container image cannot be pulled to `FAILED` (image pull failure detection)
 - Deleting K8s Jobs for `CANCELLED` jobs
 - Deleting K8s Jobs, deleting DB records, and resetting counters for `DELETING` jobs
 - Detecting orphan Jobs
@@ -129,14 +130,16 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
     - `status = 'DISPATCHED'`
     - `dispatched_at IS NOT NULL` and `dispatched_at + WATCHER_DISPATCH_TIMEOUT_SEC < NOW()`
     - a corresponding K8s Job exists in the K8s Job list fetched this cycle
+    - not excluded by image pull failure detection (Step 11)
 
     Restricting to jobs whose K8s Job exists is required because a job whose K8s Job has disappeared falls under Step 8 (FAILED transition); requeueing it here would disable that self-healing path.
 
-    **The decision is based purely on elapsed time.** Pod `status.conditions` (`PodScheduled=False` / reason `Unschedulable`) is not inspected, for the following reasons.
+    **The decision that a job is unschedulable is based purely on elapsed time.** Pod `status.conditions` (`PodScheduled=False` / reason `Unschedulable`) is not inspected. Pod state is used only to exclude jobs that are failing to pull their image, and that information is received from Step 11 (this step does not fetch Pods). The decision is based purely on elapsed time for the following reasons.
 
-    - No additional API cost for fetching Pods
     - Stalls where Kueue has not admitted the job (no Pod exists yet) are rescued through the same path. For a last line of defence, catching stalls regardless of cause is more robust
-    - A requeue is a harmless operation that never loses the job, so the accuracy requirement on the decision is low. Setting the threshold long enough avoids catching legitimate startup delays such as image pulls or PVC attach waits
+    - A requeue is a harmless operation that never loses the job, so the accuracy requirement on the decision is low. Setting the threshold long enough avoids catching legitimate startup delays such as slow image pulls or PVC attach waits
+
+    **Deferral on cycles where fetching Pods failed:** for a job whose Pods could not be fetched in Step 11, it is unknown whether the job is failing to pull its image or has not been placed. To avoid requeueing the former because of a temporary API error, the requeue is deferred until the time elapsed since `dispatched_at` reaches `WATCHER_DISPATCH_TIMEOUT_SEC + WATCHER_IMAGE_PULL_TIMEOUT_SEC` (default 40 minutes). A job placed within `WATCHER_DISPATCH_TIMEOUT_SEC` reaches the Step 11 threshold by this time at the latest. The limit exists so that this step still works when fetching keeps failing (e.g. a 403 caused by an RBAC misconfiguration). A job whose `status.active` is 0 is known to have no Pod, so its requeue is not deferred.
 
     **Processing order:** as in Step 9, the K8s Job is deleted with `propagation_policy="Background"` and the DB is updated **only after the deletion is confirmed to have succeeded (404 included)**. A job whose deletion fails stays `DISPATCHED` and is retried on the next cycle. The reverse order would let a surviving K8s Job transition to `RUNNING` / `SUCCEEDED` afterwards, so a job that was supposed to be back in `QUEUED` would run twice.
 
@@ -159,8 +162,56 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
     **Expected constraints:**
 
     - Detection granularity is the scan cycle interval (`DISPATCH_BUDGET_CHECK_INTERVAL_SEC`, default 10 seconds), a negligible error against a 30-minute threshold
-    - Jobs whose image pull or PVC attach takes longer than the threshold are requeued. A requeue never loses the job, and the image layer cache remains on the node, so re-dispatch is fast. The backoff wait is still incurred
+    - Jobs whose image pull (slow, not failing) or PVC attach takes longer than the threshold are requeued. A requeue never loses the job, and the image layer cache remains on the node, so re-dispatch is fast. The backoff wait is still incurred
     - `WATCHER_DISPATCH_TIMEOUT_SEC` must be set well above the gap filling stall threshold (`GAP_FILLING_STALL_THRESHOLD_SEC`, default 300 seconds), so gap filling has time to attempt its own rescue (starting a large job through time-direction gap filling) before this last line of defence fires
+
+11. Transition jobs whose image cannot be pulled to `FAILED` (image pull failure detection)
+
+    When a job specifies a nonexistent tag or a malformed image name, its Pod stays `Pending` without being able to start the container. The K8s Job gets no Complete / Failed condition, so the decision in Step 2 cannot detect this. If left to the stall guard (Step 10), a job that will never recover by waiting repeats requeue and re-dispatch. This step inspects the Pod state and settles these jobs as `FAILED` before the stall guard runs.
+
+    **Targets:** jobs with `status = 'DISPATCHED'` whose K8s Job has `status.active > 0` and `status.ready == 0` (including unset). Jobs waiting for Kueue to admit them have `active` 0 and no Pod, so they are not targeted. `RUNNING` jobs are not targeted either and are left to time-limit enforcement (Step 9). If even one Pod is running, the image name is correct, and an image pull failure on some nodes should not stop the entire sweep.
+
+    **Decision:** fetch the Pods of the target jobs (§5.4) and inspect `status.containerStatuses[].state.waiting.reason`.
+
+    | reason | Decision |
+    |---|---|
+    | `InvalidImageName` | `FAILED` as soon as it is detected. The image name is malformed, and waiting does not resolve it |
+    | `ErrImagePull` / `ImagePullBackOff` / `RegistryUnavailable` / `SignatureValidationFailed` | `FAILED` if at least `WATCHER_IMAGE_PULL_TIMEOUT_SEC` (default 600 seconds) has elapsed since the Pod was placed on a node. These also occur during temporary registry failures, so failing immediately would also fail jobs that would run after a wait |
+
+    `RegistryUnavailable` and `SignatureValidationFailed` are reasons that kubelet sets instead of `ErrImagePull` depending on the type of error the container runtime returns. While waiting for the next attempt, the reason is `ImagePullBackOff` in every case.
+
+    - Elapsed time is measured from `lastTransitionTime` of the Pod's `PodScheduled` condition (`status: True`). The waiting reason carries no timestamp, but this time can be read directly from the Pod, so no DB column is needed to store the detection time
+    - For a job with multiple Pods, such as a sweep, the entire job becomes `FAILED` as soon as any one Pod satisfies the condition. All Pods of the same sweep use the same image, so if the image name is wrong, every Pod fails
+    - Pods being deleted (`metadata.deletionTimestamp` is set) are not inspected. The K8s Job name does not change on re-dispatch, so a leftover Pod from the previous attempt could cause the new job to be wrongly marked `FAILED`
+
+    **Processing order:** as in Step 9, the K8s Job is deleted with `propagation_policy="Background"` and the DB is updated **only after the deletion is confirmed to have succeeded (404 included)**. A job whose deletion fails stays `DISPATCHED` and is retried on the next cycle.
+
+    **DB update content:**
+
+    - Set `status` to `FAILED` and `finished_at` to the current time
+    - Set `last_error` to the image name and reason (e.g. `"image pull failed: ErrImagePull (image: your-registry/cjob-cuda:9.9.9)"`)
+    - Append `FAILED` to `job_events`
+    - Increment `cjob_jobs_completed_total{status="failed"}`
+
+    **Usage:** usage (`namespace_daily_usage`) is not added because the job never ran. However, for a sweep that has completed or failed tasks (`status.succeeded > 0` or `status.failed > 0` on the K8s Job), usage is added via the same calculation as the completion fallback (Step 2). Short tasks can complete before the Watcher observes `RUNNING`, so tasks may already have run even though the job is `DISPATCHED`. Without this, a sweep in which only some Pods fail to pull the image could be used to run tasks without recording usage.
+
+    **Relationship with the stall guard:** this step measures from the `PodScheduled` time, while the stall guard measures from `dispatched_at`. If the wait for Kueue admission and for a free node is long, the stall guard would therefore fire before this step's threshold is reached, and the elapsed time would restart from zero on every re-dispatch. To prevent this, the following jobs are excluded from the stall guard.
+
+    - Jobs that are failing to pull their image but have not reached the threshold. They either become `RUNNING` when the pull succeeds or `FAILED` when the threshold is reached, so they never remain `DISPATCHED`. A Pod whose `PodScheduled` time cannot be obtained cannot be checked against the threshold, so it is not grounds for exclusion
+    - Jobs that satisfied the condition for `FAILED` but whose K8s Job deletion failed. Without the exclusion, the stall guard could requeue them to `QUEUED` in the same cycle
+
+    Jobs with no Pod yet and jobs whose Pod has not been placed remain targets of the stall guard. Because of this exclusion, `WATCHER_IMAGE_PULL_TIMEOUT_SEC` does not need to be shorter than `WATCHER_DISPATCH_TIMEOUT_SEC`.
+
+    For jobs in a namespace whose Pods could not be fetched, this step does nothing and the stall guard defers the requeue (Step 10).
+
+    **Disabling:** setting `WATCHER_IMAGE_PULL_TIMEOUT_SEC` to 0 or less disables detection for every reason except `InvalidImageName`. In that case, neither the exclusion from the stall guard nor the deferral of the requeue applies (otherwise the jobs would remain `DISPATCHED`). `InvalidImageName` always becomes `FAILED` as soon as it is detected, regardless of this setting.
+
+    **Execution position:** run after Step 9 and before Step 10. Running after Step 4 keeps jobs that transitioned to `RUNNING` or a terminal state in this cycle out of the targets.
+
+    **Expected constraints:**
+
+    - What is measured is the time since placement, not how long the pull has been failing. If the pull fails after a PVC attach that took longer than the threshold, or after the pull of a large image ran longer than the threshold, the job becomes `FAILED` on a single detection even if the failure is temporary
+    - For a sweep in which only short tasks have completed and `RUNNING` has not been observed, an image pull failure on a particular node that lasts until the threshold makes the entire sweep `FAILED` even if the image name is correct. If such sweeps were not targeted, the stall guard would requeue them and the completed tasks would run again, so `FAILED` is preferred
 
 **Relationship between the stall guard and gap filling:**
 
@@ -244,7 +295,7 @@ An append-only recording approach is adopted, so once recorded, node names are n
 
 ### 4.4 Resource Usage Addition
 
-On RUNNING transition, add `time_limit_seconds × resource_amount × parallelism`. This reflects the maximum concurrent resource usage, ensuring sweep jobs are appropriately weighted in DRF fairness calculations. When RUNNING is not observed and completion occurs directly, the completion fallback in §3 adds usage via the same calculation.
+On RUNNING transition, add `time_limit_seconds × resource_amount × parallelism`. This reflects the maximum concurrent resource usage, ensuring sweep jobs are appropriately weighted in DRF fairness calculations. When RUNNING is not observed and completion occurs directly, the completion fallback in §3 adds usage via the same calculation. When a job becomes FAILED due to an image pull failure without RUNNING being observed, usage is also added via the same calculation if any task has completed or failed (see §3 Step 11).
 
 ### 4.5 Handling on CANCELLED
 
@@ -286,16 +337,17 @@ DB reads during the reconcile cycle suppress resident memory by the following st
 - **Fetching DELETING jobs**: A namespace-wide fetch is retained because DELETING Phase 2 requires per-namespace cleanup determination (the number of DELETING jobs is typically small, so memory impact is minor).
 - **Step 8 DISPATCHED / RUNNING reconciliation**: For existence checks, only the `(namespace, job_id)` tuples are SELECTed. For Jobs not present in `k8s_map`, a targeted ORM query loads the rows for FAILED transition and event insertion.
 - **Step 10 DISPATCHED stall decision**: Targets are limited to DISPATCHED jobs whose K8s Job was observed, so the `(namespace, job_id) -> Job` map already loaded above is scanned directly. No dedicated DB query is issued.
+- **Step 11 image pull failure detection**: As in Step 10, the already loaded map is scanned.
 
 ### 5.4 Per-Namespace Batching of Pod Fetches
 
-`CoreV1Api.list_namespaced_pod()`, used for `node_name` recording during reconcile, was called per Job with `label_selector=job-name=...` (N+1 API calls with respect to the number of Jobs). This is consolidated into a per-namespace cache.
+`node_name` recording during reconcile and image pull failure detection (§3 Step 11) use Pod information fetched with `CoreV1Api.list_namespaced_pod()`. Calling it per Job with `label_selector=job-name=...` would result in N+1 API calls with respect to the number of Jobs, so the calls are consolidated into a per-namespace cache.
 
-- The first time a Pod is needed for a namespace within the reconcile cycle, `list_namespaced_pod(namespace, label_selector="job-name")` is called once and a map from `job-name` label to `[node_name, ...]` is constructed.
+- The first time a Pod is needed for a namespace within the reconcile cycle, `list_namespaced_pod(namespace, label_selector="job-name")` is called once and maps from the `job-name` label to the list of node names and to the list of image pull failures (reason, image name, and `PodScheduled` time) are constructed. The raw Pod objects are discarded after the maps are constructed.
 - Subsequent Jobs in the same namespace are resolved from the cache.
 - The cache is discarded at the end of the cycle.
 
-As a result, the number of API calls scales only with the number of namespaces, and at most one `V1PodList` is retained at a time. Pod fetch failures continue to treat the affected Job's node name as empty, and reconcile continues.
+As a result, the number of API calls scales only with the number of namespaces, and at most one `V1PodList` is retained at a time. When fetching Pods fails (API errors and connection errors), reconcile continues. The failure itself is also cached, and the fetch is not retried in the same cycle. `node_name` recording treats the affected Job's node name as empty. Image pull failure detection distinguishes this from "no Pod exists", and the stall guard defers the requeue (see §3 Step 10).
 
 ### 5.5 Configuration
 
@@ -305,5 +357,6 @@ As a result, the number of API calls scales only with the number of namespaces, 
 | `WATCHER_DISPATCH_GRACE_SEC` | 30 | Grace period (seconds) before Step 8 marks a DISPATCHED job as FAILED due to a missing K8s Job. Until this much time has elapsed since `dispatched_at`, a missing K8s Job does not trigger the FAILED transition. Guards against the race between the Dispatcher and the Watcher's reconcile cycle. Recommended: at least 2x `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` |
 | `WATCHER_DISPATCH_TIMEOUT_SEC` | 1800 (30 min) | Stall tolerance (seconds) before Step 10 requeues a DISPATCHED job to QUEUED. A job that does not reach RUNNING within this much time after `dispatched_at` is treated as unschedulable. Set it well above `GAP_FILLING_STALL_THRESHOLD_SEC` (default 300 seconds) |
 | `WATCHER_DISPATCH_BACKOFF_MAX_SEC` | 7200 (2 hours) | Ceiling (seconds) for Step 10's exponential backoff. However many requeues occur, `retry_after` is never set further ahead than this |
+| `WATCHER_IMAGE_PULL_TIMEOUT_SEC` | 600 (10 minutes) | Seconds until Step 11 transitions a job that is failing to pull its image to FAILED. Measured from when the Pod was placed on a node. 0 or less disables detection except for `InvalidImageName` |
 
 These settings are registered as standard keys in the `cjob-config` ConfigMap and can be updated via `cjobctl config set <key> <value>` (see [cjobctl.md](cjobctl.md) §`cjobctl config set`). After updating, apply the change with `cjobctl system restart watcher`.

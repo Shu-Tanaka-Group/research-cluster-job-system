@@ -79,6 +79,7 @@ def run():
                 dispatch_backoff_max_sec=(
                     settings.WATCHER_DISPATCH_BACKOFF_MAX_SEC
                 ),
+                image_pull_timeout_sec=settings.WATCHER_IMAGE_PULL_TIMEOUT_SEC,
             )
             session.commit()
         except Exception:

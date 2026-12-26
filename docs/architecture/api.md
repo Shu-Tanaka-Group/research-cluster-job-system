@@ -254,7 +254,7 @@ CLI が受け付ける `_INDEX_` プレースホルダーは CLI クライアン
 
 **後方互換**: 旧 CLI は `image` を必ず送るため、優先順位 1 で常に採用され従来どおりの動作となる。ただし旧 CLI では flavor 既定イメージが適用されないため、この機能を利用するには CLI の更新が必要である（[migration/unreleased.md](../migration/unreleased.md) 参照）。
 
-Submit API は許可イメージのリストを持たない。使用可能なイメージの制限は Kyverno の `restrict-job-image` ポリシー（[deployment.md](../deployment.md) §14）に委ね、enforcement のレイヤを二重に持たない。このため許可されないイメージや存在しないタグを指定してもジョブは受理され、dispatch 後の admission 拒否または `ImagePullBackOff` で失敗する。
+Submit API は許可イメージのリストを持たない。使用可能なイメージの制限は Kyverno の `restrict-job-image` ポリシー（[deployment.md](../deployment.md) §14）に委ね、enforcement のレイヤを二重に持たない。このため許可されないイメージや存在しないタグを指定してもジョブは受理され、dispatch 後の admission 拒否、またはイメージ pull 失敗の検知（[watcher.md](watcher.md) §3 ステップ 11）によって FAILED になる。
 
 ## 3. GET /v1/jobs
 

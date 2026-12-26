@@ -70,6 +70,10 @@ class Settings(BaseSettings):
     # a chance to rescue the job before the guard fires.
     WATCHER_DISPATCH_TIMEOUT_SEC: int = 1800        # 30 minutes
     WATCHER_DISPATCH_BACKOFF_MAX_SEC: int = 7200    # 2 hours
+    # Image pull failure detection (watcher.md §3 Step 11). Measured from when
+    # the Pod was placed on a node. 0 or less disables it, except for
+    # InvalidImageName.
+    WATCHER_IMAGE_PULL_TIMEOUT_SEC: int = 600       # 10 minutes
 
     # Submit API
     MAX_QUEUED_JOBS_PER_NAMESPACE: int = 500
@@ -182,6 +186,7 @@ WATCHER_CONFIG_KEYS = (
     "WATCHER_DISPATCH_GRACE_SEC",
     "WATCHER_DISPATCH_TIMEOUT_SEC",
     "WATCHER_DISPATCH_BACKOFF_MAX_SEC",
+    "WATCHER_IMAGE_PULL_TIMEOUT_SEC",
     "RESOURCE_QUOTA_NAME",
     "RESOURCE_QUOTA_SYNC_INTERVAL_SEC",
     "USER_NAMESPACE_LABEL",

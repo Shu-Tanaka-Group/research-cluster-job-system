@@ -13,7 +13,7 @@ ResourceQuota functions not as an equal distribution mechanism, but as a safety 
 
 Configuration rationale:
 - CPU / memory: Set slightly larger than the cluster total and rely on Kueue's admission control. Includes headroom for Job Pods (up to dispatch_limit) plus other compute resources the user is using (e.g., job submission Pods and data analysis Pods).
-- Job count: Set taking into account dispatch_limit(32) and `ttlSecondsAfterFinished`(300 seconds = 5 minutes). Since SUCCEEDED/FAILED K8s Jobs are not explicitly deleted by the Watcher and remain until TTL expires, the quota is set with enough margin so that the sum of running jobs (max 32) and completed jobs within the TTL window does not exceed the ResourceQuota → 50. With the shortened TTL, the probability of reaching the quota in normal operation is extremely low. Because the sweep feature (capable of running hundreds to thousands of tasks in a single Job) is available, limiting the number of Jobs does not practically limit computational capacity.
+- Job count: Set taking into account dispatch_limit(32) and `ttlSecondsAfterFinished`(300 seconds = 5 minutes). Since SUCCEEDED/FAILED K8s Jobs remain until TTL expires, except those the Watcher deletes on the transition to FAILED (time limit exceeded and image pull failure, [watcher.md](watcher.md) §3 Steps 9 and 11), the quota is set with enough margin so that the sum of running jobs (max 32) and completed jobs within the TTL window does not exceed the ResourceQuota → 50. With the shortened TTL, the probability of reaching the quota in normal operation is extremely low. Because the sweep feature (capable of running hundreds to thousands of tasks in a single Job) is available, limiting the number of Jobs does not practically limit computational capacity.
 - GPU: Set according to the total number of GPUs on GPU nodes. Setting to `"0"` prevents that user from running GPU jobs. Set to `"0"` or omit the GPU-related entries for users who do not use GPUs.
 
 ```yaml
@@ -62,7 +62,7 @@ Dispatcher scans → dispatch_budget check (DISPATCH_BUDGET_PER_NAMESPACE: limit
 K8s Job created → count/jobs.batch check (limit of 50)
 ```
 
-Why `count/jobs.batch` is set to 50: Even when operating within the dispatch_budget limit, SUCCEEDED/FAILED K8s Jobs remain on K8s until TTL (5 minutes) expires, so the quota is set to absorb the total of running jobs and completed jobs awaiting TTL. With a TTL of 300 seconds (5 minutes), accumulation of TTL-waiting jobs is minimal for long- to medium-duration jobs, leaving ample headroom below 50. If short-lived jobs cycling rapidly temporarily reach the quota, it naturally recovers after TTL expiration, and the Dispatcher auto-recovers via retry.
+Why `count/jobs.batch` is set to 50: Even when operating within the dispatch_budget limit, SUCCEEDED/FAILED K8s Jobs (except those the Watcher deletes on the transition to FAILED) remain on K8s until TTL (5 minutes) expires, so the quota is set to absorb the total of running jobs and completed jobs awaiting TTL. With a TTL of 300 seconds (5 minutes), accumulation of TTL-waiting jobs is minimal for long- to medium-duration jobs, leaving ample headroom below 50. If short-lived jobs cycling rapidly temporarily reach the quota, it naturally recovers after TTL expiration, and the Dispatcher auto-recovers via retry.
 
 **Relationship between `count/jobs.batch` and flavor-aware budget:** Since dispatch_budget is 32 per `(namespace, flavor)`, the theoretical maximum active jobs per namespace is `32 × number of flavors` (64 for 2 flavors), which may exceed `count/jobs.batch` (50). The Dispatcher pre-checks the remaining job count for `count/jobs.batch` using `hard_count` / `used_count` from the `namespace_resource_quotas` table to suppress dispatches that would exceed it (see [dispatcher.md](dispatcher.md) §2.5).
 
@@ -95,6 +95,14 @@ See [dispatcher.md](dispatcher.md) §2.4 for details on gap filling.
 | `WATCHER_DISPATCH_BACKOFF_MAX_SEC` | ConfigMap | 7200 (2 hours) | Watcher | Per job | Ceiling for the exponential backoff written to `retry_after` on requeue. |
 
 See [watcher.md](watcher.md) §3 Step 10 for details on the DISPATCHED stall guard.
+
+### Settings for Image Pull Failure Detection
+
+| Setting | Location | Value | Managed By | Scope | Description |
+|---|---|---|---|---|---|
+| `WATCHER_IMAGE_PULL_TIMEOUT_SEC` | ConfigMap | 600 (10 minutes) | Watcher | Per job | Jobs still failing to pull their image after this many seconds have elapsed since the Pod was placed on a node are transitioned to FAILED. Adjust according to how long to wait out a registry failure. 0 or less disables detection (a malformed image name always becomes FAILED as soon as it is detected, regardless of this setting). |
+
+See [watcher.md](watcher.md) §3 Step 11 for details on image pull failure detection.
 
 ### Settings Related to per-node bin-packing Pre-check
 

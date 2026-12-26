@@ -3,13 +3,21 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from kubernetes.client import (
+    V1ContainerState,
+    V1ContainerStateWaiting,
+    V1ContainerStatus,
     V1Job,
     V1JobCondition,
     V1JobStatus,
     V1ListMeta,
     V1ObjectMeta,
+    V1Pod,
+    V1PodCondition,
+    V1PodSpec,
+    V1PodStatus,
 )
 from kubernetes.client.rest import ApiException
+from urllib3.exceptions import MaxRetryError
 
 from cjob.metrics import JOBS_COMPLETED_TOTAL, JOBS_UNSCHEDULABLE_REQUEUED_TOTAL
 from cjob.models import Job, JobEvent, NamespaceDailyUsage, UserJobCounter
@@ -26,6 +34,14 @@ from cjob.watcher.reconciler import (
 
 
 NS = "alice"
+
+
+@pytest.fixture(autouse=True)
+def core_v1_api():
+    """Keep Pod lookups off the network; no Pods exist by default."""
+    with patch("cjob.watcher.reconciler.k8s_client.CoreV1Api") as mock_cls:
+        mock_cls.return_value.list_namespaced_pod.return_value = MagicMock(items=[])
+        yield mock_cls.return_value
 
 
 def _light_condition(cond: V1JobCondition) -> LightJobCondition:
@@ -1277,6 +1293,33 @@ class TestNamespacePodNodeResolver:
         resolver = NamespacePodNodeResolver()
         assert resolver.resolve("alice", "cjob-alice-999") == []
 
+    def test_image_pull_failures_share_the_cached_fetch(self, core_v1_api):
+        core_v1_api.list_namespaced_pod.return_value.items = [
+            _make_pod("cjob-alice-1", "ErrImagePull"),
+            _make_pod("cjob-alice-2", None),
+        ]
+
+        resolver = NamespacePodNodeResolver()
+
+        assert resolver.resolve(NS, "cjob-alice-1") == ["node-1"]
+        (failure,) = resolver.image_pull_failures(NS, "cjob-alice-1")
+        assert (failure.reason, failure.image) == ("ErrImagePull", BAD_IMAGE)
+        assert resolver.image_pull_failures(NS, "cjob-alice-2") == []
+        assert core_v1_api.list_namespaced_pod.call_count == 1
+
+    @pytest.mark.parametrize("error", [
+        ApiException(status=503, reason="boom"),
+        MaxRetryError(pool=None, url="/", reason=None),
+    ])
+    def test_fetch_failure_is_distinguished_from_no_pods(self, core_v1_api, error):
+        core_v1_api.list_namespaced_pod.side_effect = error
+
+        resolver = NamespacePodNodeResolver()
+
+        assert resolver.image_pull_failures(NS, "cjob-alice-1") is None
+        assert resolver.resolve(NS, "cjob-alice-1") == []
+        assert core_v1_api.list_namespaced_pod.call_count == 1
+
 
 # ── Prometheus metrics ──
 
@@ -1798,3 +1841,315 @@ class TestDispatchStallGuard:
         assert db_session.get(Job, (NS, 1)).status == "QUEUED"
         assert db_session.get(Job, (NS, 2)).status == "DISPATCHED"
         mock_delete.assert_called_once_with(NS, "cjob-alice-1")
+
+
+# ── Step 11: image pull failures ──
+
+
+BAD_IMAGE = "registry/cjob-cuda:9.9.9"
+
+
+def _make_pod(job_name, reason, *, scheduled_ago=timedelta(0), terminating=False,
+              node="node-1"):
+    """Build a Pod placed ``scheduled_ago`` ago and waiting with ``reason``.
+
+    ``reason=None`` is a running container; ``scheduled_ago=None`` leaves out
+    the PodScheduled condition.
+    """
+    now = datetime.now(timezone.utc)
+    conditions = []
+    if scheduled_ago is not None:
+        conditions.append(V1PodCondition(
+            type="PodScheduled", status="True",
+            last_transition_time=now - scheduled_ago,
+        ))
+    waiting = V1ContainerStateWaiting(reason=reason) if reason else None
+    return V1Pod(
+        metadata=V1ObjectMeta(
+            labels={"job-name": job_name},
+            deletion_timestamp=now if terminating else None,
+        ),
+        spec=V1PodSpec(containers=[], node_name=node),
+        status=V1PodStatus(
+            conditions=conditions,
+            container_statuses=[V1ContainerStatus(
+                name="worker", image=BAD_IMAGE, image_id="", ready=False,
+                restart_count=0, state=V1ContainerState(waiting=waiting),
+            )],
+        ),
+    )
+
+
+@patch("cjob.watcher.reconciler._delete_k8s_job", return_value=True)
+class TestImagePullFailure:
+    """Test Step 11 and its interaction with the stall guard (Step 10)."""
+
+    DISPATCH_TIMEOUT = 1800
+    PULL_TIMEOUT = 600
+    OVER = timedelta(seconds=610)
+    UNDER = timedelta(seconds=590)
+    RETRYABLE = [
+        "ErrImagePull",
+        "ImagePullBackOff",
+        "RegistryUnavailable",
+        "SignatureValidationFailed",
+    ]
+
+    def _run(self, session, k8s_jobs=None, **overrides):
+        kwargs = dict(
+            dispatch_timeout_sec=self.DISPATCH_TIMEOUT,
+            image_pull_timeout_sec=self.PULL_TIMEOUT,
+        )
+        kwargs.update(overrides)
+        if k8s_jobs is None:
+            k8s_jobs = [_make_k8s_job(NS, 1, "cjob-alice-1", active=1, ready=0)]
+        reconcile_cycle(session, k8s_jobs, **kwargs)
+        session.expire_all()
+        return session.get(Job, (NS, 1))
+
+    @staticmethod
+    def _dispatched(session, job_id=1, ago=timedelta(minutes=15), **kwargs):
+        defaults = dict(
+            status="DISPATCHED",
+            dispatched_at=datetime.now(timezone.utc) - ago,
+            k8s_job_name=f"cjob-alice-{job_id}",
+        )
+        defaults.update(kwargs)
+        return _insert_job(session, job_id, **defaults)
+
+    @staticmethod
+    def _pods(core_v1_api, *pods):
+        core_v1_api.list_namespaced_pod.return_value.items = list(pods)
+
+    # -- Judgment per reason --
+
+    def test_invalid_image_name_fails_at_once(self, mock_delete, core_v1_api, db_session):
+        self._dispatched(db_session)
+        self._pods(core_v1_api, _make_pod("cjob-alice-1", "InvalidImageName"))
+        failed = JOBS_COMPLETED_TOTAL.labels(status="failed")
+        before = failed._value.get()
+
+        job = self._run(db_session)
+
+        assert job.status == "FAILED"
+        assert job.last_error == (
+            f"image pull failed: InvalidImageName (image: {BAD_IMAGE})"
+        )
+        assert job.finished_at is not None
+        assert job.started_at is None
+        mock_delete.assert_called_once_with(NS, "cjob-alice-1")
+        events = db_session.query(JobEvent).filter_by(namespace=NS, job_id=1).all()
+        assert [e.event_type for e in events] == ["FAILED"]
+        assert failed._value.get() - before == 1
+
+    @pytest.mark.parametrize("reason", RETRYABLE)
+    def test_retryable_reason_fails_after_threshold(
+        self, mock_delete, core_v1_api, db_session, reason
+    ):
+        self._dispatched(db_session)
+        self._pods(core_v1_api, _make_pod("cjob-alice-1", reason, scheduled_ago=self.OVER))
+
+        job = self._run(db_session)
+
+        assert job.status == "FAILED"
+        assert job.last_error == f"image pull failed: {reason} (image: {BAD_IMAGE})"
+
+    @pytest.mark.parametrize("reason", RETRYABLE)
+    def test_retryable_reason_is_tolerated_before_threshold(
+        self, mock_delete, core_v1_api, db_session, reason
+    ):
+        self._dispatched(db_session)
+        self._pods(core_v1_api, _make_pod("cjob-alice-1", reason, scheduled_ago=self.UNDER))
+
+        assert self._run(db_session).status == "DISPATCHED"
+        mock_delete.assert_not_called()
+
+    @pytest.mark.parametrize("reason", ["ContainerCreating", None])
+    def test_other_states_are_ignored(self, mock_delete, core_v1_api, db_session, reason):
+        self._dispatched(db_session)
+        self._pods(core_v1_api, _make_pod("cjob-alice-1", reason, scheduled_ago=self.OVER))
+
+        assert self._run(db_session).status == "DISPATCHED"
+        mock_delete.assert_not_called()
+
+    def test_terminating_pod_is_ignored(self, mock_delete, core_v1_api, db_session):
+        """A Pod of the previous attempt has the same job-name label."""
+        self._dispatched(db_session)
+        self._pods(
+            core_v1_api,
+            _make_pod("cjob-alice-1", "InvalidImageName", terminating=True),
+        )
+
+        assert self._run(db_session).status == "DISPATCHED"
+        mock_delete.assert_not_called()
+
+    def test_delete_failure_keeps_dispatched(self, mock_delete, core_v1_api, db_session):
+        """The stall guard must not requeue the job in the same cycle either."""
+        mock_delete.return_value = False
+        self._dispatched(db_session, ago=timedelta(hours=2))
+        self._pods(core_v1_api, _make_pod("cjob-alice-1", "InvalidImageName"))
+
+        job = self._run(db_session)
+
+        assert job.status == "DISPATCHED"
+        assert job.last_error is None
+        mock_delete.assert_called_once_with(NS, "cjob-alice-1")
+
+    # -- Which jobs are inspected --
+
+    def test_sweep_fails_when_any_pod_fails(self, mock_delete, core_v1_api, db_session):
+        self._dispatched(db_session, completions=3, parallelism=2)
+        self._pods(
+            core_v1_api,
+            _make_pod("cjob-alice-1", "ContainerCreating", scheduled_ago=self.OVER),
+            _make_pod("cjob-alice-1", "ErrImagePull", scheduled_ago=self.OVER),
+        )
+        k8s_jobs = [_make_sweep_k8s_job(NS, 1, "cjob-alice-1", active=2, ready=0)]
+
+        assert self._run(db_session, k8s_jobs).status == "FAILED"
+
+    @pytest.mark.parametrize("status", ["DISPATCHED", "RUNNING"])
+    def test_sweep_with_a_running_pod_is_not_inspected(
+        self, mock_delete, core_v1_api, db_session, status
+    ):
+        self._dispatched(
+            db_session, status=status, completions=3, parallelism=2,
+            started_at=datetime.now(timezone.utc) if status == "RUNNING" else None,
+        )
+        self._pods(
+            core_v1_api,
+            _make_pod("cjob-alice-1", "ErrImagePull", scheduled_ago=self.OVER),
+        )
+        k8s_jobs = [_make_sweep_k8s_job(NS, 1, "cjob-alice-1", active=2, ready=1)]
+
+        assert self._run(db_session, k8s_jobs).status == "RUNNING"
+        mock_delete.assert_not_called()
+
+    def test_pods_are_not_fetched_without_active_pods(
+        self, mock_delete, core_v1_api, db_session
+    ):
+        self._dispatched(db_session)
+        k8s_jobs = [_make_k8s_job(NS, 1, "cjob-alice-1", active=0, ready=0)]
+
+        assert self._run(db_session, k8s_jobs).status == "DISPATCHED"
+        core_v1_api.list_namespaced_pod.assert_not_called()
+
+    # -- Resource usage --
+
+    def test_no_usage_when_nothing_ran(self, mock_delete, core_v1_api, db_session):
+        self._dispatched(db_session, completions=3, parallelism=2)
+        self._pods(core_v1_api, _make_pod("cjob-alice-1", "InvalidImageName"))
+        k8s_jobs = [_make_sweep_k8s_job(NS, 1, "cjob-alice-1", active=2, ready=0)]
+
+        assert self._run(db_session, k8s_jobs).status == "FAILED"
+        assert db_session.query(NamespaceDailyUsage).count() == 0
+
+    @pytest.mark.parametrize("counts", [{"succeeded": 1}, {"failed": 1}])
+    def test_usage_recorded_when_some_tasks_ran(
+        self, mock_delete, core_v1_api, db_session, counts
+    ):
+        """Tasks can finish without RUNNING ever being observed."""
+        self._dispatched(
+            db_session, completions=3, parallelism=2, time_limit_seconds=100
+        )
+        self._pods(
+            core_v1_api,
+            _make_pod("cjob-alice-1", "ErrImagePull", scheduled_ago=self.OVER),
+        )
+        k8s_jobs = [
+            _make_sweep_k8s_job(NS, 1, "cjob-alice-1", active=1, ready=0, **counts)
+        ]
+
+        assert self._run(db_session, k8s_jobs).status == "FAILED"
+        usage = db_session.query(NamespaceDailyUsage).one()
+        assert usage.cpu_millicores_seconds == 100 * 1000 * 2
+        assert usage.memory_mib_seconds == 100 * 1024 * 2
+
+    # -- Interaction with the stall guard --
+
+    def test_stall_guard_waits_for_pull_threshold(
+        self, mock_delete, core_v1_api, db_session
+    ):
+        """Placed late: dispatch timeout passes before the pull threshold."""
+        self._dispatched(db_session, ago=timedelta(minutes=35))
+        self._pods(
+            core_v1_api,
+            _make_pod("cjob-alice-1", "ImagePullBackOff", scheduled_ago=self.UNDER),
+        )
+        assert self._run(db_session).status == "DISPATCHED"
+        mock_delete.assert_not_called()
+
+        self._pods(
+            core_v1_api,
+            _make_pod("cjob-alice-1", "ImagePullBackOff", scheduled_ago=self.OVER),
+        )
+        assert self._run(db_session).status == "FAILED"
+
+    def test_unknown_placement_time_leaves_job_to_stall_guard(
+        self, mock_delete, core_v1_api, db_session
+    ):
+        self._dispatched(db_session, ago=timedelta(minutes=35))
+        self._pods(
+            core_v1_api, _make_pod("cjob-alice-1", "ErrImagePull", scheduled_ago=None)
+        )
+
+        assert self._run(db_session).status == "QUEUED"
+
+    @pytest.mark.parametrize("minutes, status", [(39, "DISPATCHED"), (41, "QUEUED")])
+    def test_fetch_failure_defers_requeue_up_to_limit(
+        self, mock_delete, core_v1_api, db_session, minutes, status
+    ):
+        self._dispatched(db_session, ago=timedelta(minutes=minutes))
+        core_v1_api.list_namespaced_pod.side_effect = ApiException(status=503)
+
+        assert self._run(db_session).status == status
+
+    def test_fetch_failure_does_not_defer_job_without_pods(
+        self, mock_delete, core_v1_api, db_session
+    ):
+        self._dispatched(db_session, ago=timedelta(minutes=31))
+        self._dispatched(db_session, job_id=2, ago=timedelta(minutes=31))
+        core_v1_api.list_namespaced_pod.side_effect = ApiException(status=503)
+        k8s_jobs = [
+            _make_k8s_job(NS, 1, "cjob-alice-1", active=0, ready=0),
+            _make_k8s_job(NS, 2, "cjob-alice-2", active=1, ready=0),
+        ]
+
+        assert self._run(db_session, k8s_jobs).status == "QUEUED"
+        assert db_session.get(Job, (NS, 2)).status == "DISPATCHED"
+
+    # -- Disabled by a threshold of 0 or less --
+
+    @pytest.mark.parametrize("timeout", [0, -1])
+    def test_disabled_threshold_leaves_job_to_stall_guard(
+        self, mock_delete, core_v1_api, db_session, timeout
+    ):
+        self._dispatched(db_session, ago=timedelta(minutes=29))
+        self._pods(
+            core_v1_api,
+            _make_pod("cjob-alice-1", "ErrImagePull", scheduled_ago=self.OVER),
+        )
+        job = self._run(db_session, image_pull_timeout_sec=timeout)
+        assert job.status == "DISPATCHED"
+
+        job.dispatched_at = datetime.now(timezone.utc) - timedelta(minutes=31)
+        assert self._run(db_session, image_pull_timeout_sec=timeout).status == "QUEUED"
+
+    @pytest.mark.parametrize("offset, status", [(-30, "DISPATCHED"), (5, "QUEUED")])
+    def test_disabled_threshold_does_not_shift_requeue_on_fetch_failure(
+        self, mock_delete, core_v1_api, db_session, offset, status
+    ):
+        self._dispatched(
+            db_session, ago=timedelta(seconds=self.DISPATCH_TIMEOUT + offset)
+        )
+        core_v1_api.list_namespaced_pod.side_effect = ApiException(status=503)
+
+        assert self._run(db_session, image_pull_timeout_sec=-60).status == status
+
+    def test_invalid_image_name_fails_even_when_disabled(
+        self, mock_delete, core_v1_api, db_session
+    ):
+        self._dispatched(db_session)
+        self._pods(core_v1_api, _make_pod("cjob-alice-1", "InvalidImageName"))
+
+        assert self._run(db_session, image_pull_timeout_sec=0).status == "FAILED"
