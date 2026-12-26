@@ -29,6 +29,11 @@ RETRYABLE_IMAGE_PULL_REASONS = frozenset({
     "SignatureValidationFailed",
 })
 
+# (connect, read) timeout in seconds for deleting Jobs and listing Pods. There is
+# no read timeout: a slow response must not be mistaken for a failure
+# (watcher.md §3 Step 9, §5.4).
+API_REQUEST_TIMEOUT = (3, None)
+
 
 @dataclass(frozen=True)
 class LightJobCondition:
@@ -179,6 +184,10 @@ def _delete_k8s_job(namespace: str, name: str) -> bool:
     Job was already absent), False when the deletion request failed. Callers
     that must not update the DB while the K8s Job may still be running check
     this return value (watcher.md §3 Step 9).
+
+    Raises HTTPError on a connection error, which ends the cycle (see
+    reconcile_cycle). Call this before changing the job's DB row, so that the
+    changes made so far can be committed.
     """
     batch_v1 = k8s_client.BatchV1Api()
     try:
@@ -188,6 +197,7 @@ def _delete_k8s_job(namespace: str, name: str) -> bool:
             body=k8s_client.V1DeleteOptions(
                 propagation_policy="Background",
             ),
+            _request_timeout=API_REQUEST_TIMEOUT,
         )
         logger.info("Deleted K8s Job %s/%s", namespace, name)
         return True
@@ -210,20 +220,15 @@ class ImagePullFailure:
 
 
 @dataclass
-class _NamespacePods:
-    """Pod information of one namespace, keyed by K8s Job name."""
+class JobPods:
+    """What the reconciler needs to know about the Pods of one K8s Job."""
 
-    node_names: dict[str, list[str]] = field(default_factory=dict)
-    image_pull_failures: dict[str, list[ImagePullFailure]] = field(
-        default_factory=dict
-    )
+    node_names: list[str] = field(default_factory=list)
+    image_pull_failures: list[ImagePullFailure] = field(default_factory=list)
+    has_ready_pod: bool = False
 
 
 def _image_pull_failures(pod: k8s_client.V1Pod) -> list[ImagePullFailure]:
-    # The K8s Job name is reused on re-dispatch, so a terminating Pod may
-    # belong to the previous attempt (watcher.md §3 Step 11).
-    if pod.metadata.deletion_timestamp is not None or pod.status is None:
-        return []
     scheduled_at = next(
         (
             cond.last_transition_time
@@ -259,41 +264,35 @@ class NamespacePodNodeResolver:
     """
 
     def __init__(self) -> None:
-        # None records that fetching the namespace failed.
-        self._cache: dict[str, _NamespacePods | None] = {}
+        # namespace -> K8s Job name -> JobPods; None if the fetch failed.
+        self._cache: dict[str, dict[str, JobPods] | None] = {}
+
+    def get(self, namespace: str, k8s_job_name: str) -> JobPods | None:
+        """Return the Job's Pod information, or None if the fetch failed."""
+        if namespace not in self._cache:
+            self._cache[namespace] = self._fetch_namespace(namespace)
+        jobs = self._cache[namespace]
+        return None if jobs is None else jobs.get(k8s_job_name, JobPods())
 
     def resolve(self, namespace: str, k8s_job_name: str) -> list[str]:
         """Return the node names of the Job's Pods (empty if the fetch failed)."""
-        pods = self._get(namespace)
-        return list(pods.node_names.get(k8s_job_name, [])) if pods else []
-
-    def image_pull_failures(
-        self, namespace: str, k8s_job_name: str
-    ) -> list[ImagePullFailure] | None:
-        """Return the Job's image pull failures, or None if the fetch failed."""
-        pods = self._get(namespace)
-        if pods is None:
-            return None
-        return list(pods.image_pull_failures.get(k8s_job_name, []))
-
-    def _get(self, namespace: str) -> _NamespacePods | None:
-        if namespace not in self._cache:
-            self._cache[namespace] = self._fetch_namespace(namespace)
-        return self._cache[namespace]
+        pods = self.get(namespace, k8s_job_name)
+        return list(pods.node_names) if pods else []
 
     @staticmethod
-    def _fetch_namespace(namespace: str) -> _NamespacePods | None:
+    def _fetch_namespace(namespace: str) -> dict[str, JobPods] | None:
         core_v1 = k8s_client.CoreV1Api()
         try:
             pods = core_v1.list_namespaced_pod(
                 namespace=namespace,
                 label_selector="job-name",
+                _request_timeout=API_REQUEST_TIMEOUT,
             )
         except (ApiException, HTTPError) as e:
             logger.warning("Failed to fetch Pods for namespace %s: %s", namespace, e)
             return None
 
-        result = _NamespacePods()
+        result: dict[str, JobPods] = {}
         for pod in pods.items:
             meta = pod.metadata
             spec = pod.spec
@@ -303,13 +302,20 @@ class NamespacePodNodeResolver:
             job_name = labels.get("job-name")
             if not job_name:
                 continue
-            node = spec.node_name
-            nodes = result.node_names.setdefault(job_name, [])
-            if node not in nodes:
-                nodes.append(node)
-            failures = _image_pull_failures(pod)
-            if failures:
-                result.image_pull_failures.setdefault(job_name, []).extend(failures)
+            job_pods = result.setdefault(job_name, JobPods())
+            if spec.node_name not in job_pods.node_names:
+                job_pods.node_names.append(spec.node_name)
+
+            # The K8s Job name is reused on re-dispatch, so a terminating Pod
+            # may belong to the previous attempt (watcher.md §3 Step 11).
+            if meta.deletion_timestamp is not None or pod.status is None:
+                continue
+            job_pods.image_pull_failures.extend(_image_pull_failures(pod))
+            if any(
+                cond.type == "Ready" and cond.status == "True"
+                for cond in pod.status.conditions or []
+            ):
+                job_pods.has_ready_pod = True
         return result
 
 
@@ -448,10 +454,10 @@ def _fail_image_pull_errors(
     has passed since the Pod was placed on its node (0 or less disables this).
 
     Returns two sets of job keys for the stall guard (Step 10): jobs it must
-    leave alone because this step will settle them, and jobs whose Pods could
-    not be fetched.
+    leave alone, because this step will settle them or a Pod has just started,
+    and jobs whose Pods could not be fetched.
     """
-    pull_failing: set[tuple[str, int]] = set()
+    guard_exempt: set[tuple[str, int]] = set()
     pods_unknown: set[tuple[str, int]] = set()
 
     now = datetime.now(timezone.utc)
@@ -463,19 +469,24 @@ def _fail_image_pull_errors(
             continue
 
         ns, jid = key
-        failures = pod_resolver.image_pull_failures(ns, kj.name)
-        if failures is None:
+        pods = pod_resolver.get(ns, kj.name)
+        if pods is None:
             pods_unknown.add(key)
+            continue
+        if pods.has_ready_pod:
+            # Started after the K8s Job list was taken; the next cycle's
+            # status sync will see it.
+            guard_exempt.add(key)
             continue
 
         fatal: ImagePullFailure | None = None
-        for failure in failures:
+        for failure in pods.image_pull_failures:
             if failure.reason == INVALID_IMAGE_NAME:
                 fatal = failure
                 break
             if timeout_sec <= 0 or failure.scheduled_at is None:
                 continue
-            pull_failing.add(key)
+            guard_exempt.add(key)
             elapsed = (now - _as_utc(failure.scheduled_at)).total_seconds()
             if elapsed >= timeout_sec:
                 fatal = failure
@@ -485,7 +496,7 @@ def _fail_image_pull_errors(
         if not _delete_k8s_job(ns, kj.name):
             # Retry on the next cycle. The stall guard must not requeue the
             # job in the meantime.
-            pull_failing.add(key)
+            guard_exempt.add(key)
             logger.warning(
                 "Image pull failed for %s/%d but K8s Job deletion failed; "
                 "will retry next cycle",
@@ -508,7 +519,7 @@ def _fail_image_pull_errors(
         session.add(JobEvent(namespace=ns, job_id=jid, event_type="FAILED"))
         logger.info("Marked %s/%d as FAILED: %s", ns, jid, job.last_error)
 
-    return pull_failing, pods_unknown
+    return guard_exempt, pods_unknown
 
 
 def _requeue_stalled_dispatched(
@@ -518,7 +529,7 @@ def _requeue_stalled_dispatched(
     *,
     timeout_sec: int,
     backoff_max_sec: int,
-    pull_failing: set[tuple[str, int]],
+    guard_exempt: set[tuple[str, int]],
     pods_unknown: set[tuple[str, int]],
     pods_unknown_extra_sec: int,
 ):
@@ -535,7 +546,7 @@ def _requeue_stalled_dispatched(
 
     The detection is purely time based; Pod conditions are not inspected (see
     watcher.md §3 Step 10 for the rationale). Two results of Step 11 modify it:
-    jobs in ``pull_failing`` are skipped, and jobs in ``pods_unknown`` get
+    jobs in ``guard_exempt`` are skipped, and jobs in ``pods_unknown`` get
     ``pods_unknown_extra_sec`` more, because a failed Pod fetch hides whether
     Step 11 is still waiting for them. The K8s Job is deleted first and
     the DB is only updated once the deletion succeeded, so a delete failure
@@ -559,7 +570,7 @@ def _requeue_stalled_dispatched(
         limit = timeout_sec
         if (ns, jid) in pods_unknown:
             limit += pods_unknown_extra_sec
-        if waited < limit or (ns, jid) in pull_failing:
+        if waited < limit or (ns, jid) in guard_exempt:
             continue
 
         k8s_job_name = job.k8s_job_name or kj.name
@@ -623,7 +634,7 @@ def reconcile_cycle(
 
     ``dispatch_grace_sec`` is the grace period (seconds) applied to
     Step 8's DISPATCHED-disappearance check. Jobs whose ``dispatched_at``
-    is newer than ``NOW() - dispatch_grace_sec`` are spared from the
+    is newer than the cycle start minus this are spared from the
     FAILED transition to tolerate the reconcile-vs-dispatcher race
     (watcher.md §3 Step 8). Production always passes the value from
     ``Settings.WATCHER_DISPATCH_GRACE_SEC``; the default exists only to
@@ -638,7 +649,45 @@ def reconcile_cycle(
     ``image_pull_timeout_sec`` drives Step 11: DISPATCHED jobs that still fail
     to pull their image this long after Pod placement are marked FAILED
     (``Settings.WATCHER_IMAGE_PULL_TIMEOUT_SEC`` in production).
+
+    A connection error while deleting a K8s Job ends the cycle early without
+    raising, so that the caller commits the updates of the jobs whose K8s Jobs
+    were already deleted. The rest is left to the next cycle (watcher.md §3
+    Step 9).
     """
+    try:
+        _run_steps(
+            session,
+            k8s_jobs,
+            dispatch_grace_sec=dispatch_grace_sec,
+            dispatch_timeout_sec=dispatch_timeout_sec,
+            dispatch_backoff_max_sec=dispatch_backoff_max_sec,
+            image_pull_timeout_sec=image_pull_timeout_sec,
+        )
+    except HTTPError as e:
+        logger.error(
+            "Lost connection to the K8s API while deleting a K8s Job; "
+            "leaving the rest to the next cycle: %s",
+            e,
+        )
+
+
+def _run_steps(
+    session: Session,
+    k8s_jobs: list[LightK8sJob],
+    *,
+    dispatch_grace_sec: int,
+    dispatch_timeout_sec: int,
+    dispatch_backoff_max_sec: int,
+    image_pull_timeout_sec: int,
+):
+    # Step 8 compares dispatched_at with the time of the K8s Job snapshot, not
+    # with the time it runs: slow API calls in between must not use up the
+    # grace period.
+    grace_cutoff = datetime.now(timezone.utc) - timedelta(
+        seconds=dispatch_grace_sec
+    )
+
     # Build lookup: (namespace, job_id) -> lightweight K8s Job snapshot
     k8s_map: dict[tuple[str, int], LightK8sJob] = {
         (kj.namespace, kj.job_id): kj for kj in k8s_jobs
@@ -770,7 +819,7 @@ def reconcile_cycle(
 
     # Step 11: Fail DISPATCHED jobs whose image cannot be pulled. Runs before
     # Step 10, which would otherwise requeue them.
-    pull_failing, pods_unknown = _fail_image_pull_errors(
+    guard_exempt, pods_unknown = _fail_image_pull_errors(
         session,
         k8s_map,
         db_jobs,
@@ -787,7 +836,7 @@ def reconcile_cycle(
         db_jobs,
         timeout_sec=dispatch_timeout_sec,
         backoff_max_sec=dispatch_backoff_max_sec,
-        pull_failing=pull_failing,
+        guard_exempt=guard_exempt,
         pods_unknown=pods_unknown,
         pods_unknown_extra_sec=max(image_pull_timeout_sec, 0),
     )
@@ -802,9 +851,6 @@ def reconcile_cycle(
     # of disappearance (watcher.md §3 Step 8 dispatcher grace period).
     # Cutoff is computed in Python so the comparison works under both
     # PostgreSQL and SQLite (test fixture) without dialect-specific SQL.
-    grace_cutoff = datetime.now(timezone.utc) - timedelta(
-        seconds=dispatch_grace_sec
-    )
     active_keys = session.execute(
         select(Job.namespace, Job.job_id).where(
             or_(
