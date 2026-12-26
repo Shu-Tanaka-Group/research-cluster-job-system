@@ -4,16 +4,26 @@
 
 ### Python（Server）
 
+リポジトリのルートで以下を実行する。ユニットテストと統合テスト（§2）の両方が対象であり、これを標準の実行方法とする。
+
 ```bash
-cd server
-uv run --extra test --extra api --with httpx python -m pytest tests/ -v
+uv run --directory server --extra integration --extra api --with httpx python -m pytest --require-docker
+```
+
+`--require-docker` を付けると、Docker に接続できない場合に統合テストが skip されず失敗する。
+
+Docker が起動していない環境に限り、代わりにユニットテストのみを実行する。この場合、統合テストは未実施として扱う。
+
+```bash
+uv run --directory server --extra test --extra api --with httpx python -m pytest -m "not integration"
 ```
 
 初回実行時、`uv` が仮想環境の作成と依存インストールを自動で行う。テストの実行には基本依存に加えて以下が必要である。
 
 | 依存 | 指定方法 | 必要な理由 |
 |---|---|---|
-| `pytest` | `--extra test` | テストランナー |
+| `pytest` | `--extra integration` または `--extra test` | テストランナー |
+| `testcontainers` | `--extra integration` | 統合テストで PostgreSQL コンテナを起動するため |
 | `fastapi` | `--extra api` | FastAPI の HTTPException を使うテストがあるため |
 | `httpx` | `--with httpx` | `tests/test_cli_endpoints.py` が使う Starlette の `TestClient` が要求するため。`pyproject.toml` の extra には含まれていない |
 
@@ -32,30 +42,49 @@ cargo test
 
 追加の依存インストールは不要。
 
+### Rust（cjobctl）
+
+```bash
+cd ctl
+cargo test
+```
+
+追加の依存インストールは不要。
+
 ## 2. 統合テスト（PostgreSQL）
 
 ### 前提条件
 
 - Docker 互換ランタイム（Docker Desktop / Colima）が起動していること
-- Colima 使用時は以下の環境変数が必要:
+- Colima の default プロファイルを使う場合、環境変数の設定は不要である。`DOCKER_HOST` が未設定で `/var/run/docker.sock` も存在しないとき、`tests/conftest.py` が以下の順にソケットを探し、最初に見つかったものを使う
+  1. `$COLIMA_HOME/default/docker.sock`
+  2. `$XDG_CONFIG_HOME/colima/default/docker.sock`
+  3. `~/.config/colima/default/docker.sock`
+  4. `~/.colima/default/docker.sock`
+- 上記以外の場所にソケットがある場合は、環境変数で指定する
   ```bash
-  export DOCKER_HOST=unix://$HOME/.config/colima/default/docker.sock
+  export DOCKER_HOST=unix:///path/to/docker.sock
   export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
   ```
 
 ### 実行方法
 
+ユニットテストと併せて実行する場合は §1 の標準のコマンドを使う。統合テストのみを実行する場合は `-m integration` を加える。
+
 ```bash
-cd server
-
-# 統合テストのみ
-uv run --extra integration --extra api --with httpx python -m pytest -m integration -v
-
-# ユニットテスト + 統合テスト
-uv run --extra integration --extra api --with httpx python -m pytest -v
+uv run --directory server --extra integration --extra api --with httpx python -m pytest --require-docker -m integration
 ```
 
-Docker が利用できない環境では統合テストは自動的にスキップされる。
+### Docker に接続できない場合の動作
+
+| 状況 | `--require-docker` あり | `--require-docker` なし |
+|---|---|---|
+| Docker に接続できない、または `testcontainers` がない | 失敗 | skip（終了コードは 0） |
+| Docker には接続できたが、コンテナの起動やテーブルの作成に失敗した | 失敗 | 失敗 |
+
+`--require-docker` なしの skip は成功と区別しにくいため、回帰の確認には必ず付ける。
+
+エラーメッセージが `Operation not permitted` の場合は、Docker が停止しているのではなく、サンドボックス等の実行環境がソケットへの接続を拒否している。
 
 ### 仕組み
 

@@ -1,4 +1,6 @@
 import json
+import os
+import pathlib
 from unittest.mock import patch
 
 import pytest
@@ -10,11 +12,21 @@ from cjob.config import Settings
 from cjob.models import Base, FlavorQuota, Job, JobEvent, NamespaceDailyUsage, NamespaceWeight
 
 try:
+    from docker.errors import DockerException
+    from testcontainers.core.docker_client import DockerClient
     from testcontainers.postgres import PostgresContainer
 
     HAS_TESTCONTAINERS = True
 except ImportError:
     HAS_TESTCONTAINERS = False
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--require-docker",
+        action="store_true",
+        help="fail, instead of skipping, integration tests when Docker is unavailable",
+    )
 
 
 def _patch_sqlite_incompatible_types():
@@ -81,18 +93,57 @@ def mock_settings(settings):
 # ── PostgreSQL integration test fixtures ──
 
 
-@pytest.fixture(scope="session")
-def pg_engine():
-    """Start a PostgreSQL container and create all tables (session-scoped)."""
+def _use_colima_socket():
+    """Point DOCKER_HOST at Colima when no other Docker endpoint is configured.
+
+    Colima does not create /var/run/docker.sock, and docker-py ignores the
+    docker CLI context. See docs/testing.md section 2.
+    """
+    default_socket = pathlib.Path("/var/run/docker.sock")
+    if os.environ.get("DOCKER_HOST") or default_socket.exists():
+        return
+    home = pathlib.Path.home()
+    colima_dirs = []
+    if colima_home := os.environ.get("COLIMA_HOME"):
+        colima_dirs.append(pathlib.Path(colima_home))
+    if xdg_config_home := os.environ.get("XDG_CONFIG_HOME"):
+        colima_dirs.append(pathlib.Path(xdg_config_home) / "colima")
+    colima_dirs += [home / ".config" / "colima", home / ".colima"]
+    for colima_dir in colima_dirs:
+        socket = colima_dir / "default" / "docker.sock"
+        if socket.exists():
+            os.environ["DOCKER_HOST"] = f"unix://{socket}"
+            # Path inside the VM, which is what gets mounted into containers
+            os.environ.setdefault(
+                "TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE", str(default_socket)
+            )
+            return
+
+
+def _docker_unavailable_reason():
+    """Return why Docker cannot be used, or None if it can."""
     if not HAS_TESTCONTAINERS:
-        pytest.skip("testcontainers not installed")
+        return "testcontainers not installed"
+    _use_colima_socket()
     try:
-        with PostgresContainer("postgres:16-alpine", driver="psycopg") as pg:
-            engine = create_engine(pg.get_connection_url())
-            Base.metadata.create_all(engine)
-            yield engine
-    except Exception as e:
-        pytest.skip(f"Docker not available: {e}")
+        DockerClient().client.ping()
+    except DockerException as e:
+        return f"Docker not available: {e}"
+    return None
+
+
+@pytest.fixture(scope="session")
+def pg_engine(request):
+    """Start a PostgreSQL container and create all tables (session-scoped)."""
+    if reason := _docker_unavailable_reason():
+        if request.config.getoption("--require-docker"):
+            pytest.fail(reason, pytrace=False)
+        pytest.skip(reason)
+    # Errors past this point are real failures, not a missing Docker.
+    with PostgresContainer("postgres:16-alpine", driver="psycopg") as pg:
+        engine = create_engine(pg.get_connection_url())
+        Base.metadata.create_all(engine)
+        yield engine
 
 
 @pytest.fixture()
