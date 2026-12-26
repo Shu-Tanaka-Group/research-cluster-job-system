@@ -139,7 +139,7 @@ Column order with `-o wide`: NAMESPACE, JOB_ID, TYPE, STATUS, FLAVOR, COMMAND, C
 
 Since `DISPATCHED` and `STARTED` may include NULL, the NULL handling for `--sort` is the same as `FINISHED` (`NULLS LAST` when `--reverse` is not specified, `NULLS FIRST` when specified).
 
-The node name is acquired by Watcher from the Pod's `spec.nodeName` at the RUNNING transition and recorded in the DB. For jobs that complete instantaneously (transitioning directly to SUCCEEDED/FAILED without going through RUNNING), retrieval is attempted from the Pod as a fallback at the completion transition. Unexecuted jobs such as QUEUED / DISPATCHED are displayed as `-`.
+The node name is acquired by Watcher from the Pod's `spec.nodeName` at the RUNNING transition and recorded in the DB. For jobs that complete instantaneously (transitioning directly to SUCCEEDED/FAILED without going through RUNNING), retrieval is attempted from the Pod as a fallback at the completion transition. If the node name could not be recorded, it is fetched again while the K8s Job exists (see [watcher.md](watcher.md) §4.3.1). Unexecuted jobs such as QUEUED / DISPATCHED are displayed as `-`.
 
 ### 5.2 Resource Consumption
 
