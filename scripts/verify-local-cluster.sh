@@ -21,15 +21,17 @@ PROFILE="cjob-verify"
 # Colima uses this name for the VM, the node, and the docker / kubectl contexts
 CONTEXT="colima-$PROFILE"
 
-# First version checked to write the kubeconfig only to $KUBECONFIG
+# First version confirmed to write the kubeconfig only to $KUBECONFIG
 MIN_COLIMA_VERSION="0.10.3"
 K3S_VERSION="${K3S_VERSION:-v1.36.4+k3s1}"
-# Keep in sync with docs/deployment.md section 15
+# Must match docs/deployment.md section 15 (checked by
+# server/tests/test_deployment_config.py)
 KUEUE_VERSION="v0.16.4"
 STABLE_SECONDS="${STABLE_SECONDS:-60}"
 
-# A cycle takes about DISPATCH_BUDGET_CHECK_INTERVAL_SEC (10 s). Must be shorter
-# than STABLE_SECONDS, so that a loop stuck in the first cycle is detected.
+# Must be shorter than STABLE_SECONDS, so that a loop stuck in the first cycle is
+# detected, and well above DISPATCH_BUDGET_CHECK_INTERVAL_SEC (checked by
+# server/tests/test_deployment_config.py).
 MAX_LOOP_AGE=45
 
 NS="cjob-system"
@@ -42,6 +44,19 @@ ok() { printf '  ok: %s\n' "$*"; }
 die() {
     printf '\nerror: %s\n' "$*" >&2
     exit 1
+}
+
+# retry <attempts> <interval> <command...>
+retry() {
+    local attempts="$1" interval="$2" i
+    shift 2
+    for ((i = 1; i <= attempts; i++)); do
+        if "$@"; then
+            return
+        fi
+        sleep "$interval"
+    done
+    return 1
 }
 
 k() { KUBECONFIG="$VERIFY_KUBECONFIG" kubectl --context "$CONTEXT" "$@"; }
@@ -57,7 +72,7 @@ check_tools() {
     done
     version="$(colima version | awk '/^colima version/ {print $3}')"
     version="${version#v}"
-    if [ "$(printf '%s\n%s\n' "$MIN_COLIMA_VERSION" "$version" | sort -V | head -n 1)" != "$MIN_COLIMA_VERSION" ]; then
+    if ! printf '%s\n%s\n' "$MIN_COLIMA_VERSION" "$version" | sort -V -C; then
         die "colima $MIN_COLIMA_VERSION or later is required (found: ${version:-unknown})"
     fi
 }
@@ -95,31 +110,12 @@ start_cluster() {
 }
 
 build_image() {
-    d build -t "cjob-$1:$IMAGE_TAG" -f "$REPO_ROOT/server/Dockerfile.$2" "$REPO_ROOT/server"
-}
-
-build_images() {
-    local c failed="" api_pid dispatcher_pid watcher_pid
-    log "Building images"
-    build_image submit-api api >"$STATE_DIR/build-submit-api.log" 2>&1 &
-    api_pid=$!
-    build_image dispatcher dispatcher >"$STATE_DIR/build-dispatcher.log" 2>&1 &
-    dispatcher_pid=$!
-    build_image watcher watcher >"$STATE_DIR/build-watcher.log" 2>&1 &
-    watcher_pid=$!
-    wait "$api_pid" || failed="$failed submit-api"
-    wait "$dispatcher_pid" || failed="$failed dispatcher"
-    wait "$watcher_pid" || failed="$failed watcher"
-    for c in $failed; do
-        tail -n 40 "$STATE_DIR/build-$c.log" >&2
-    done
-    [ -z "$failed" ] || die "failed to build:$failed"
-    ok "built the images for $COMPONENTS"
+    d build -t "cjob-$1:$IMAGE_TAG" \
+        -f "$REPO_ROOT/server/Dockerfile.${1#submit-}" "$REPO_ROOT/server"
 }
 
 install_kueue() {
     local manifest="$STATE_DIR/kueue-$KUEUE_VERSION.yaml"
-    log "Installing Kueue $KUEUE_VERSION"
     curl -fsSL -o "$manifest.orig" \
         "https://github.com/kubernetes-sigs/kueue/releases/download/$KUEUE_VERSION/manifests.yaml"
     # Keep only batch/job, as in docs/deployment.md section 15. Otherwise Kueue
@@ -134,32 +130,44 @@ install_kueue() {
     k -n kueue-system rollout status deployment/kueue-controller-manager --timeout=300s
 }
 
+# Build the images and install Kueue in parallel.
+prepare_cluster() {
+    local c job jobs="" failed=""
+    log "Building images and installing Kueue $KUEUE_VERSION"
+    for c in $COMPONENTS; do
+        build_image "$c" >"$STATE_DIR/build-$c.log" 2>&1 &
+        jobs="$jobs build-$c:$!"
+    done
+    install_kueue >"$STATE_DIR/install-kueue.log" 2>&1 &
+    jobs="$jobs install-kueue:$!"
+
+    for job in $jobs; do
+        wait "${job#*:}" || failed="$failed ${job%%:*}"
+    done
+    for job in $failed; do
+        echo "--- $job (last 40 lines)" >&2
+        tail -n 40 "$STATE_DIR/$job.log" >&2
+    done
+    [ -z "$failed" ] || die "failed:$failed"
+    ok "built the images for $COMPONENTS and installed Kueue"
+}
+
 apply_cluster_resources() {
-    local i
     log "Creating Kueue resources and the user namespace"
     # The Kueue webhook can refuse connections for a while after the rollout
-    for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-        if k apply -f "$OVERLAY/cluster-resources.yaml"; then
-            k -n "$USER_NS" wait --for=condition=Ready pod/submit-client --timeout=120s
-            return
-        fi
-        echo "  retrying ($i)"
-        sleep 5
-    done
-    die "could not create the cluster resources"
+    retry 12 5 k apply -f "$OVERLAY/cluster-resources.yaml" ||
+        die "could not create the cluster resources"
+    k -n "$USER_NS" wait --for=condition=Ready pod/submit-client --timeout=120s
 }
 
 cmd_up() {
     check_tools
     start_cluster
-    build_images
-    install_kueue
+    prepare_cluster
     apply_cluster_resources
 }
 
 # --- check ------------------------------------------------------------------
-
-pod_names() { k -n "$NS" get pods -l "app=$1" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'; }
 
 restart_components() {
     local c
@@ -168,36 +176,37 @@ restart_components() {
     done
 }
 
+has_only_wanted_pods() {
+    local want pods
+    want="$(k -n "$NS" get deployment "$1" -o jsonpath='{.spec.replicas}')"
+    pods="$(k -n "$NS" get pods -l "app=$1" -o name)"
+    [ "$(printf '%s\n' "$pods" | grep -c .)" = "$want" ]
+}
+
 # Wait until every component is Ready and the Pods of older revisions are gone.
 wait_components() {
-    local c want i
+    local c
     for c in $COMPONENTS; do
         k -n "$NS" rollout status "deployment/$c" --timeout=180s
-        want="$(k -n "$NS" get deployment "$c" -o jsonpath='{.spec.replicas}')"
-        i=0
-        while [ "$(pod_names "$c" | grep -c .)" != "$want" ]; do
-            i=$((i + 1))
-            [ "$i" -le 60 ] || die "old Pods of $c did not terminate"
-            sleep 2
-        done
+        retry 60 2 has_only_wanted_pods "$c" || die "old Pods of $c did not terminate"
     done
 }
 
 apply_overlay() { k apply -k "$OVERLAY" >/dev/null; }
 
+# Over TCP, because the temporary server that runs initdb only listens on a Unix
+# socket.
+has_schema() {
+    k -n "$NS" exec postgres-0 -- sh -c \
+        'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qtAc "SELECT 1 FROM jobs LIMIT 1"' \
+        >/dev/null 2>&1
+}
+
 deploy_cjob() {
-    local i=0
     log "Applying the overlay"
     apply_overlay
     k -n "$NS" rollout status statefulset/postgres --timeout=300s
-    # Over TCP, because the temporary server that runs initdb only listens on a
-    # Unix socket
-    until k -n "$NS" exec postgres-0 -- \
-        env PGPASSWORD=local-verify psql -h 127.0.0.1 -U cjob -d cjob -qtAc 'SELECT 1 FROM jobs LIMIT 1' >/dev/null 2>&1; do
-        i=$((i + 1))
-        [ "$i" -le 60 ] || die "PostgreSQL did not become ready"
-        sleep 2
-    done
+    retry 60 2 has_schema || die "PostgreSQL did not become ready"
     # Components started before PostgreSQL was ready may have crashed. Restart
     # them so that logs and restart counts start from a clean state.
     restart_components
@@ -206,16 +215,11 @@ deploy_cjob() {
 
 # Print "<pod> <restart count>" for every component Pod.
 pod_restarts() {
-    k -n "$NS" get pods -l "app in (submit-api, dispatcher, watcher)" \
+    k -n "$NS" get pods -l "app in (${COMPONENTS// /,})" \
         -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.containerStatuses[0].restartCount}{"\n"}{end}' | sort
 }
 
-component_logs() {
-    local pod
-    for pod in $(pod_names "$1"); do
-        k -n "$NS" logs "$pod" --tail=-1 || return 1
-    done
-}
+component_logs() { k -n "$NS" logs -l "app=$1" --tail=-1; }
 
 check_job() {
     log "[2] Running a job"
@@ -291,25 +295,24 @@ check_optional_keys() {
     done
 }
 
+stops_without_flavors() {
+    case "$(k -n "$NS" get pods -l "app=$1" \
+        -o jsonpath='{range .items[*]}{.status.containerStatuses[0].state.waiting.reason}{" "}{.status.containerStatuses[0].state.waiting.message}{"\n"}{end}')" in
+        *CreateContainerConfigError*RESOURCE_FLAVORS*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 check_required_key() {
-    local c i waiting
+    local c
     log "[5] Starting without RESOURCE_FLAVORS"
     apply_overlay
     k -n "$NS" patch configmap cjob-config --type=json \
         -p '[{"op": "remove", "path": "/data/RESOURCE_FLAVORS"}]'
     restart_components
     for c in $COMPONENTS; do
-        i=0
-        while :; do
-            waiting="$(k -n "$NS" get pods -l "app=$c" \
-                -o jsonpath='{range .items[*]}{.status.containerStatuses[0].state.waiting.reason}{" "}{.status.containerStatuses[0].state.waiting.message}{"\n"}{end}')"
-            case "$waiting" in
-                *CreateContainerConfigError*RESOURCE_FLAVORS*) break ;;
-            esac
-            i=$((i + 1))
-            [ "$i" -le 30 ] || die "$c did not stop with CreateContainerConfigError"
-            sleep 2
-        done
+        retry 30 2 stops_without_flavors "$c" ||
+            die "$c did not stop with CreateContainerConfigError"
         ok "$c stops with CreateContainerConfigError"
     done
 }
@@ -350,7 +353,6 @@ cmd_check() {
 # --- down -------------------------------------------------------------------
 
 cmd_down() {
-    local colima_kube_dir="$HOME/.kube/.$CONTEXT"
     check_tools
     log "Deleting Colima profile $PROFILE"
     mkdir -p "$STATE_DIR"
@@ -358,12 +360,8 @@ cmd_down() {
         tail -n 40 "$STATE_DIR/down.log" >&2
         die "failed to delete the Colima profile"
     fi
-    # Working copies of the dedicated kubeconfig that Colima leaves behind
-    rm -f "$colima_kube_dir"/colima-temp "$colima_kube_dir"/config-bak-*
-    if [ -d "$colima_kube_dir" ]; then
-        rmdir "$colima_kube_dir"
-    fi
-    rm -rf "$STATE_DIR"
+    # Colima leaves working copies of the dedicated kubeconfig in this directory
+    rm -rf "$HOME/.kube/.$CONTEXT" "$STATE_DIR"
 }
 
 case "${1:-}" in

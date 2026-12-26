@@ -21,7 +21,8 @@ from cjob.config import (
     warn_missing_config_keys,
 )
 
-K8S_BASE = pathlib.Path(__file__).resolve().parents[2] / "k8s" / "base"
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+K8S_BASE = REPO_ROOT / "k8s" / "base"
 
 # Must not be optional: the code default has only the cpu flavor.
 REQUIRED_KEYS = {"RESOURCE_FLAVORS"}
@@ -130,6 +131,27 @@ def test_watcher_restarts_within_job_ttl():
     detection_max = threshold + probe["periodSeconds"] * probe["failureThreshold"]
     ttl = int(_base_config_map()["TTL_SECONDS_AFTER_FINISHED"])
     assert ttl > detection_max + pod_restart_max
+
+
+def _verify_script_constant(name):
+    """Read a constant of scripts/verify-local-cluster.sh (docs/testing.md section 3)."""
+    script = (REPO_ROOT / "scripts" / "verify-local-cluster.sh").read_text()
+    (value,) = re.findall(rf'^{name}="?([^"\n]+)"?$', script, re.MULTILINE)
+    return value
+
+
+class TestLocalClusterScript:
+    def test_kueue_version_matches_the_docs(self):
+        docs = "".join(
+            (REPO_ROOT / "docs" / path).read_text()
+            for path in ("deployment.md", "architecture/monitoring.md")
+        )
+        documented = set(re.findall(r"kueue/releases/download/([^/]+)/", docs))
+        assert documented == {_verify_script_constant("KUEUE_VERSION")}
+
+    def test_loop_interval_is_well_below_the_max_loop_age(self):
+        interval = int(_base_config_map()["DISPATCH_BUDGET_CHECK_INTERVAL_SEC"])
+        assert interval * 2 <= int(_verify_script_constant("MAX_LOOP_AGE"))
 
 
 class TestWarnMissingConfigKeys:

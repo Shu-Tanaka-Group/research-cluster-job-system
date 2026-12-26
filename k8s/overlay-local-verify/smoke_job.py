@@ -4,6 +4,7 @@ Runs inside the submit-client Pod (docs/testing.md section 3).
 """
 
 import json
+import os
 import pathlib
 import sys
 import time
@@ -37,7 +38,7 @@ def main():
         API,
         {
             "command": f"echo {MARKER}",
-            "image": "cjob-submit-api:local-verify",
+            "fallback_image": os.environ["CJOB_IMAGE"],
             "cwd": "/home/jovyan",
             "resources": {"cpu": "100m", "memory": "64Mi"},
             "time_limit_seconds": 300,

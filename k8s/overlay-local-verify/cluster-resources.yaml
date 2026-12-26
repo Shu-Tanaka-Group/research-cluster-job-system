@@ -93,6 +93,10 @@ spec:
     - name: client
       image: cjob-submit-api:local-verify
       command: ["sleep", "infinity"]
+      env:
+        # Job Pod のイメージ（docs/deployment.md §12）
+        - name: CJOB_IMAGE
+          value: cjob-submit-api:local-verify
       resources:
         requests:
           cpu: "100m"
