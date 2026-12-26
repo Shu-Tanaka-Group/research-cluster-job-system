@@ -80,6 +80,7 @@ class LightK8sJob:
     namespace: str
     job_id: int
     name: str
+    uid: str
     conditions: tuple[LightJobCondition, ...]
     active: int | None
     ready: int | None
@@ -134,6 +135,7 @@ class LightK8sJob:
             namespace=ns,
             job_id=jid,
             name=meta.name or "",
+            uid=meta.uid or "",
             conditions=conditions,
             active=active,
             ready=ready,
@@ -249,6 +251,10 @@ class JobPods:
     node_names: list[str] = field(default_factory=list)
     image_pull_failures: list[ImagePullFailure] = field(default_factory=list)
     has_ready_pod: bool = False
+    # Failed Pods confirmed to have never started a container.
+    unstarted_pod_count: int = 0
+    # A container has started, or a finished Pod is not confirmed as unstarted.
+    has_possibly_run_pod: bool = False
 
 
 def _image_pull_failures(pod: k8s_client.V1Pod) -> list[ImagePullFailure]:
@@ -275,32 +281,73 @@ def _image_pull_failures(pod: k8s_client.V1Pod) -> list[ImagePullFailure]:
     return failures
 
 
+def _container_started(container: k8s_client.V1ContainerStatus) -> bool | None:
+    """Whether the container has started, or None if its status proves neither.
+
+    A container that failed to start has the Unix epoch as its start time. A
+    missing start time proves nothing: kubelet lost track of the container,
+    which may have run (watcher.md §3 Step 2).
+    """
+    state = container.state
+    if state is None:
+        return None
+    if state.running is not None:
+        return True
+    started_at = state.terminated.started_at if state.terminated else None
+    return None if started_at is None else started_at.timestamp() > 0
+
+
+def _never_started(pod: k8s_client.V1Pod) -> bool:
+    """Whether the Pod is confirmed to have failed before any container started.
+
+    A Pod rejected by its node has no container statuses.
+    """
+    return pod.status.phase == "Failed" and all(
+        _container_started(c) is False for c in pod.status.container_statuses or []
+    )
+
+
+def _has_started_container(pod: k8s_client.V1Pod) -> bool:
+    """Whether the Pod shows evidence that a container has started.
+
+    The phase is ignored: kubelet holds it back until the Pod has fully stopped,
+    even after its containers exit (watcher.md §3 Step 2).
+    """
+    return any(_container_started(c) for c in pod.status.container_statuses or [])
+
+
+def _controller_uid(meta: k8s_client.V1ObjectMeta) -> str | None:
+    return next(
+        (ref.uid for ref in meta.owner_references or [] if ref.controller), None
+    )
+
+
 class NamespacePodNodeResolver:
     """Resolve Pod information for K8s Jobs with a per-namespace cache.
 
     reconcile_cycle may need node names (RUNNING transition, sweep count
-    changes, jobs whose node name is missing) and image pull failures for many
-    Jobs in the same namespace. Rather than calling ``list_namespaced_pod()``
-    once per Job (N+1), this class caches what it needs from all Pods in a
-    namespace on the first lookup and serves subsequent lookups from memory.
-    See watcher.md §5.4.
+    changes, jobs whose node name is missing), image pull failures and the
+    number of Pods that never started for many Jobs in the same namespace.
+    Rather than calling ``list_namespaced_pod()`` once per Job (N+1), this class
+    caches what it needs from all Pods in a namespace on the first lookup and
+    serves subsequent lookups from memory. See watcher.md §5.4.
     """
 
     def __init__(self) -> None:
-        # namespace -> K8s Job name -> JobPods; None if the fetch failed.
+        # namespace -> K8s Job UID -> JobPods; None if the fetch failed.
         self._cache: dict[str, dict[str, JobPods] | None] = {}
         self._connection_failed = False
 
-    def get(self, namespace: str, k8s_job_name: str) -> JobPods | None:
+    def get(self, namespace: str, k8s_job_uid: str) -> JobPods | None:
         """Return the Job's Pod information, or None if the fetch failed."""
         if namespace not in self._cache:
             self._cache[namespace] = self._fetch_namespace(namespace)
         jobs = self._cache[namespace]
-        return None if jobs is None else jobs.get(k8s_job_name, JobPods())
+        return None if jobs is None else jobs.get(k8s_job_uid, JobPods())
 
-    def resolve(self, namespace: str, k8s_job_name: str) -> list[str]:
+    def resolve(self, namespace: str, k8s_job_uid: str) -> list[str]:
         """Return the node names of the Job's Pods (empty if the fetch failed)."""
-        pods = self.get(namespace, k8s_job_name)
+        pods = self.get(namespace, k8s_job_uid)
         return list(pods.node_names) if pods else []
 
     def _fetch_namespace(self, namespace: str) -> dict[str, JobPods] | None:
@@ -327,17 +374,28 @@ class NamespacePodNodeResolver:
             spec = pod.spec
             if not meta or not spec or not spec.node_name:
                 continue
-            labels = meta.labels or {}
-            job_name = labels.get("job-name")
-            if not job_name:
+            # Not matched by name: a new K8s Job can have the name of an earlier
+            # one whose Pods are still terminating (watcher.md §5.4).
+            job_uid = _controller_uid(meta)
+            if not job_uid:
                 continue
-            job_pods = result.setdefault(job_name, JobPods())
+            job_pods = result.setdefault(job_uid, JobPods())
             if spec.node_name not in job_pods.node_names:
                 job_pods.node_names.append(spec.node_name)
 
-            # The K8s Job name is reused on re-dispatch, so a terminating Pod
-            # may belong to the previous attempt (watcher.md §3 Step 11).
-            if meta.deletion_timestamp is not None or pod.status is None:
+            if pod.status is None:
+                continue
+            if _never_started(pod):
+                job_pods.unstarted_pod_count += 1
+            elif (
+                pod.status.phase in ("Succeeded", "Failed")
+                or _has_started_container(pod)
+            ):
+                job_pods.has_possibly_run_pod = True
+
+            # A Pod that cannot finish terminating (e.g. on a lost node) keeps its
+            # last state, which must not decide the job (watcher.md §3 Step 11).
+            if meta.deletion_timestamp is not None:
                 continue
             job_pods.image_pull_failures.extend(_image_pull_failures(pod))
             if any(
@@ -358,6 +416,25 @@ def _merge_node_names(existing: str | None, new_names: list[str]) -> str | None:
     if not current:
         return None
     return ",".join(sorted(current))
+
+
+def _confirmed_unstarted(kj: LightK8sJob, pods: JobPods | None) -> bool:
+    """Whether none of the Job's finished tasks ever started a container.
+
+    False if this cannot be confirmed, e.g. because the Pod fetch failed
+    (``pods`` is None) or some failed Pods are gone, so that a job that has run
+    never escapes usage accounting (watcher.md §3 Step 2).
+
+    The Pods are listed after the Job, so they may include unstarted Pods that
+    ``kj.failed`` does not count yet. Comparing the numbers is therefore not
+    enough: there must also be no Pod that may have run.
+    """
+    if pods is None or kj.succeeded or not kj.failed:
+        return False
+    return (
+        pods.unstarted_pod_count >= kj.failed
+        and not pods.has_possibly_run_pod
+    )
 
 
 def _record_resource_usage(session: Session, job: Row):
@@ -574,7 +651,7 @@ def _fail_image_pull_errors(
             continue
 
         ns, jid = key
-        pods = pod_resolver.get(ns, kj.name)
+        pods = pod_resolver.get(ns, kj.uid)
         if pods is None:
             pods_unknown.add(key)
             continue
@@ -612,7 +689,11 @@ def _fail_image_pull_errors(
         # Short sweep tasks may have finished without RUNNING being observed.
         # Without this, a sweep in which only some Pods fail to pull would run
         # tasks that are never accounted for.
-        ran_tasks = job.started_at is None and (kj.succeeded or kj.failed)
+        ran_tasks = (
+            job.started_at is None
+            and (kj.succeeded or kj.failed)
+            and not _confirmed_unstarted(kj, pods)
+        )
         last_error = f"image pull failed: {fatal.reason} (image: {fatal.image})"
         if _fail_job(
             session, ns, jid, "DISPATCHED", last_error,
@@ -893,12 +974,12 @@ def _run_steps(
         node_name_missing = db_job.node_name is None and (
             (new_status or old_status) in ("RUNNING", "SUCCEEDED", "FAILED")
         )
-        if kj_name and (
+        if (
             values.keys() & {"succeeded_count", "failed_count", "started_at"}
             or node_name_missing
         ):
             node_name = _merge_node_names(
-                db_job.node_name, pod_resolver.resolve(ns, kj_name)
+                db_job.node_name, pod_resolver.resolve(ns, kj.uid)
             )
             if node_name != db_job.node_name:
                 values["node_name"] = node_name
@@ -907,8 +988,10 @@ def _run_steps(
             continue
 
         # Usage is recorded on RUNNING, or on completion if RUNNING was never
-        # observed.
+        # observed, unless the job is confirmed to have failed without starting.
         record_usage = new_status is not None and db_job.started_at is None
+        if record_usage and new_status == "FAILED":
+            record_usage = not _confirmed_unstarted(kj, pod_resolver.get(ns, kj.uid))
         updated = _update_job(
             session, ns, jid, old_status, values,
             event_type=new_status,

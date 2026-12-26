@@ -41,6 +41,7 @@
 | 実行時間 | execution time | |
 | 状態遷移 | state transition | |
 | 完了フォールバック | completion fallback | |
+| 未起動（コンテナが一度も起動していない） | never started | 「未起動の判定」は `never-started check` |
 | 消失検出 | disappearance detection | |
 | 誤判定 | misjudgment | |
 | 競合（同時の状態変更どうしの） | conflict | `race` は、日本語側が `race` と書いている箇所にだけ使う |

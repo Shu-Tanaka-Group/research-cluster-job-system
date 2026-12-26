@@ -97,6 +97,7 @@ def _k8s_job(job_id=1, **kwargs):
         namespace=NS,
         job_id=job_id,
         name=f"cjob-{job_id}",
+        uid=f"uid-{job_id}",
         conditions=(),
         active=None,
         ready=None,

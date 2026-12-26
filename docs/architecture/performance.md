@@ -85,7 +85,7 @@ Watcher は reconcile サイクルごとに K8s API のレスポンスと DB ク
 | K8s Job のページネーション + 軽量 dataclass 化 | `list_job_for_all_namespaces()` | 1 オブジェクトあたりのメモリを 1/10 程度に削減し、パース時のピークも抑制 |
 | DaemonSet Pod のページ単位集計 | `list_pod_for_all_namespaces()`（node_sync） | ページサイズ以上の Pod リストを同時にメモリ保持しない |
 | DB クエリの対象絞り込み | Step 2 / Step 8 の DB 読み込み | K8s Job に対応する Job のみ、または存在チェックに必要なカラムのみを読み込む |
-| `list_namespaced_pod()` の namespace 単位バッチ化 | reconcile 中の `node_name` 記録とイメージ pull 失敗の検知 | API 呼び出しが Job 数ではなく namespace 数に比例。同時保持する `V1PodList` は最大 1 件 |
+| `list_namespaced_pod()` の namespace 単位バッチ化 | reconcile 中の `node_name` 記録、未起動の判定、イメージ pull 失敗の検知 | API 呼び出しが Job 数ではなく namespace 数に比例。同時保持する `V1PodList` は最大 1 件 |
 
 これらの対策により、Watcher のピークメモリ使用量は同時存在 Job 数 5,000 件程度まで 256Mi 以下に抑えられる見込みである（実運用では更なる安全マージンとして memory limit を 1Gi に設定する）。
 
@@ -341,7 +341,7 @@ Job/Pod の作成・状態更新は全て etcd への write であり、Raft 合
 
 | テーブル | 行数の見積もり | 更新頻度 |
 |---|---|---|
-| `namespace_daily_usage` | ユーザー数 × flavor 数 × ウィンドウ日数（例: 200 × 2 × 7 = 2,800 行） | ジョブ RUNNING 遷移時。RUNNING を観測せずに完了した短時間ジョブに対しては SUCCEEDED/FAILED 遷移時に fallback で記録 |
+| `namespace_daily_usage` | ユーザー数 × flavor 数 × ウィンドウ日数（例: 200 × 2 × 7 = 2,800 行） | ジョブ RUNNING 遷移時。RUNNING を観測せずに完了した短時間ジョブに対しては SUCCEEDED/FAILED 遷移時に fallback で記録（未起動と確認できた場合を除く） |
 | `node_resources` | 計算ノード数（10〜50 行） | 300 秒間隔 |
 | `flavor_quotas` | flavor 数（2〜5 行） | 300 秒間隔 |
 | `namespace_resource_quotas` | ユーザー namespace 数（20〜200 行） | 10 秒間隔 |
