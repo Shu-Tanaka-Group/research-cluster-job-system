@@ -35,7 +35,13 @@ git diff <old-tag>...<new-tag> -- k8s/base/configmap-cjob-config.yaml
 
 ## Step 2: Build and Push Images
 
-Run this step if there are changes to server components (Python). You can check for changes with `git diff <old-tag>...<new-tag> -- server/src/`.
+Run this step if there are changes to server components (Python). Check for changes with the following command.
+
+```bash
+git diff <old-tag>...<new-tag> -- server/src/ server/pyproject.toml server/uv.lock 'server/Dockerfile.*'
+```
+
+In `server/pyproject.toml` and `server/uv.lock`, the `version` of cjob itself changes with every release. Any other difference is a dependency change and requires building all components even if `server/src/` is unchanged (see [build.md](build.md)).
 
 ```bash
 read -r VERSION < VERSION
