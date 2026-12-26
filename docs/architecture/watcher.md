@@ -80,19 +80,19 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
    - K8s Job の `status.succeeded` が 0（未設定を含む）で、`status.failed` が 1 以上である
    - 未起動と確認できた Pod の数が `status.failed` 以上である。Pod が削除されて不足する場合は、確認できないものとして扱う
    - 実行された可能性のある Pod がない。次のどちらかに該当する Pod が 1 つでもあれば、確認できないものとして扱う
-     - コンテナが起動した形跡がある（`state.running`、または `state.terminated` の `startedAt` が Unix epoch より後）。`status.phase` は問わず、削除処理中の Pod も含める。kubelet は、コンテナが終了しても Pod の停止処理が終わるまで `status.phase` を更新しないため、phase だけでは見落とすためである
-     - 終了している（`status.phase` が `Succeeded` または `Failed`。削除処理中のものを除く）が、未起動と確認できない
+     - コンテナが起動した形跡がある（`state.running`、または `state.terminated` の `startedAt` が Unix epoch より後）。`status.phase` は問わない。kubelet は、コンテナが終了しても Pod の停止処理が終わるまで `status.phase` を更新しないため、phase だけでは見落とすためである
+     - 終了している（`status.phase` が `Succeeded` または `Failed`）が、未起動と確認できない
 
    3 つ目の条件は、イメージ pull 失敗の検知（ステップ 11）で必要になる。Pod は K8s Job 一覧より後に取得するため、`status.failed` に数えられていない未起動の Pod が含まれうる。数の比較だけでは、実行済みのタスクがある sweep を未起動と誤判定するおそれがある。
 
-   未起動と確認できた Pod とは、削除処理中でなく、`status.phase` が `Failed` で、次のどちらかに該当するものである。
+   未起動と確認できた Pod とは、`status.phase` が `Failed` で、次のどちらかに該当するものである。
 
    | Pod の `status.containerStatuses` | 状況 |
    |---|---|
    | 空（未設定を含む） | ノードが Pod の受け入れを拒否した。kubelet は `phase` / `reason` / `message` だけを設定する |
    | 全コンテナが `state.terminated` で、`startedAt` が Unix epoch（`1970-01-01T00:00:00Z`）以前 | コンテナの作成後、起動に失敗した。containerd は起動時刻を記録しないため、epoch になる |
 
-   Pod が存在しない場合、Pod の取得に失敗した場合、`startedAt` が未設定の場合は確認できないため、加算する。`startedAt` が未設定になるのは、kubelet がコンテナの状態を取得できなかったとき（`ContainerStatusUnknown`）で、実行後にも起こるためである。Pod の情報は §5.4 のキャッシュから取得する。
+   Pod が存在しない場合、Pod の取得に失敗した場合、`startedAt` が未設定の場合は確認できないため、加算する。`startedAt` が未設定になるのは、kubelet がコンテナの状態を取得できなかったとき（`ContainerStatusUnknown`）で、実行後にも起こるためである。Pod の情報は §5.4 のキャッシュから取得する。現在の K8s Job の Pod だけを対象とし、同じ名前の以前の K8s Job の Pod は含まない。
 
    想定される制約:
 
@@ -221,7 +221,8 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
 
     - 経過時間の起点は、Pod の `PodScheduled` condition（`status: True`）の `lastTransitionTime` とする。waiting reason には発生時刻がないが、この時刻は Pod から直接読めるため、検知時刻を保存する DB の列が要らない
     - sweep のように Pod が複数あるジョブは、いずれか 1 つの Pod が条件を満たした時点で、ジョブ全体を `FAILED` にする。同じ sweep の Pod はすべて同じイメージを使うため、イメージ名の間違いであれば全 Pod が失敗する
-    - 削除処理中の Pod（`metadata.deletionTimestamp` が設定済み）は検査しない。K8s Job 名は再 dispatch しても変わらないため、前回の Pod が残っていると、新しいジョブを誤って `FAILED` にするおそれがある
+    - 削除処理中の Pod（`metadata.deletionTimestamp` が設定済み）は検査しない。ノード障害などで削除が完了しない Pod には、失敗した時点の状態が残り続ける。これを検査すると、sweep の別のタスクが正常に pull を続けていても、ジョブ全体を誤って `FAILED` にするおそれがある
+    - 検査するのは、現在の K8s Job の Pod だけである（§5.4）。同じ名前の以前の K8s Job の Pod が削除処理中のまま残っていても、新しいジョブの判定には影響しない
 
     **処理順序:** ステップ 9 と同様に K8s Job を `propagation_policy="Background"` で削除し、**削除成功（404 を含む）を確認してから** DB を更新する。削除に失敗したジョブは `DISPATCHED` のまま次サイクルで再試行する。
 
@@ -381,7 +382,7 @@ Watcher の reconcile サイクルと node_sync サイクルは K8s API のレ�
 
 `LightK8sJob` が保持するフィールド:
 - `namespace`, `job_id`（`cjob.io/namespace` / `cjob.io/job-id` ラベルから抽出）
-- `name`（`metadata.name`）
+- `name`（`metadata.name`）、`uid`（`metadata.uid`。Pod との対応付けに使う、§5.4 参照）
 - `conditions`（`status.conditions` を `(type, status, reason)` の tuple に変換）
 - `active`, `ready`, `succeeded`, `failed`, `completed_indexes`, `failed_indexes`
 
@@ -414,7 +415,8 @@ reconcile サイクルの DB 読み込みは以下の方針でメモリ常駐量
 
 reconcile 中の `node_name` 記録、未起動の判定（§3 ステップ 2）、イメージ pull 失敗の検知（§3 ステップ 11）は、`CoreV1Api.list_namespaced_pod()` で取得した Pod の情報を使用する。Job 単位で `label_selector=job-name=...` を指定して呼び出すと Job 数 × API 呼び出しの N+1 になるため、namespace 単位のキャッシュに統合する。
 
-- reconcile サイクル内で初めてその namespace の Pod が必要になった時点で `list_namespaced_pod(namespace, label_selector="job-name")` を 1 回だけ呼び出し、`job-name` ラベルから、ノード名のリスト、イメージ pull 失敗の情報（reason・イメージ名・`PodScheduled` の時刻）のリスト、`Ready` の Pod の有無、未起動と確認できた Pod の数、実行された可能性のある Pod の有無をまとめた情報へのマップを構築する。生の Pod オブジェクトは構築後に破棄する
+- reconcile サイクル内で初めてその namespace の Pod が必要になった時点で `list_namespaced_pod(namespace, label_selector="job-name")` を 1 回だけ呼び出し、K8s Job の UID から、ノード名のリスト、イメージ pull 失敗の情報（reason・イメージ名・`PodScheduled` の時刻）のリスト、`Ready` の Pod の有無、未起動と確認できた Pod の数、実行された可能性のある Pod の有無をまとめた情報へのマップを構築する。生の Pod オブジェクトは構築後に破棄する
+- Pod と K8s Job は、名前ではなく UID で対応付ける。Pod の `metadata.ownerReferences` のうち `controller: true` のものの `uid` を、K8s Job の `metadata.uid` と照合する。K8s Job 名は、滞留ガードによる再 dispatch や、`cjob reset` でジョブ番号が 1 に戻った後の投入で再利用される。以前の K8s Job の Pod は終了猶予の間残るため、名前で対応付けると、以前の Pod のノード名や状態を新しいジョブのものとして扱ってしまう
 - 同じ namespace の以降の Job はキャッシュから解決する
 - サイクル終了時にキャッシュは破棄される
 

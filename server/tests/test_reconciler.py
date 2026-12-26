@@ -14,6 +14,7 @@ from kubernetes.client import (
     V1JobStatus,
     V1ListMeta,
     V1ObjectMeta,
+    V1OwnerReference,
     V1Pod,
     V1PodCondition,
     V1PodSpec,
@@ -63,6 +64,27 @@ def _light_condition(cond: V1JobCondition) -> LightJobCondition:
 _UNSET = object()
 
 
+def _uid(k8s_job_name):
+    """UID of the current K8s Job with this name in the tests."""
+    return f"uid-{k8s_job_name}"
+
+
+# An earlier K8s Job with the same name, whose Pods are still terminating.
+EARLIER = dict(uid="uid-earlier", terminating=True)
+
+
+def _pod_metadata(k8s_job_name, *, uid=None, terminating=False):
+    """Build the metadata of a Pod owned by the K8s Job (see EARLIER)."""
+    return V1ObjectMeta(
+        labels={"job-name": k8s_job_name},
+        owner_references=[V1OwnerReference(
+            api_version="batch/v1", kind="Job", name=k8s_job_name,
+            uid=uid or _uid(k8s_job_name), controller=True,
+        )],
+        deletion_timestamp=datetime.now(timezone.utc) if terminating else None,
+    )
+
+
 def _make_k8s_job(namespace, job_id, name, conditions=None, active=None, ready=_UNSET):
     """Build a LightK8sJob with the fields reconcile_cycle uses.
 
@@ -78,6 +100,7 @@ def _make_k8s_job(namespace, job_id, name, conditions=None, active=None, ready=_
         namespace=namespace,
         job_id=job_id,
         name=name,
+        uid=_uid(name),
         conditions=tuple(_light_condition(c) for c in (conditions or [])),
         active=active,
         ready=ready,
@@ -143,7 +166,7 @@ class TestReconcileStatusSync:
 
         job = db_session.get(Job, (NS, 1))
         assert job.node_name == "node-compute-01"
-        mock_fetch_nodes.assert_called_once_with(NS, "cjob-alice-1")
+        mock_fetch_nodes.assert_called_once_with(NS, _uid("cjob-alice-1"))
 
     def test_dispatched_to_running_node_name_none_when_unavailable(self, mock_delete, mock_fetch_nodes, db_session):
         _insert_job(db_session, 1, status="DISPATCHED")
@@ -648,6 +671,7 @@ def _make_sweep_k8s_job(namespace, job_id, name, conditions=None, active=None,
         namespace=namespace,
         job_id=job_id,
         name=name,
+        uid=_uid(name),
         conditions=tuple(_light_condition(c) for c in (conditions or [])),
         active=active,
         ready=ready,
@@ -1123,6 +1147,7 @@ def _raw_v1job(namespace, job_id, name, conditions=None, active=None,
         metadata=V1ObjectMeta(
             name=name,
             namespace=namespace,
+            uid=_uid(name),
             labels={
                 "cjob.io/namespace": namespace,
                 "cjob.io/job-id": str(job_id),
@@ -1263,6 +1288,7 @@ class TestLightK8sJobFromV1Job:
         assert light.namespace == "alice"
         assert light.job_id == 5
         assert light.name == "cjob-alice-5"
+        assert light.uid == _uid("cjob-alice-5")
         assert light.conditions == (
             LightJobCondition(type="Complete", status="True", reason=None),
         )
@@ -1346,10 +1372,10 @@ class TestNamespacePodNodeResolver:
     @patch("cjob.watcher.reconciler.k8s_client.CoreV1Api")
     def test_single_fetch_per_namespace(self, mock_core_cls):
         pod_a = MagicMock()
-        pod_a.metadata = V1ObjectMeta(labels={"job-name": "cjob-alice-1"})
+        pod_a.metadata = _pod_metadata("cjob-alice-1")
         pod_a.spec = MagicMock(node_name="node-1")
         pod_b = MagicMock()
-        pod_b.metadata = V1ObjectMeta(labels={"job-name": "cjob-alice-2"})
+        pod_b.metadata = _pod_metadata("cjob-alice-2")
         pod_b.spec = MagicMock(node_name="node-2")
 
         mock_api = MagicMock()
@@ -1358,10 +1384,10 @@ class TestNamespacePodNodeResolver:
 
         resolver = NamespacePodNodeResolver()
 
-        assert resolver.resolve("alice", "cjob-alice-1") == ["node-1"]
-        assert resolver.resolve("alice", "cjob-alice-2") == ["node-2"]
+        assert resolver.resolve("alice", _uid("cjob-alice-1")) == ["node-1"]
+        assert resolver.resolve("alice", _uid("cjob-alice-2")) == ["node-2"]
         # A second resolve for an already-cached namespace should not re-fetch
-        assert resolver.resolve("alice", "cjob-alice-1") == ["node-1"]
+        assert resolver.resolve("alice", _uid("cjob-alice-1")) == ["node-1"]
 
         assert mock_api.list_namespaced_pod.call_count == 1
         call = mock_api.list_namespaced_pod.call_args
@@ -1380,15 +1406,15 @@ class TestNamespacePodNodeResolver:
         mock_core_cls.return_value = mock_api
 
         resolver = NamespacePodNodeResolver()
-        assert resolver.resolve("alice", "cjob-alice-1") == []
+        assert resolver.resolve("alice", _uid("cjob-alice-1")) == []
         # Cached negative result: a second lookup should not retry
-        assert resolver.resolve("alice", "cjob-alice-2") == []
+        assert resolver.resolve("alice", _uid("cjob-alice-2")) == []
         assert mock_api.list_namespaced_pod.call_count == 1
 
     @patch("cjob.watcher.reconciler.k8s_client.CoreV1Api")
     def test_unknown_job_name_returns_empty(self, mock_core_cls):
         pod = MagicMock()
-        pod.metadata = V1ObjectMeta(labels={"job-name": "cjob-alice-1"})
+        pod.metadata = _pod_metadata("cjob-alice-1")
         pod.spec = MagicMock(node_name="node-1")
 
         mock_api = MagicMock()
@@ -1396,7 +1422,7 @@ class TestNamespacePodNodeResolver:
         mock_core_cls.return_value = mock_api
 
         resolver = NamespacePodNodeResolver()
-        assert resolver.resolve("alice", "cjob-alice-999") == []
+        assert resolver.resolve("alice", _uid("cjob-alice-999")) == []
 
     def test_image_pull_failures_share_the_cached_fetch(self, core_v1_api):
         core_v1_api.list_namespaced_pod.return_value.items = [
@@ -1406,11 +1432,21 @@ class TestNamespacePodNodeResolver:
 
         resolver = NamespacePodNodeResolver()
 
-        assert resolver.resolve(NS, "cjob-alice-1") == ["node-1"]
-        (failure,) = resolver.get(NS, "cjob-alice-1").image_pull_failures
+        assert resolver.resolve(NS, _uid("cjob-alice-1")) == ["node-1"]
+        (failure,) = resolver.get(NS, _uid("cjob-alice-1")).image_pull_failures
         assert (failure.reason, failure.image) == ("ErrImagePull", BAD_IMAGE)
-        assert resolver.get(NS, "cjob-alice-2").image_pull_failures == []
+        assert resolver.get(NS, _uid("cjob-alice-2")).image_pull_failures == []
         assert core_v1_api.list_namespaced_pod.call_count == 1
+
+    def test_pods_of_earlier_job_are_kept_apart(self, core_v1_api):
+        core_v1_api.list_namespaced_pod.return_value.items = [
+            _make_pod("cjob-alice-1", None, node="node-old", **EARLIER),
+            _make_pod("cjob-alice-1", None, node="node-new"),
+        ]
+
+        resolver = NamespacePodNodeResolver()
+
+        assert resolver.resolve(NS, _uid("cjob-alice-1")) == ["node-new"]
 
     @pytest.mark.parametrize("error", POD_FETCH_ERRORS)
     def test_fetch_failure_is_distinguished_from_no_pods(self, core_v1_api, error):
@@ -1418,8 +1454,8 @@ class TestNamespacePodNodeResolver:
 
         resolver = NamespacePodNodeResolver()
 
-        assert resolver.get(NS, "cjob-alice-1") is None
-        assert resolver.resolve(NS, "cjob-alice-1") == []
+        assert resolver.get(NS, _uid("cjob-alice-1")) is None
+        assert resolver.resolve(NS, _uid("cjob-alice-1")) == []
         assert core_v1_api.list_namespaced_pod.call_count == 1
 
     @pytest.mark.parametrize("error, other_namespace_fetched", [
@@ -1432,17 +1468,17 @@ class TestNamespacePodNodeResolver:
         """Only a connection error is expected to hit every namespace."""
         list_pods = core_v1_api.list_namespaced_pod
         resolver = NamespacePodNodeResolver()
-        resolver.get("fetched-before", "cjob-1")
+        resolver.get("fetched-before", _uid("cjob-1"))
         list_pods.reset_mock()
 
         list_pods.side_effect = error
-        assert resolver.get(NS, "cjob-1") is None
+        assert resolver.get(NS, _uid("cjob-1")) is None
         list_pods.side_effect = None
 
-        assert (resolver.get("bob", "cjob-1") is not None) == other_namespace_fetched
+        assert (resolver.get("bob", _uid("cjob-1")) is not None) == other_namespace_fetched
         assert list_pods.call_count == 1 + other_namespace_fetched
         # Results fetched before the error stay available.
-        assert resolver.get("fetched-before", "cjob-1") is not None
+        assert resolver.get("fetched-before", _uid("cjob-1")) is not None
 
 
 # ── Prometheus metrics ──
@@ -1973,8 +2009,8 @@ class TestDispatchStallGuard:
 BAD_IMAGE = "registry/cjob-cuda:9.9.9"
 
 
-def _make_pod(job_name, reason, *, scheduled_ago=timedelta(0), terminating=False,
-              ready=False, node="node-1"):
+def _make_pod(job_name, reason, *, scheduled_ago=timedelta(0), ready=False,
+              node="node-1", **metadata):
     """Build a Pod placed ``scheduled_ago`` ago and waiting with ``reason``.
 
     ``reason=None`` is a running container; ``scheduled_ago=None`` leaves out
@@ -1991,10 +2027,7 @@ def _make_pod(job_name, reason, *, scheduled_ago=timedelta(0), terminating=False
         conditions.append(V1PodCondition(type="Ready", status="True"))
     waiting = V1ContainerStateWaiting(reason=reason) if reason else None
     return V1Pod(
-        metadata=V1ObjectMeta(
-            labels={"job-name": job_name},
-            deletion_timestamp=now if terminating else None,
-        ),
+        metadata=_pod_metadata(job_name, **metadata),
         spec=V1PodSpec(containers=[], node_name=node),
         status=V1PodStatus(
             conditions=conditions,
@@ -2098,15 +2131,31 @@ class TestImagePullFailure:
         assert self._run(db_session).status == "DISPATCHED"
         mock_delete.assert_not_called()
 
-    def test_terminating_pod_is_ignored(self, mock_delete, core_v1_api, db_session):
-        """A Pod of the previous attempt has the same job-name label."""
+    def test_pod_of_earlier_job_is_ignored(self, mock_delete, core_v1_api, db_session):
+        """It has the same job-name label."""
         self._dispatched(db_session)
         self._pods(
             core_v1_api,
-            _make_pod("cjob-alice-1", "InvalidImageName", terminating=True),
+            _make_pod("cjob-alice-1", "InvalidImageName", **EARLIER),
         )
 
         assert self._run(db_session).status == "DISPATCHED"
+        mock_delete.assert_not_called()
+
+    def test_terminating_pod_is_ignored(self, mock_delete, core_v1_api, db_session):
+        """Another task of the sweep may still be pulling the image normally."""
+        self._dispatched(db_session, completions=3, parallelism=1)
+        self._pods(
+            core_v1_api,
+            _make_pod("cjob-alice-1", "ErrImagePull", scheduled_ago=self.OVER,
+                      terminating=True),
+            _make_pod("cjob-alice-1", "ContainerCreating"),
+        )
+        k8s_jobs = [_make_sweep_k8s_job(
+            NS, 1, "cjob-alice-1", active=1, ready=0, failed=1,
+        )]
+
+        assert self._run(db_session, k8s_jobs).status == "DISPATCHED"
         mock_delete.assert_not_called()
 
     def test_delete_failure_keeps_dispatched(self, mock_delete, core_v1_api, db_session):
@@ -2167,13 +2216,13 @@ class TestImagePullFailure:
         assert self._run(db_session, k8s_jobs).status == "DISPATCHED"
         mock_delete.assert_not_called()
 
-    def test_terminating_ready_pod_does_not_protect_the_job(
+    def test_ready_pod_of_earlier_job_does_not_protect_the_job(
         self, mock_delete, core_v1_api, db_session
     ):
         self._dispatched(db_session)
         self._pods(
             core_v1_api,
-            _make_pod("cjob-alice-1", None, ready=True, terminating=True),
+            _make_pod("cjob-alice-1", None, ready=True, **EARLIER),
             _make_pod("cjob-alice-1", "ErrImagePull", scheduled_ago=self.OVER),
         )
 
@@ -2346,17 +2395,15 @@ STATUS_UNKNOWN = _exited(None, "ContainerStatusUnknown", 137)
 STALE_WAITING = _failed_with({"waiting": {"reason": "ContainerCreating"}})
 
 
-def _pod_from_status(status, *, terminating=False):
-    """Build a Pod through the client's own JSON parsing."""
-    metadata = {"labels": {"job-name": "cjob-alice-1"}}
-    if terminating:
-        metadata["deletionTimestamp"] = "2026-12-26T11:05:00Z"
-    pod = {
-        "metadata": metadata,
-        "spec": {"nodeName": "node-1", "containers": []},
-        "status": status,
-    }
-    return ApiClient().deserialize(MagicMock(data=json.dumps(pod)), "V1Pod")
+def _pod_from_status(status, **metadata):
+    """Build a Pod whose status goes through the client's own JSON parsing."""
+    return V1Pod(
+        metadata=_pod_metadata("cjob-alice-1", **metadata),
+        spec=V1PodSpec(containers=[], node_name="node-1"),
+        status=ApiClient().deserialize(
+            MagicMock(data=json.dumps(status)), "V1PodStatus"
+        ),
+    )
 
 
 @patch("cjob.watcher.reconciler._delete_k8s_job", return_value=True)
@@ -2402,11 +2449,18 @@ class TestUnstartedJobUsage:
 
         assert self._charged(db_session, core_v1_api, [], failed=1)
 
-    def test_terminating_pod_is_not_evidence(self, mock_delete, core_v1_api, db_session):
-        """It may belong to the previous attempt."""
-        pods = [_pod_from_status(REJECTED, terminating=True)]
+    @pytest.mark.parametrize("statuses, charged", [
+        # The current Job's own Pod is gone.
+        ([(REJECTED, EARLIER)], True),
+        # e.g. job 1 was canceled and submitted again after `cjob reset`.
+        ([(RUNNING, EARLIER), (REJECTED, {})], False),
+    ], ids=["earlier_unstarted", "earlier_ran"])
+    def test_pod_of_earlier_job_is_not_evidence(
+        self, mock_delete, core_v1_api, db_session, statuses, charged
+    ):
+        pods = [_pod_from_status(status, **metadata) for status, metadata in statuses]
 
-        assert self._charged(db_session, core_v1_api, pods, failed=1)
+        assert self._charged(db_session, core_v1_api, pods, failed=1) == charged
 
     @pytest.mark.parametrize("statuses, counts, charged", [
         ([REJECTED, START_ERROR, REJECTED], {"failed": 3}, False),

@@ -82,19 +82,19 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
    - `status.succeeded` of the K8s Job is 0 (including unset) and `status.failed` is 1 or more
    - The number of Pods confirmed as never started is at least `status.failed`. If Pods have been deleted and the number falls short, the job is treated as unconfirmed
    - There is no Pod that may have run. If even one Pod matches either of the following, the job is treated as unconfirmed
-     - It shows evidence of a started container (`state.running`, or `state.terminated` with `startedAt` after the Unix epoch). This applies regardless of `status.phase` and includes Pods being deleted. The kubelet does not update `status.phase` until the Pod has fully stopped, even after its containers exit, so the phase alone would miss such Pods
-     - It has finished (`status.phase` is `Succeeded` or `Failed`, excluding Pods being deleted) but is not confirmed as never started
+     - It shows evidence of a started container (`state.running`, or `state.terminated` with `startedAt` after the Unix epoch). This applies regardless of `status.phase`. The kubelet does not update `status.phase` until the Pod has fully stopped, even after its containers exit, so the phase alone would miss such Pods
+     - It has finished (`status.phase` is `Succeeded` or `Failed`) but is not confirmed as never started
 
    The third condition is needed for image pull failure detection (Step 11). Pods are fetched after the K8s Job list, so they may include never-started Pods not yet counted in `status.failed`. Comparing the numbers alone could misjudge a sweep whose tasks have run as never started.
 
-   A Pod confirmed as never started is one that is not being deleted, has `status.phase` of `Failed`, and matches either of the following.
+   A Pod confirmed as never started is one that has `status.phase` of `Failed` and matches either of the following.
 
    | `status.containerStatuses` of the Pod | Situation |
    |---|---|
    | Empty (including unset) | The node rejected the Pod. The kubelet sets only `phase` / `reason` / `message` |
    | Every container is in `state.terminated` with `startedAt` at or before the Unix epoch (`1970-01-01T00:00:00Z`) | The container was created but failed to start. containerd does not record a start time, so it becomes the epoch |
 
-   When no Pod exists, when fetching Pods fails, or when `startedAt` is unset, the check cannot confirm anything, so usage is added. `startedAt` is unset when the kubelet could not obtain the container's state (`ContainerStatusUnknown`), which can also happen after the container has run. The Pod information comes from the cache in §5.4.
+   When no Pod exists, when fetching Pods fails, or when `startedAt` is unset, the check cannot confirm anything, so usage is added. `startedAt` is unset when the kubelet could not obtain the container's state (`ContainerStatusUnknown`), which can also happen after the container has run. The Pod information comes from the cache in §5.4. Only Pods of the current K8s Job are considered; Pods of an earlier K8s Job with the same name are not included.
 
    Expected constraints:
 
@@ -223,7 +223,8 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
 
     - Elapsed time is measured from `lastTransitionTime` of the Pod's `PodScheduled` condition (`status: True`). The waiting reason carries no timestamp, but this time can be read directly from the Pod, so no DB column is needed to store the detection time
     - For a job with multiple Pods, such as a sweep, the entire job becomes `FAILED` as soon as any one Pod satisfies the condition. All Pods of the same sweep use the same image, so if the image name is wrong, every Pod fails
-    - Pods being deleted (`metadata.deletionTimestamp` is set) are not inspected. The K8s Job name does not change on re-dispatch, so a leftover Pod from the previous attempt could cause the new job to be wrongly marked `FAILED`
+    - Pods being deleted (`metadata.deletionTimestamp` is set) are not inspected. A Pod whose deletion cannot complete, for example due to a node failure, keeps the state it had when it failed. Inspecting it could cause the whole job to be wrongly marked `FAILED` even while another task of the sweep is pulling the image normally
+    - Only Pods of the current K8s Job are inspected (§5.4). Even if a Pod of an earlier K8s Job with the same name is still being deleted, it does not affect the judgment of the new job
 
     **Processing order:** as in Step 9, the K8s Job is deleted with `propagation_policy="Background"` and the DB is updated **only after the deletion is confirmed to have succeeded (404 included)**. A job whose deletion fails stays `DISPATCHED` and is retried on the next cycle.
 
@@ -383,7 +384,7 @@ The Watcher's reconcile cycle and node_sync cycle retain K8s API responses and D
 
 Fields held by `LightK8sJob`:
 - `namespace`, `job_id` (extracted from `cjob.io/namespace` / `cjob.io/job-id` labels)
-- `name` (`metadata.name`)
+- `name` (`metadata.name`), `uid` (`metadata.uid`; used to match Pods, see §5.4)
 - `conditions` (`status.conditions` converted to a tuple of `(type, status, reason)`)
 - `active`, `ready`, `succeeded`, `failed`, `completed_indexes`, `failed_indexes`
 
@@ -416,7 +417,8 @@ DB reads during the reconcile cycle suppress resident memory by the following st
 
 `node_name` recording during reconcile, the never-started check (§3 Step 2), and image pull failure detection (§3 Step 11) use Pod information fetched with `CoreV1Api.list_namespaced_pod()`. Calling it per Job with `label_selector=job-name=...` would result in N+1 API calls with respect to the number of Jobs, so the calls are consolidated into a per-namespace cache.
 
-- The first time a Pod is needed for a namespace within the reconcile cycle, `list_namespaced_pod(namespace, label_selector="job-name")` is called once and a map from the `job-name` label to a record holding the list of node names, the list of image pull failures (reason, image name, and `PodScheduled` time), whether there is a `Ready` Pod, the number of Pods confirmed as never started, and whether there is a Pod that may have run is constructed. The raw Pod objects are discarded after construction.
+- The first time a Pod is needed for a namespace within the reconcile cycle, `list_namespaced_pod(namespace, label_selector="job-name")` is called once and a map from the K8s Job UID to a record holding the list of node names, the list of image pull failures (reason, image name, and `PodScheduled` time), whether there is a `Ready` Pod, the number of Pods confirmed as never started, and whether there is a Pod that may have run is constructed. The raw Pod objects are discarded after construction.
+- Pods are matched to K8s Jobs by UID, not by name. The `uid` of the entry with `controller: true` in the Pod's `metadata.ownerReferences` is compared with `metadata.uid` of the K8s Job. K8s Job names are reused when the stall guard causes a re-dispatch, and on submissions after `cjob reset` sets the job number back to 1. Pods of an earlier K8s Job remain during their termination grace period, so matching by name would treat the node names and states of the earlier Pods as those of the new job.
 - Subsequent Jobs in the same namespace are resolved from the cache.
 - The cache is discarded at the end of the cycle.
 
