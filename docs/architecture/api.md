@@ -390,6 +390,20 @@ event の canonical な種類は [database.md](database.md) §3 を参照。
 
 K8s Job 削除後、Watcher は DB の status が `CANCELLED` であることを確認した上で状態を維持する（`FAILED` に遷移させない）。
 
+### 他の状態変更との競合
+
+cancel / hold / release は、Dispatcher や Watcher による同時の状態変更を上書きしないよう、対象の状態を条件にした UPDATE で行う。イベントとメトリクスは、更新が成立した場合だけ記録する。
+
+| 操作 | UPDATE の条件 |
+|---|---|
+| cancel | `status IN ('QUEUED', 'DISPATCHING', 'DISPATCHED', 'RUNNING', 'HELD')` |
+| hold | `status = 'QUEUED'` |
+| release | `status = 'HELD'` |
+
+更新件数が 0 の場合は状態を読み直し、行がなければ `not_found`（単一操作では 404）、あれば `skipped` として現在の状態を返す。`job_ids` を省略した hold / release（`--all` 相当）は、対象を選ぶ条件と更新を 1 つの UPDATE で行うため、`skipped` と `not_found` は常に空になる。
+
+直前に読み込んだ状態との一致を条件にしないのは、cancel の処理中に `QUEUED` から `DISPATCHING` に進んだだけでキャンセルが失敗するのを避けるためである。
+
 ### response
 
 ```json
@@ -438,7 +452,7 @@ K8s Job 削除後、Watcher は DB の status が `CANCELLED` であることを
 | 状態 | API の処理 |
 |---|---|
 | `QUEUED` | DB を `HELD` に更新する。Dispatcher は `status = 'QUEUED'` のジョブのみ取得するため、`HELD` ジョブは自動的にスキップされる |
-| `DISPATCHING` / `DISPATCHED` / `RUNNING` | 既にディスパッチ処理中または実行中のため保留不可。`skipped` として返す |
+| `DISPATCHING` / `DISPATCHED` / `RUNNING` | 既にディスパッチ処理中または実行中のため保留不可。`skipped` として返す。Dispatcher の CAS 更新と競合して先を越された場合も同じ（§5 参照） |
 | `HELD` | 既に保留中。`skipped` として返す |
 | `SUCCEEDED` / `FAILED` / `CANCELLED` | 完了済み。`skipped` として返す |
 | `DELETING` | reset 処理中。`skipped` として返す |
@@ -500,7 +514,7 @@ K8s Job 削除後、Watcher は DB の status が `CANCELLED` であることを
 |---|---|
 | `HELD` | DB を `QUEUED` に更新する。Dispatcher が次回スキャン時に dispatch 対象として選択する |
 | `QUEUED` / `DISPATCHING` / `DISPATCHED` / `RUNNING` | 保留中ではない。`skipped` として返す |
-| `SUCCEEDED` / `FAILED` / `CANCELLED` | 完了済み。`skipped` として返す |
+| `SUCCEEDED` / `FAILED` / `CANCELLED` | 完了済み。`skipped` として返す。cancel と競合して先を越された場合も同じ（§5 参照） |
 | `DELETING` | reset 処理中。`skipped` として返す |
 
 ### response

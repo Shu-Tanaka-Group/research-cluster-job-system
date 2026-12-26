@@ -43,6 +43,7 @@
 | 完了フォールバック | completion fallback | |
 | 消失検出 | disappearance detection | |
 | 誤判定 | misjudgment | |
+| 競合（同時の状態変更どうしの） | conflict | `race` は、日本語側が `race` と書いている箇所にだけ使う |
 | 二重実行 | double execution | |
 
 ## スケジューリング

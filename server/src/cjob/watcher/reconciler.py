@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from kubernetes import client as k8s_client
 from kubernetes.client.rest import ApiException
-from sqlalchemy import and_, func, or_, select, text, tuple_
+from sqlalchemy import Row, and_, func, or_, select, text, tuple_, update
 from sqlalchemy.orm import Session
 from urllib3.exceptions import HTTPError
 
@@ -33,6 +33,30 @@ RETRYABLE_IMAGE_PULL_REASONS = frozenset({
 # no read timeout: a slow response must not be mistaken for a failure
 # (watcher.md §3 Step 9, §5.4).
 API_REQUEST_TIMEOUT = (3, None)
+
+# Jobs are read as plain rows, not ORM entities: a row is a snapshot that
+# neither the per-job commits nor later queries change (watcher.md §5.3).
+JOB_COLUMNS = (
+    Job.namespace,
+    Job.job_id,
+    Job.status,
+    Job.flavor,
+    Job.cpu_millicores,
+    Job.memory_mib,
+    Job.gpu,
+    Job.time_limit_seconds,
+    Job.k8s_job_name,
+    Job.dispatched_at,
+    Job.started_at,
+    Job.node_name,
+    Job.unschedulable_count,
+    Job.completions,
+    Job.parallelism,
+    Job.succeeded_count,
+    Job.failed_count,
+    Job.completed_indexes,
+    Job.failed_indexes,
+)
 
 
 @dataclass(frozen=True)
@@ -186,8 +210,7 @@ def _delete_k8s_job(namespace: str, name: str) -> bool:
     this return value (watcher.md §3 Step 9).
 
     Raises HTTPError on a connection error, which ends the cycle (see
-    reconcile_cycle). Call this before changing the job's DB row, so that the
-    changes made so far can be committed.
+    reconcile_cycle).
     """
     batch_v1 = k8s_client.BatchV1Api()
     try:
@@ -331,7 +354,7 @@ def _merge_node_names(existing: str | None, new_names: list[str]) -> str | None:
     return ",".join(sorted(current))
 
 
-def _record_resource_usage(session: Session, job: Job):
+def _record_resource_usage(session: Session, job: Row):
     """Add resource usage to namespace_daily_usage on RUNNING transition."""
     parallelism = job.parallelism if job.completions is not None else 1
     delta_cpu = job.time_limit_seconds * job.cpu_millicores * parallelism
@@ -362,6 +385,86 @@ def _record_resource_usage(session: Session, job: Job):
     )
 
 
+def _update_job(
+    session: Session,
+    namespace: str,
+    job_id: int,
+    expected_status: str,
+    values: dict[str, object],
+    *,
+    event_type: str | None = None,
+    event_payload: dict | None = None,
+    usage_job: Row | None = None,
+) -> bool:
+    """Update a job if it still has the status the Watcher read, and commit.
+
+    Every job update of the reconciler goes through here so that a status set
+    by someone else in the meantime (e.g. a user's cancel) is never overwritten
+    (watcher.md §3). Returns False, recording nothing, if the status changed or
+    the row is gone; the caller must then leave the job to the next cycle.
+
+    The event, and the resource usage of ``usage_job`` if given, are recorded in
+    the same transaction. Call K8s APIs before this function and increment
+    Prometheus counters after it returns True.
+    """
+    updated = session.execute(
+        update(Job)
+        .where(
+            Job.namespace == namespace,
+            Job.job_id == job_id,
+            Job.status == expected_status,
+        )
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    ).rowcount > 0
+    if updated:
+        if usage_job is not None:
+            _record_resource_usage(session, usage_job)
+        if event_type is not None:
+            session.add(
+                JobEvent(
+                    namespace=namespace,
+                    job_id=job_id,
+                    event_type=event_type,
+                    payload_json=event_payload or {},
+                )
+            )
+    else:
+        logger.info(
+            "Skipped updating %s/%d: its status is no longer %s",
+            namespace, job_id, expected_status,
+        )
+    # Commit even if nothing was updated: PostgreSQL keeps the row locked when
+    # the UPDATE waited for a concurrent change and then no longer matched.
+    session.commit()
+    return updated
+
+
+def _fail_job(
+    session: Session,
+    namespace: str,
+    job_id: int,
+    expected_status: str,
+    last_error: str,
+    *,
+    usage_job: Row | None = None,
+) -> bool:
+    """Mark a job as FAILED through _update_job and count it."""
+    updated = _update_job(
+        session, namespace, job_id, expected_status,
+        {
+            "status": "FAILED",
+            "last_error": last_error,
+            "finished_at": func.now(),
+        },
+        event_type="FAILED",
+        usage_job=usage_job,
+    )
+    if updated:
+        JOBS_COMPLETED_TOTAL.labels(status="failed").inc()
+    return updated
+
+
 def _as_utc(value: datetime) -> datetime:
     """Normalize a DB timestamp to an aware UTC datetime.
 
@@ -388,11 +491,11 @@ def _enforce_time_limits(
     overwrite the DB with SUCCEEDED on completion (the terminal-state
     regression guard only blocks transitions to RUNNING).
     """
-    candidates = (
-        session.query(Job)
-        .filter(Job.status == "RUNNING", Job.started_at.isnot(None))
-        .all()
-    )
+    candidates = session.execute(
+        select(*JOB_COLUMNS).where(
+            Job.status == "RUNNING", Job.started_at.isnot(None)
+        )
+    ).all()
     if not candidates:
         return
 
@@ -427,22 +530,18 @@ def _enforce_time_limits(
             )
             continue
 
-        job.status = "FAILED"
-        job.last_error = "time limit exceeded"
-        job.finished_at = func.now()
-        JOBS_COMPLETED_TOTAL.labels(status="failed").inc()
-        session.add(JobEvent(namespace=ns, job_id=jid, event_type="FAILED"))
-        logger.info(
-            "Marked %s/%d as FAILED: time limit exceeded "
-            "(time_limit=%ds, started_at=%s)",
-            ns, jid, job.time_limit_seconds, job.started_at,
-        )
+        if _fail_job(session, ns, jid, "RUNNING", "time limit exceeded"):
+            logger.info(
+                "Marked %s/%d as FAILED: time limit exceeded "
+                "(time_limit=%ds, started_at=%s)",
+                ns, jid, job.time_limit_seconds, job.started_at,
+            )
 
 
 def _fail_image_pull_errors(
     session: Session,
     k8s_map: dict[tuple[str, int], LightK8sJob],
-    db_jobs: dict[tuple[str, int], Job],
+    db_jobs: dict[tuple[str, int], Row],
     pod_resolver: NamespacePodNodeResolver,
     *,
     timeout_sec: int,
@@ -493,10 +592,10 @@ def _fail_image_pull_errors(
         if fatal is None:
             continue
 
+        # The stall guard must not requeue the job, whether it is failed below,
+        # retried on the next cycle or changed by someone else.
+        guard_exempt.add(key)
         if not _delete_k8s_job(ns, kj.name):
-            # Retry on the next cycle. The stall guard must not requeue the
-            # job in the meantime.
-            guard_exempt.add(key)
             logger.warning(
                 "Image pull failed for %s/%d but K8s Job deletion failed; "
                 "will retry next cycle",
@@ -507,17 +606,13 @@ def _fail_image_pull_errors(
         # Short sweep tasks may have finished without RUNNING being observed.
         # Without this, a sweep in which only some Pods fail to pull would run
         # tasks that are never accounted for.
-        if job.started_at is None and (kj.succeeded or kj.failed):
-            _record_resource_usage(session, job)
-
-        job.status = "FAILED"
-        job.last_error = (
-            f"image pull failed: {fatal.reason} (image: {fatal.image})"
-        )
-        job.finished_at = func.now()
-        JOBS_COMPLETED_TOTAL.labels(status="failed").inc()
-        session.add(JobEvent(namespace=ns, job_id=jid, event_type="FAILED"))
-        logger.info("Marked %s/%d as FAILED: %s", ns, jid, job.last_error)
+        ran_tasks = job.started_at is None and (kj.succeeded or kj.failed)
+        last_error = f"image pull failed: {fatal.reason} (image: {fatal.image})"
+        if _fail_job(
+            session, ns, jid, "DISPATCHED", last_error,
+            usage_job=job if ran_tasks else None,
+        ):
+            logger.info("Marked %s/%d as FAILED: %s", ns, jid, last_error)
 
     return guard_exempt, pods_unknown
 
@@ -525,7 +620,7 @@ def _fail_image_pull_errors(
 def _requeue_stalled_dispatched(
     session: Session,
     k8s_map: dict[tuple[str, int], LightK8sJob],
-    db_jobs: dict[tuple[str, int], Job],
+    db_jobs: dict[tuple[str, int], Row],
     *,
     timeout_sec: int,
     backoff_max_sec: int,
@@ -598,27 +693,26 @@ def _requeue_stalled_dispatched(
         exponent = min(attempt - 1, 32)
         backoff = min(timeout_sec * (2 ** exponent), backoff_max_sec)
 
-        job.status = "QUEUED"
-        job.unschedulable_count = attempt
-        job.retry_after = now + timedelta(seconds=backoff)
-        JOBS_UNSCHEDULABLE_REQUEUED_TOTAL.inc()
-        session.add(
-            JobEvent(
-                namespace=ns,
-                job_id=jid,
-                event_type="UNSCHEDULABLE",
-                payload_json={
-                    "waited_sec": int(waited),
-                    "attempt": attempt,
-                    "backoff_sec": backoff,
-                },
+        if _update_job(
+            session, ns, jid, "DISPATCHED",
+            {
+                "status": "QUEUED",
+                "unschedulable_count": attempt,
+                "retry_after": now + timedelta(seconds=backoff),
+            },
+            event_type="UNSCHEDULABLE",
+            event_payload={
+                "waited_sec": int(waited),
+                "attempt": attempt,
+                "backoff_sec": backoff,
+            },
+        ):
+            JOBS_UNSCHEDULABLE_REQUEUED_TOTAL.inc()
+            logger.info(
+                "Requeued %s/%d: not scheduled within %ds "
+                "(attempt=%d, backoff=%ds)",
+                ns, jid, timeout_sec, attempt, backoff,
             )
-        )
-        logger.info(
-            "Requeued %s/%d: not scheduled within %ds "
-            "(attempt=%d, backoff=%ds)",
-            ns, jid, timeout_sec, attempt, backoff,
-        )
 
 
 def reconcile_cycle(
@@ -650,10 +744,11 @@ def reconcile_cycle(
     to pull their image this long after Pod placement are marked FAILED
     (``Settings.WATCHER_IMAGE_PULL_TIMEOUT_SEC`` in production).
 
+    Each job update is committed on its own (see _update_job). The caller
+    commits the final DELETING cleanup.
+
     A connection error while deleting a K8s Job ends the cycle early without
-    raising, so that the caller commits the updates of the jobs whose K8s Jobs
-    were already deleted. The rest is left to the next cycle (watcher.md §3
-    Step 9).
+    raising. The rest is left to the next cycle (watcher.md §3 Step 9).
     """
     try:
         _run_steps(
@@ -697,22 +792,22 @@ def _run_steps(
 
     # Load only the DB jobs that correspond to observed K8s Jobs
     # (watcher.md §5.3: narrow tuple IN instead of namespace-wide fetch).
-    db_jobs: dict[tuple[str, int], Job] = {}
+    db_jobs: dict[tuple[str, int], Row] = {}
     if k8s_map:
         key_pairs = list(k8s_map.keys())
-        jobs = (
-            session.query(Job)
-            .filter(tuple_(Job.namespace, Job.job_id).in_(key_pairs))
-            .all()
-        )
+        jobs = session.execute(
+            select(*JOB_COLUMNS).where(
+                tuple_(Job.namespace, Job.job_id).in_(key_pairs)
+            )
+        ).all()
         for j in jobs:
             db_jobs[(j.namespace, j.job_id)] = j
 
     # Also get DELETING jobs that may not have K8s Jobs anymore
-    deleting_jobs = (
-        session.query(Job).filter(Job.status == "DELETING").all()
-    )
-    deleting_by_ns: dict[str, list[Job]] = defaultdict(list)
+    deleting_jobs = session.execute(
+        select(*JOB_COLUMNS).where(Job.status == "DELETING")
+    ).all()
+    deleting_by_ns: dict[str, list[Row]] = defaultdict(list)
     for j in deleting_jobs:
         deleting_by_ns[j.namespace].append(j)
         db_jobs[(j.namespace, j.job_id)] = j
@@ -738,77 +833,81 @@ def _run_steps(
             _delete_k8s_job(ns, kj_name)
             continue
 
-        # Update sweep index tracking before status sync
-        if db_job.completions is not None:
-            new_succeeded = kj.succeeded or 0
-            new_failed = kj.failed or 0
-            new_completed_indexes = kj.completed_indexes or ""
-            new_failed_indexes = kj.failed_indexes or ""
-            counts_changed = (db_job.succeeded_count != new_succeeded
-                              or db_job.failed_count != new_failed)
-            if (counts_changed
-                    or db_job.completed_indexes != new_completed_indexes
-                    or db_job.failed_indexes != new_failed_indexes):
-                db_job.succeeded_count = new_succeeded
-                db_job.failed_count = new_failed
-                db_job.completed_indexes = new_completed_indexes
-                db_job.failed_indexes = new_failed_indexes
-                if counts_changed and kj_name:
-                    new_names = pod_resolver.resolve(ns, kj_name)
-                    db_job.node_name = _merge_node_names(
-                        db_job.node_name, new_names
-                    )
+        old_status = db_job.status
+        values: dict[str, object] = {}
 
-        # Normal status sync (don't overwrite CANCELLED or DELETING)
+        # Sweep index tracking
+        if db_job.completions is not None:
+            progress = {
+                "succeeded_count": kj.succeeded or 0,
+                "failed_count": kj.failed or 0,
+                "completed_indexes": kj.completed_indexes or "",
+                "failed_indexes": kj.failed_indexes or "",
+            }
+            values = {
+                column: value
+                for column, value in progress.items()
+                if getattr(db_job, column) != value
+            }
+
         new_status, reason = determine_status(kj)
 
         # For sweep: K8s Complete + failed_count > 0 → FAILED
-        if (db_job.completions is not None
-                and new_status == "SUCCEEDED"
-                and db_job.failed_count
-                and db_job.failed_count > 0):
+        if db_job.completions is not None and new_status == "SUCCEEDED" and kj.failed:
             new_status = "FAILED"
 
-        if new_status and new_status != db_job.status:
-            # Defense-in-depth: reject terminal -> RUNNING regressions.
-            # The grace period in Step 8 should prevent the race that
-            # triggers this, but if a stale FAILED/SUCCEEDED ever coexists
-            # with an active K8s Job, block the rollback instead of
-            # producing inconsistent (status=RUNNING, finished_at=...) rows.
-            if (db_job.status in ("SUCCEEDED", "FAILED")
-                    and new_status == "RUNNING"):
-                logger.warning(
-                    "Refused status regression %s/%d: %s -> %s "
-                    "(stale terminal state vs active K8s Job)",
-                    ns, jid, db_job.status, new_status,
-                )
-                continue
-            old_status = db_job.status
-            db_job.status = new_status
-            if new_status == "RUNNING" and db_job.started_at is None:
-                db_job.started_at = func.now()
-                if kj_name:
-                    new_names = pod_resolver.resolve(ns, kj_name)
-                    db_job.node_name = _merge_node_names(
-                        db_job.node_name, new_names
-                    )
-                _record_resource_usage(session, db_job)
-            if db_job.node_name is None and new_status in ("SUCCEEDED", "FAILED") \
-                    and kj_name:
-                new_names = pod_resolver.resolve(ns, kj_name)
-                db_job.node_name = _merge_node_names(
-                    db_job.node_name, new_names
-                )
-            if new_status in ("SUCCEEDED", "FAILED"):
-                if db_job.started_at is None:
-                    _record_resource_usage(session, db_job)
-                db_job.finished_at = func.now()
-                JOBS_COMPLETED_TOTAL.labels(status=new_status.lower()).inc()
-            if new_status == "FAILED" and reason == "DeadlineExceeded":
-                db_job.last_error = "time limit exceeded"
-            session.add(
-                JobEvent(namespace=ns, job_id=jid, event_type=new_status)
+        # Defense-in-depth: reject terminal -> RUNNING regressions.
+        # The grace period in Step 8 should prevent the race that
+        # triggers this, but if a stale FAILED/SUCCEEDED ever coexists
+        # with an active K8s Job, block the rollback instead of
+        # producing inconsistent (status=RUNNING, finished_at=...) rows.
+        if old_status in ("SUCCEEDED", "FAILED") and new_status == "RUNNING":
+            logger.warning(
+                "Refused status regression %s/%d: %s -> %s "
+                "(stale terminal state vs active K8s Job)",
+                ns, jid, old_status, new_status,
             )
+            new_status = None
+        if new_status == old_status:
+            new_status = None
+
+        finished = new_status in ("SUCCEEDED", "FAILED")
+        if new_status is not None:
+            values["status"] = new_status
+            if new_status == "RUNNING" and db_job.started_at is None:
+                values["started_at"] = func.now()
+            if finished:
+                values["finished_at"] = func.now()
+            if new_status == "FAILED" and reason == "DeadlineExceeded":
+                values["last_error"] = "time limit exceeded"
+
+        if kj_name and (
+            values.keys() & {"succeeded_count", "failed_count", "started_at"}
+            or (finished and db_job.node_name is None)
+        ):
+            node_name = _merge_node_names(
+                db_job.node_name, pod_resolver.resolve(ns, kj_name)
+            )
+            if node_name != db_job.node_name:
+                values["node_name"] = node_name
+
+        if not values:
+            continue
+
+        # Usage is recorded on RUNNING, or on completion if RUNNING was never
+        # observed.
+        record_usage = new_status is not None and db_job.started_at is None
+        updated = _update_job(
+            session, ns, jid, old_status, values,
+            event_type=new_status,
+            usage_job=db_job if record_usage else None,
+        )
+        if new_status is not None or not updated:
+            # db_job no longer reflects the DB; keep the later steps off it.
+            del db_jobs[(ns, jid)]
+        if new_status is not None and updated:
+            if finished:
+                JOBS_COMPLETED_TOTAL.labels(status=new_status.lower()).inc()
             logger.info("Updated %s/%d: %s -> %s", ns, jid, old_status, new_status)
 
     # Step 9: Enforce time limits before the Step 8 disappearance check.
@@ -842,8 +941,8 @@ def _run_steps(
     )
 
     # Step 8: Mark DISPATCHED/RUNNING jobs with no K8s Job as FAILED.
-    # First collect only (namespace, job_id) to avoid loading full Job rows
-    # for the common case where no jobs disappeared (watcher.md §5.3).
+    # Only the columns needed for the update are selected, not full Job rows
+    # (watcher.md §5.3).
     #
     # DISPATCHED jobs within the grace period are excluded from the query:
     # the Dispatcher may have created their K8s Job after list_cjob_k8s_jobs()
@@ -851,8 +950,8 @@ def _run_steps(
     # of disappearance (watcher.md §3 Step 8 dispatcher grace period).
     # Cutoff is computed in Python so the comparison works under both
     # PostgreSQL and SQLite (test fixture) without dialect-specific SQL.
-    active_keys = session.execute(
-        select(Job.namespace, Job.job_id).where(
+    active_jobs = session.execute(
+        select(Job.namespace, Job.job_id, Job.status).where(
             or_(
                 Job.status == "RUNNING",
                 and_(
@@ -865,34 +964,14 @@ def _run_steps(
             )
         )
     ).all()
-    disappeared_keys = [
-        (ns, jid) for ns, jid in active_keys if (ns, jid) not in k8s_map
-    ]
-    if disappeared_keys:
-        disappeared_jobs = (
-            session.query(Job)
-            .filter(tuple_(Job.namespace, Job.job_id).in_(disappeared_keys))
-            .all()
-        )
-        for job in disappeared_jobs:
-            job.status = "FAILED"
-            job.last_error = (
-                "K8s Job not found (TTL expired or manually deleted)"
-            )
-            job.finished_at = func.now()
-            JOBS_COMPLETED_TOTAL.labels(status="failed").inc()
-            session.add(
-                JobEvent(
-                    namespace=job.namespace,
-                    job_id=job.job_id,
-                    event_type="FAILED",
-                )
-            )
-            logger.info(
-                "Marked %s/%d as FAILED: K8s Job not found",
-                job.namespace,
-                job.job_id,
-            )
+    for ns, jid, status in active_jobs:
+        if (ns, jid) in k8s_map:
+            continue
+        if _fail_job(
+            session, ns, jid, status,
+            "K8s Job not found (TTL expired or manually deleted)",
+        ):
+            logger.info("Marked %s/%d as FAILED: K8s Job not found", ns, jid)
 
     # DELETING Phase 2: For each namespace with DELETING jobs,
     # check if all K8s Jobs are gone. If so, clean up DB.
@@ -923,5 +1002,3 @@ def _run_steps(
                 {"namespace": ns},
             )
             logger.info("Reset complete for namespace %s", ns)
-
-    session.flush()

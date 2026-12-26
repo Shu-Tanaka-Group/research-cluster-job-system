@@ -78,7 +78,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
    **Completion fallback (usage recording):** Jobs that complete within one scan cycle cannot be observed in RUNNING state by the Watcher, and transition directly from DISPATCHED to SUCCEEDED / FAILED. In this case `started_at` remains NULL, so on completion transition, if `started_at` is NULL, `_record_resource_usage` is called to add usage to `namespace_daily_usage`. `started_at` is kept NULL (since RUNNING was never actually observed). The same fallback applies to sweep jobs.
 
 3. Identify the corresponding `job_id` from the `cjob.io/job-id` and `cjob.io/namespace` labels (matching by `k8s_job_name` is not used).
-4. Update the DB state. However, jobs with DB status `CANCELLED` or `DELETING` are not overwritten (the intentional DB state is preserved even if the K8s side has completed / failed). Note that `HELD` jobs are not targeted by this step because their K8s Job has not been created.
+4. Update the DB state. However, jobs with DB status `CANCELLED` or `DELETING` are not overwritten (the intentional DB state is preserved even if the K8s side has completed / failed). Note that `HELD` jobs are not targeted by this step because their K8s Job has not been created. Changes made in the middle of a cycle, such as a cancel, are not overwritten either, according to the rules in "Conflicts between job updates and cancels" (at the end of this section).
 5. If a K8s Job exists for a DB job with status `CANCELLED`, delete it (the DB status remains `CANCELLED` even after K8s Job deletion).
 6. Process DB jobs with status `DELETING` in two phases:
 
@@ -111,9 +111,9 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
    A failed deletion is handled according to its cause:
 
    - **API error (except 404)**: it may be specific to one Job, so only that job is left to the next cycle and processing continues
-   - **Connection error**: the cycle ends there and the updates made so far are committed. The remaining processing is done in the next cycle
+   - **Connection error**: the cycle ends there. The updates made so far are already committed and are not rolled back. The remaining processing is done in the next cycle
 
-   The updates are not rolled back on a connection error because the updates of jobs whose K8s Jobs were already deleted would also be lost, and Step 8 of the next cycle would record them as "K8s Job not found". The remaining processing is not continued because trying deletions one by one against an unreachable API server could exceed the liveness probe threshold, and because the DB must not be updated from a K8s Job list that became stale while waiting.
+   The remaining processing is not continued because trying deletions one by one against an unreachable API server could exceed the liveness probe threshold, and because the DB must not be updated from a K8s Job list that became stale while waiting.
 
    The connect timeout for a deletion is 3 seconds. The client retries up to 3 times, so the cycle ends in about 12 seconds when the API server is unreachable. No read timeout is set. If a deletion were treated as failed just because the response is slow, even though the API server accepted it, Step 8 of the next cycle would mark the job `FAILED` as "K8s Job not found".
 
@@ -121,7 +121,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
 
    Deletion comes first because in the reverse order a failed deletion would leave the K8s Job alive, and if that job then ran to completion Step 4 would overwrite the DB with `SUCCEEDED` (the terminal-state regression guard only blocks transitions to RUNNING). With deletion first, a job whose deletion failed stays RUNNING and is retried on the next cycle.
 
-   If the Watcher crashes after a successful deletion but before the DB commit, the next cycle's Step 8 picks the job up and `last_error` becomes `"K8s Job not found (TTL expired or manually deleted)"`. The window is only the short time until the rest of the cycle finishes and the final state (FAILED) is correct, so this is acceptable.
+   If the Watcher crashes after a successful deletion but before the DB commit, the next cycle's Step 8 picks the job up and `last_error` becomes `"K8s Job not found (TTL expired or manually deleted)"`. The window is only the short time between receiving the deletion response and the commit that immediately follows, and the final state (FAILED) is correct, so this is acceptable.
 
    **Execution position:** run after all of Step 4's status synchronization is complete, and before Step 8's disappearance check. Running it after Step 4 avoids deleting jobs that naturally transitioned to SUCCEEDED / FAILED in the same cycle. Running it before Step 8 keeps the jobs it just marked FAILED from being picked up twice.
 
@@ -130,7 +130,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
    - Detection granularity equals the scan cycle interval (`DISPATCH_BUDGET_CHECK_INTERVAL_SEC`, default 10 seconds). This is a negligible error relative to a 24-hour time limit
    - If the Watcher is stopped for a long period, jobs past their time limit keep running. The liveness probe automatically recovers a stalled loop, but a crash loop is not recovered. The impact is limited to resource occupation; no data loss occurs
    - If the deletion of a particular K8s Job results in a connection error every time, the cycle ends there and the processing after it does not progress
-   - If the API server stays reachable but does not respond, or responds very slowly, the liveness probe restarts the Watcher before the DB commit and the updates of that cycle are lost
+   - If the API server stays reachable but does not respond, or responds very slowly, the liveness probe restarts the Watcher in the middle of the cycle. The updates made so far are already committed, but the remaining processing does not progress. If the K8s Job whose deletion response was being awaited has been deleted, Step 8 of the next cycle marks its job `FAILED`
    - `started_at` is the time the Watcher observed RUNNING, which lags the container's actual start time by at most one scan cycle. This works in the user's favor, so it is acceptable
    - K8s Jobs created before this change keep running with their `activeDeadlineSeconds`, so jobs already running at rollout time retain the old behavior (see [migration](../migration.md))
 
@@ -262,6 +262,25 @@ When changing the TTL, the probe parameters, or `DISPATCH_BUDGET_CHECK_INTERVAL_
 
 **Residual risk:** If the time from the Watcher stopping until its recovery exceeds the TTL, jobs that completed in the meantime may be recorded as FAILED even though they completed successfully. This can happen when a restart takes longer than expected (node failure, slow image pull, crash loop, etc.). Extending the TTL would increase the headroom, but completed K8s Jobs would also remain longer, so the TTL is kept at 300 seconds to reduce cluster resource usage, and this risk is accepted
 
+**Conflicts between job updates and cancels:**
+
+Between the time the Watcher reads a job's row and the time it updates it, the Submit API or `cjobctl` may change the job to `CANCELLED` or `DELETING`, or delete the row. If the Watcher overwrote such a change, a cancelled job could keep running or be executed again. To prevent this, all updates in Steps 4 and 8–11, and of sweep progress (§4.1), follow these rules.
+
+- **Conditional update**: use `UPDATE jobs ... WHERE namespace = ... AND job_id = ... AND status = <status as read>`, so that a job whose state changed after it was read is not updated
+- **Accompanying records**: usage (`namespace_daily_usage`) and `job_events` are recorded in the same transaction, and only when the update took effect. Prometheus counters are incremented after the commit
+- **One commit per job**: commit after every update, because a PostgreSQL `UPDATE`, even a conditional one, holds the row lock until the commit. With a single commit at the end of the cycle, `cjob cancel` for an updated job would have to wait until the remaining K8s API calls finish. Keeping several rows locked could also cause a deadlock with a bulk cancel. The commit is also done when no row was updated, because a lock may remain in that case too
+- **No K8s API calls while holding a lock**: Pod fetches and K8s Job deletions are finished before the `UPDATE`
+
+When no row was updated, the transition is aborted and the job is not handled in the later steps of that cycle either. What follows is shown below; no additional processing is needed.
+
+| Aborted step | What follows |
+|---|---|
+| Step 4 | Step 5 or 6 of the next cycle deletes the K8s Job. If the row was deleted, Step 7 deletes it as an orphan Job |
+| Step 8 | The K8s Job no longer exists |
+| Steps 9, 10, 11 | The K8s Job has already been deleted. Only a cancel and `cjobctl system stop` change the targeted `RUNNING` / `DISPATCHED` jobs from outside the Watcher, and both are operations that delete the K8s Job, so the result is the same |
+
+Step 4 also targets `DISPATCHING` jobs, so it is aborted as well when the Dispatcher has changed the job to `DISPATCHED`. In that case, Step 4 of the next cycle synchronizes it again.
+
 **Terminal state regression guard:**
 
 In Step 4's DB state update, jobs whose DB status is already `SUCCEEDED` or `FAILED` are not overwritten with `RUNNING`. Terminal states should never roll back to RUNNING in the normal flow; this defense-in-depth prevents inconsistent `finished_at` / `status` pairs in case Step 8's race (or similar) produces such a condition. A warning is logged whenever the regression is blocked.
@@ -279,8 +298,11 @@ SET completed_indexes = :completed_indexes,
     succeeded_count = :succeeded_count,
     failed_count = :failed_count
 WHERE namespace = :namespace
-  AND job_id = :job_id;
+  AND job_id = :job_id
+  AND status = :status;   -- status as read (§3 "Conflicts between job updates and cancels")
 ```
+
+If the state also transitions in the same cycle, both are combined into one `UPDATE`.
 
 ### 4.2 State Transition Determination
 
@@ -351,9 +373,10 @@ DB reads during the reconcile cycle suppress resident memory by the following st
 
 - **Fetching DB Jobs corresponding to K8s Jobs**: Restrict to the set of keys `(namespace, job_id)` from `k8s_map` (`tuple_(Job.namespace, Job.job_id).in_(...)`). Compared to the prior approach of fetching all Jobs per namespace, this avoids loading Jobs such as HELD / QUEUED / CANCELLED that reconcile does not use.
 - **Fetching DELETING jobs**: A namespace-wide fetch is retained because DELETING Phase 2 requires per-namespace cleanup determination (the number of DELETING jobs is typically small, so memory impact is minor).
-- **Step 8 DISPATCHED / RUNNING reconciliation**: For existence checks, only the `(namespace, job_id)` tuples are SELECTed. For Jobs not present in `k8s_map`, a targeted ORM query loads the rows for FAILED transition and event insertion.
+- **Step 8 DISPATCHED / RUNNING reconciliation**: Only `(namespace, job_id, status)` is SELECTed. These values are enough for the conditional update of Jobs not present in `k8s_map`, so full rows are not loaded.
 - **Step 10 DISPATCHED stall decision**: Targets are limited to DISPATCHED jobs whose K8s Job was observed, so the `(namespace, job_id) -> Job` map already loaded above is scanned directly. No dedicated DB query is issued.
 - **Step 11 image pull failure detection**: As in Step 10, the already loaded map is scanned.
+- **Fetching only the needed columns**: Jobs are loaded not as ORM objects but as rows with only the columns that reconcile uses. This avoids holding `env_json` and `command`, and the per-job commits (§3) do not invalidate the loaded values and cause them to be reloaded.
 
 ### 5.4 Per-Namespace Batching of Pod Fetches
 
