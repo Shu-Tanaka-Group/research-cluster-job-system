@@ -103,13 +103,32 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
    - In Step 11, if the Pod of a task that ran has already been deleted and another Pod fails to start after the K8s Job list is fetched, the number of such Pods can satisfy `status.failed`, and usage is not added even though the sweep ran. This is accepted because it must also coincide with an image pull failure and is rare
    - When the container runtime is cri-dockerd, `startedAt` of a container that failed to start is set to its creation time, so startup failures cannot be detected and usage is added
 
+   **Has-run check:** tasks may already have run even though the status is `DISPATCHED`. There is a delay between the start of execution and its observation by the Watcher, and short tasks can finish before `RUNNING` is observed. Therefore, when deleting the K8s Job of a job for which `RUNNING` has not been observed (Steps 5, 6, 10, and 11), the following conditions decide whether the job ran. If any of them is met, the job is treated as having run, and usage is added via the same calculation as the completion fallback.
+
+   - `status.ready` or `status.succeeded` of the K8s Job is 1 or more
+   - There is a Pod that may have run (same criteria as the third condition of the "never-started check")
+   - `status.failed` is 1 or more, and the job does not meet the "never-started check"
+
+   Pods are inspected in addition to the K8s Job values to catch starts and exits that are not yet reflected in those values. When fetching Pods fails, only the K8s Job values are used. If they are all 0, the job is considered not to have run. This is an exception to the principle that usage is also added when whether the job ran cannot be confirmed ([database.md](database.md) §5.2), so that the full amount for the time limit is not added to jobs that were only waiting for placement or an image pull.
+
+   Expected constraint: tasks that start between the Pod fetch and the K8s Job deletion cannot be detected. This is accepted because they can run only for a very short time.
+
 3. Identify the corresponding `job_id` from the `cjob.io/job-id` and `cjob.io/namespace` labels (matching by `k8s_job_name` is not used).
 4. Update the DB state. However, jobs with DB status `CANCELLED` or `DELETING` are not overwritten (the intentional DB state is preserved even if the K8s side has completed / failed). Note that `HELD` jobs are not targeted by this step because their K8s Job has not been created. Changes made in the middle of a cycle, such as a cancel, are not overwritten either, according to the rules in "Conflicts between job updates and cancels" (at the end of this section).
 5. If a K8s Job exists for a DB job with status `CANCELLED`, delete it (the DB status remains `CANCELLED` even after K8s Job deletion).
+
+   **Recording usage before deletion:** so that jobs cancelled before `RUNNING` is observed do not escape the addition, usage is added before the K8s Job is deleted for jobs whose `started_at` and `finished_at` are both NULL and that meet the "has-run check" in Step 2. Phase 1 of Step 6 does the same.
+
+   - **Recording `started_at`**: `started_at` is set to the current time in the same transaction as the addition, marking the usage as added. Even if the K8s Job deletion fails and the job is processed again in the next cycle, usage is not added twice. The value may be later than the actual start
+   - **Why `finished_at` is checked**: for a job that finished without `RUNNING` being observed, whether to add usage was already decided when it finished, while `started_at` stays NULL. `finished_at` identifies such jobs so that usage is not added again when `cjob reset` changes them to `DELETING`. The transition to `CANCELLED` does not set `finished_at`
+   - **Processing order**: unlike Step 9, the DB is updated before the deletion. If the deletion came first and the Watcher crashed before the commit, the K8s Job needed for the check would be lost and usage could not be added. Because the status is not changed, a K8s Job left behind by a failed deletion does not cause the inconsistency described in Step 9
+   - **When no row was updated**: the status changed after it was read (e.g. `CANCELLED` → `DELETING`). The K8s Job is not deleted, and the check is repeated in the next cycle
+
+   Expected constraint: if a job is deleted with `cjob delete` right after `cjob cancel`, its DB row is gone, so Step 7 deletes the K8s Job as an orphan Job and usage is not added. The computation that escapes the addition is limited to one scan cycle (about 10 seconds) × parallelism each time, and every attempt has to wait for dispatch and Pod startup, so this is accepted, including the possibility of deliberate repetition.
 6. Process DB jobs with status `DELETING` in two phases:
 
    **Phase 1 (deletion request):**
-   If a corresponding K8s Job exists, delete it (`propagation_policy="Background"` also deletes Pods as a side effect).
+   If a corresponding K8s Job exists, add usage if necessary as in Step 5, then delete it (`propagation_policy="Background"` also deletes Pods as a side effect).
 
    **Phase 2 (completion confirmation and cleanup):**
    In subsequent scan cycles, verify that no corresponding K8s Jobs exist on K8s for all `DELETING` jobs in the namespace. If all K8s Jobs have disappeared, execute the following in a **single transaction**:
@@ -121,7 +140,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
 
    (Since `propagation_policy="Background"` deletion completes asynchronously, Phase 2 must not be executed in the same cycle as Phase 1.)
 
-7. Delete K8s Jobs whose `cjob.io/job-id` label has no corresponding DB record (orphan Jobs).
+7. Delete K8s Jobs whose `cjob.io/job-id` label has no corresponding DB record (orphan Jobs). Usage is not added because the information needed for it is not in the DB (see the constraint in Step 5).
 8. Transition jobs that are DISPATCHED / RUNNING in the DB but whose corresponding K8s Job no longer exists to FAILED (set `last_error` to `"K8s Job not found (TTL expired or manually deleted)"` and `finished_at` to the current time). This provides automatic recovery when DB and K8s state diverge due to automatic K8s Job deletion via `ttlSecondsAfterFinished` or manual deletion.
 
    **Dispatcher grace period:** DISPATCHED jobs whose `dispatched_at` is newer than "cycle start time − `WATCHER_DISPATCH_GRACE_SEC`" are excluded from this check. The cycle start time (right after the K8s Job list is fetched) is used instead of the time this step runs, so that slow API calls in between do not shorten the grace period. When the Dispatcher creates a job immediately after the Watcher snapshots the K8s Job list at the start of a reconcile cycle, that cycle's list will not yet contain the newly-created Job; without this guard, freshly dispatched jobs would be incorrectly recorded as FAILED. The grace period is not applied to RUNNING jobs (once observed, their K8s Job will remain visible in subsequent cycles, so disappearance indicates a real deletion).
@@ -170,13 +189,26 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
     - `dispatched_at IS NOT NULL` and `dispatched_at + WATCHER_DISPATCH_TIMEOUT_SEC < NOW()`
     - a corresponding K8s Job exists in the K8s Job list fetched this cycle
     - not excluded by image pull failure detection (Step 11)
+    - has not started running (see "Excluding jobs that have started running" below)
 
     Restricting to jobs whose K8s Job exists is required because a job whose K8s Job has disappeared falls under Step 8 (FAILED transition); requeueing it here would disable that self-healing path.
 
-    **The decision that a job is unschedulable is based purely on elapsed time.** Pod `status.conditions` (`PodScheduled=False` / reason `Unschedulable`) is not inspected. Pod state is used only to exclude jobs that are failing to pull their image, and that information is received from Step 11 (this step does not fetch Pods). The decision is based purely on elapsed time for the following reasons.
+    **The decision that a job is unschedulable is based purely on elapsed time.** Pod `status.conditions` (`PodScheduled=False` / reason `Unschedulable`) is not inspected. Pod state is used only to exclude jobs that are failing to pull their image (that information is received from Step 11) and to check whether the job ran (to exclude jobs that have started running, and to decide whether to add usage). The decision is based purely on elapsed time for the following reasons.
 
     - Stalls where Kueue has not admitted the job (no Pod exists yet) are rescued through the same path. For a last line of defence, catching stalls regardless of cause is more robust
     - A requeue is a harmless operation that never loses the job, so the accuracy requirement on the decision is low. Setting the threshold long enough avoids catching legitimate startup delays such as slow image pulls or PVC attach waits
+
+    **Excluding jobs that have started running:** if a job starts after the Watcher fetches the K8s Job list, its DB status is still `DISPATCHED`. Requeueing it would delete a job that is running or has just finished, run it again from the beginning, and add usage twice. Therefore, Pods are checked before the deletion, and a job that meets either of the following is not requeued in this cycle. It is reflected in the DB as `RUNNING` or finished in a later cycle.
+
+    - It has a Ready Pod
+    - It is a regular job and meets the "has-run check" in Step 2
+
+    The second condition does not apply to sweeps, so that a sweep is still requeued when only some of its tasks have finished and the remaining Pods are not placed.
+
+    Expected constraints:
+
+    - A regular job whose Pod has run and remains on a stopped node may stay `DISPATCHED` until the Pod is deleted. It can be cancelled with `cjob cancel`
+    - If this step processes a sweep after its last task finishes but before that is reflected in the K8s Job, the sweep is requeued and run again. This is accepted because the window is very short
 
     **Deferral on cycles where fetching Pods failed:** for a job whose Pods could not be fetched in Step 11, it is unknown whether the job is failing to pull its image or has not been placed. To avoid requeueing the former because of a temporary API error, the requeue is deferred until the time elapsed since `dispatched_at` reaches `WATCHER_DISPATCH_TIMEOUT_SEC + WATCHER_IMAGE_PULL_TIMEOUT_SEC` (default 40 minutes). A job placed within `WATCHER_DISPATCH_TIMEOUT_SEC` reaches the Step 11 threshold by this time at the latest. The limit exists so that this step still works when fetching keeps failing (e.g. a 403 caused by an RBAC misconfiguration). A job whose `status.active` is 0 is known to have no Pod, so its requeue is not deferred.
 
@@ -190,7 +222,9 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
     - Append `UNSCHEDULABLE` to `job_events` (with the wait time and requeue count in `payload_json`, see [database.md](database.md) §3.1)
     - Increment `cjob_jobs_unschedulable_requeued_total`
 
-    `retry_count` is not incremented. A stall stems from a lack of free capacity on the cluster side rather than a failure of the job itself, so it must not consume the `DISPATCH_MAX_RETRIES` retry budget (the same reasoning as `DEFERRED` for ResourceQuota races, see [dispatcher.md](dispatcher.md) §2.5). `k8s_job_name` / `dispatched_at` are left as they are (the Dispatcher overwrites them on re-dispatch). Usage (`namespace_daily_usage`) is not added because the job never ran.
+    `retry_count` is not incremented. A stall stems from a lack of free capacity on the cluster side rather than a failure of the job itself, so it must not consume the `DISPATCH_MAX_RETRIES` retry budget (the same reasoning as `DEFERRED` for ResourceQuota races, see [dispatcher.md](dispatcher.md) §2.5). `k8s_job_name` / `dispatched_at` are left as they are (the Dispatcher overwrites them on re-dispatch).
+
+    **Usage:** usage (`namespace_daily_usage`) is not added if the job never ran. However, it is added for jobs that meet the "has-run check" in Step 2, such as a sweep in which some tasks have finished and the remaining Pods are not placed. A requeued job runs again from the beginning, including the tasks that already completed, so usage is added again when it reruns. Usage is added more than once because the job actually ran more than once.
 
     **Suppressing infinite loops:** a requeued job becomes a target of the Dispatcher's candidate query on the next cycle, but `retry_after` excludes it from the candidates while the backoff is in effect ([dispatcher.md](dispatcher.md) §1.2). In structural cases where the per-node bin-packing pre-check keeps judging nodes as free (occupation by non-cjob Pods, PVC node affinity, max-pods, etc.), the job enters a dispatch → timeout → requeue loop, but because the backoff grows exponentially the waste of cycles and resources decays, converging on "wait until the cluster frees up" behavior. The job lives on as `QUEUED`, so it is never abandoned and lost.
 
@@ -235,7 +269,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
     - Append `FAILED` to `job_events`
     - Increment `cjob_jobs_completed_total{status="failed"}`
 
-    **Usage:** usage (`namespace_daily_usage`) is not added because the job never ran. However, for a sweep that has completed or failed tasks (`status.succeeded > 0` or `status.failed > 0` on the K8s Job), usage is added via the same calculation as the completion fallback, unless the job meets the "never-started check" in Step 2. Short tasks can complete before the Watcher observes `RUNNING`, so tasks may already have run even though the job is `DISPATCHED`. Without this, a sweep in which only some Pods fail to pull the image could be used to run tasks without recording usage.
+    **Usage:** usage (`namespace_daily_usage`) is not added if the job never ran. However, it is added for a sweep that meets the "has-run check" in Step 2. Without this, a sweep in which only some Pods fail to pull the image could be used to run tasks without recording usage.
 
     **Relationship with the stall guard:** this step measures from the `PodScheduled` time, while the stall guard measures from `dispatched_at`. If the wait for Kueue admission and for a free node is long, the stall guard would therefore fire before this step's threshold is reached, and the elapsed time would restart from zero on every re-dispatch. To prevent this, the following jobs are excluded from the stall guard.
 
@@ -291,7 +325,7 @@ When changing the TTL, the probe parameters, or `DISPATCH_BUDGET_CHECK_INTERVAL_
 
 **Conflicts between job updates and cancels:**
 
-Between the time the Watcher reads a job's row and the time it updates it, the Submit API or `cjobctl` may change the job to `CANCELLED` or `DELETING`, or delete the row. If the Watcher overwrote such a change, a cancelled job could keep running or be executed again. To prevent this, all updates in Steps 4 and 8–11, and of sweep progress (§4.1), follow these rules.
+Between the time the Watcher reads a job's row and the time it updates it, the Submit API or `cjobctl` may change the job to `CANCELLED` or `DELETING`, or delete the row. If the Watcher overwrote such a change, a cancelled job could keep running or be executed again. To prevent this, all updates in Steps 4–6 and 8–11, and of sweep progress (§4.1), follow these rules.
 
 - **Conditional update**: use `UPDATE jobs ... WHERE namespace = ... AND job_id = ... AND status = <status as read>`, so that a job whose state changed after it was read is not updated
 - **Accompanying records**: usage (`namespace_daily_usage`) and `job_events` are recorded in the same transaction, and only when the update took effect. Prometheus counters are incremented after the commit
@@ -303,8 +337,9 @@ When no row was updated, the transition is aborted and the job is not handled in
 | Aborted step | What follows |
 |---|---|
 | Step 4 | Step 5 or 6 of the next cycle deletes the K8s Job. If the row was deleted, Step 7 deletes it as an orphan Job |
+| Steps 5, 6 | The K8s Job is left without being deleted. Step 5 or 6 of the next cycle repeats the check and deletes it. If the row was deleted, Step 7 deletes it as an orphan Job |
 | Step 8 | The K8s Job no longer exists |
-| Steps 9, 10, 11 | The K8s Job has already been deleted. Only a cancel and `cjobctl system stop` change the targeted `RUNNING` / `DISPATCHED` jobs from outside the Watcher, and both are operations that delete the K8s Job, so the result is the same |
+| Steps 9, 10, 11 | The K8s Job has already been deleted. Only a cancel and `cjobctl system stop` change the targeted `RUNNING` / `DISPATCHED` jobs from outside the Watcher, and both are operations that delete the K8s Job, so the state is the same. However, usage is not added for a job that Step 10 or 11 judged to have run. This is accepted because it is limited to the short time between the K8s Job deletion and the update |
 
 Step 4 also targets `DISPATCHING` jobs, so it is aborted as well when the Dispatcher has changed the job to `DISPATCHED`. In that case, Step 4 of the next cycle synchronizes it again.
 
@@ -368,11 +403,11 @@ An append-only recording approach is adopted, so once recorded, node names are n
 
 ### 4.4 Resource Usage Addition
 
-On RUNNING transition, add `time_limit_seconds × resource_amount × parallelism`. This reflects the maximum concurrent resource usage, ensuring sweep jobs are appropriately weighted in DRF fairness calculations. When RUNNING is not observed and completion occurs directly, the completion fallback in §3 adds usage via the same calculation. When a job becomes FAILED due to an image pull failure without RUNNING being observed, usage is also added via the same calculation if any task has completed or failed (see §3 Step 11). In either case, usage is not added if the job meets the "never-started check" in §3 Step 2. If only some of the tasks never started, the full amount is added without reduction.
+On RUNNING transition, add `time_limit_seconds × resource_amount × parallelism`. This reflects the maximum concurrent resource usage, ensuring sweep jobs are appropriately weighted in DRF fairness calculations. For the conditions under which usage is added when RUNNING was not observed, see [database.md](database.md) §5.2. The calculation is the same. If only some of the tasks never started, the full amount is added without reduction.
 
 ### 4.5 Handling on CANCELLED
 
-Processed with the same flow as regular jobs. The `completed_indexes` / `failed_indexes` for partially completed tasks remain in the DB with the values updated in the last polling cycle.
+Processed with the same flow as regular jobs. The `completed_indexes` / `failed_indexes` for partially completed tasks remain in the DB with the values updated in the last polling cycle. Usage is also handled in the same way as for regular jobs (see §3 Step 5).
 
 ## 5. Memory Usage Control
 
@@ -415,7 +450,7 @@ DB reads during the reconcile cycle suppress resident memory by the following st
 
 ### 5.4 Per-Namespace Batching of Pod Fetches
 
-`node_name` recording during reconcile, the never-started check (§3 Step 2), and image pull failure detection (§3 Step 11) use Pod information fetched with `CoreV1Api.list_namespaced_pod()`. Calling it per Job with `label_selector=job-name=...` would result in N+1 API calls with respect to the number of Jobs, so the calls are consolidated into a per-namespace cache.
+`node_name` recording during reconcile, the never-started check and the has-run check (§3 Step 2), and image pull failure detection (§3 Step 11) use Pod information fetched with `CoreV1Api.list_namespaced_pod()`. Calling it per Job with `label_selector=job-name=...` would result in N+1 API calls with respect to the number of Jobs, so the calls are consolidated into a per-namespace cache.
 
 - The first time a Pod is needed for a namespace within the reconcile cycle, `list_namespaced_pod(namespace, label_selector="job-name")` is called once and a map from the K8s Job UID to a record holding the list of node names, the list of image pull failures (reason, image name, and `PodScheduled` time), whether there is a `Ready` Pod, the number of Pods confirmed as never started, and whether there is a Pod that may have run is constructed. The raw Pod objects are discarded after construction.
 - Pods are matched to K8s Jobs by UID, not by name. The `uid` of the entry with `controller: true` in the Pod's `metadata.ownerReferences` is compared with `metadata.uid` of the K8s Job. K8s Job names are reused when the stall guard causes a re-dispatch, and on submissions after `cjob reset` sets the job number back to 1. Pods of an earlier K8s Job remain during their termination grace period, so matching by name would treat the node names and states of the earlier Pods as those of the new job.
@@ -426,7 +461,7 @@ As a result, the number of API calls scales only with the number of namespaces, 
 
 When a connection error occurs, Pods of namespaces not yet fetched in that cycle are not fetched either, and are treated as failed fetches. The client retries up to 3 times, so a single fetch takes about 12 seconds when the API server is unreachable, and repeating this for each namespace could exceed the liveness probe threshold. API errors (such as 403) return immediately and may be specific to one namespace, so fetching continues for the other namespaces. As a result, if fetching for a particular namespace causes a connection error every time, `node_name` recording and image pull failure detection do not progress for the namespaces after it (the same constraint as connection errors when deleting K8s Jobs, see §3 Step 9).
 
-When a fetch fails, `node_name` recording treats the affected Job's node name as empty and fetches it again from the next cycle onward (see §4.3.1). The never-started check treats the job as unconfirmed, and usage is added. Image pull failure detection distinguishes this from "no Pod exists", and the stall guard defers the requeue (see §3 Step 10).
+When a fetch fails, `node_name` recording treats the affected Job's node name as empty and fetches it again from the next cycle onward (see §4.3.1). The never-started check treats the job as unconfirmed, and usage is added. The has-run check uses only the K8s Job values. Image pull failure detection distinguishes this from "no Pod exists", and the stall guard defers the requeue (see §3 Step 10).
 
 ### 5.5 Configuration
 

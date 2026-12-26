@@ -271,6 +271,38 @@ class TestWatcherDoesNotOverwrite:
         delete_k8s_job.assert_called_once_with(NS, "cjob-1")
         assert _job(engine).status == "CANCELLED"
 
+    def test_job_reset_while_its_usage_is_recorded(
+        self, engine, session, race, delete_k8s_job
+    ):
+        """The K8s Job is kept so that the next cycle can still charge the job."""
+        _insert_job(engine, status="CANCELLED")
+        k8s_jobs = [_k8s_job(active=1, ready=1)]
+        race(lambda: _set_status(engine, "DELETING"))
+
+        reconcile_cycle(session, k8s_jobs)
+        delete_k8s_job.assert_not_called()
+        assert _count(engine, NamespaceDailyUsage) == 0
+
+        with Session(engine) as next_session:
+            reconcile_cycle(next_session, k8s_jobs)
+        delete_k8s_job.assert_called_once_with(NS, "cjob-1")
+        assert _count(engine, NamespaceDailyUsage) == 1
+
+    def test_usage_of_cancelled_job_is_committed_before_deletion(
+        self, engine, session, delete_k8s_job
+    ):
+        _insert_job(engine, status="CANCELLED")
+
+        def check_usage(*_):
+            assert _count(engine, NamespaceDailyUsage) == 1
+            _set_status(engine, "DELETING")  # fails if the row is locked
+            return True
+
+        delete_k8s_job.side_effect = check_usage
+        reconcile_cycle(session, [_k8s_job(active=1, ready=1)])
+
+        delete_k8s_job.assert_called_once()
+
 
 class TestWatcherRowLocks:
     """Jobs must stay cancellable while the Watcher waits for the K8s API."""

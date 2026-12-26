@@ -388,7 +388,7 @@ event の canonical な種類は [database.md](database.md) §3 を参照。
 | `SUCCEEDED` / `FAILED` / `CANCELLED` | 変更不要。`skipped` として返す |
 | `DELETING` | reset 処理中のため変更不要。`skipped` として返す |
 
-K8s Job 削除後、Watcher は DB の status が `CANCELLED` であることを確認した上で状態を維持する（`FAILED` に遷移させない）。
+K8s Job 削除後、Watcher は DB の status が `CANCELLED` であることを確認した上で状態を維持する（`FAILED` に遷移させない）。Watcher が `RUNNING` を観測する前にキャンセルされても、タスクが実行されていれば使用量を加算する（[watcher.md](watcher.md) §3 ステップ 5 参照）。
 
 ### 他の状態変更との競合
 

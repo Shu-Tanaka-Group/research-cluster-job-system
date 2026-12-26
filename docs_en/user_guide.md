@@ -510,7 +510,7 @@ Resource Usage (past 7 days)
 - CPU is displayed in core·h (core-hours), memory in GiB·h (gibibyte-hours)
 - If GPU is being used, a GPU column (GPU·h) is also displayed
 - When multiple flavors (CPU nodes and GPU nodes, etc.) are used, each day's value is the total across all flavors
-- Resource consumption is calculated based on the `--time-limit` value from the moment the job enters the running state
+- Resource consumption is calculated based on the `--time-limit` value from the moment the job enters the running state. Even if the job is shown as `DISPATCHED` when you cancel it, its consumption is counted if it has started running
 
 ## 8. Managing User Settings (`cjob config`)
 

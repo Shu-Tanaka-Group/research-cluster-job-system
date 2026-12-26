@@ -29,7 +29,7 @@ CREATE TABLE jobs (
     log_dir       TEXT,          -- /home/jovyan/.cjob/logs/<job_id>
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     dispatched_at TIMESTAMPTZ,
-    started_at    TIMESTAMPTZ,             -- Time when Pod transitioned to RUNNING (recorded by Watcher)
+    started_at    TIMESTAMPTZ,             -- Time when Pod transitioned to RUNNING (recorded by Watcher). For a job that ran but was cancelled before RUNNING was observed, the time when usage was added
     finished_at   TIMESTAMPTZ,
     last_error    TEXT,
     completions       INTEGER,       -- Total task count for sweep. NULL = regular job
@@ -176,26 +176,28 @@ CREATE TABLE namespace_daily_usage (
 
 ### 5.2 Addition Processing
 
-**Principle of addition:** consumption is added for jobs that ran. It is also added when whether the job ran cannot be confirmed. Otherwise, jobs that did run could escape the addition.
+**Principle of addition:** consumption is added for jobs that ran. It is also added when whether the job ran cannot be confirmed. Otherwise, jobs that did run could escape the addition. When the stall guard requeues a sweep and it runs again, consumption is added for every run.
 
 | Course of the job | Added | Reason |
 |---|---|---|
 | RUNNING was observed | Yes | The job certainly ran |
 | Became SUCCEEDED without RUNNING being observed | Yes | It completed, so it ran |
 | Became FAILED without RUNNING being observed | No only when confirmed as never started | The job may have failed quickly, or its containers may never have started |
-| Became FAILED due to an image pull failure | No. However, if a sweep has finished tasks, consumption is added unless they are confirmed as never started | The Pods that failed to pull never ran, but other tasks of the sweep may have |
-| Requeued to QUEUED by the stall guard | No | It never ran |
+| Cancelled before RUNNING was observed (including a later reset) | Only when judged to have run | Even after the job starts running, its status stays DISPATCHED until the Watcher observes it |
+| Became FAILED due to an image pull failure | Only when judged to have run | The Pods that failed to pull never ran, but other tasks of the sweep may have |
+| Requeued to QUEUED by the stall guard | Only when judged to have run | The Pods that were not placed never ran, but other tasks of the sweep may have |
 | Became FAILED because the K8s Job disappeared while DISPATCHED | No (exception to the principle) | Whether it ran cannot be confirmed, but this is rare ([watcher.md](watcher.md) §3 Step 8) |
+| Cancelled before RUNNING was observed, then immediately deleted with `cjob delete` | No (exception to the principle) | The information needed for the addition does not remain in the DB. This is accepted because each such run is short ([watcher.md](watcher.md) §3 Step 5) |
 
-For the conditions under which a job is judged as never started, see "Never-started check" in [watcher.md](watcher.md) §3 Step 2. The check looks at whether a container started rather than at the kind of error, because a list of kinds would miss unforeseen startup failures.
+For the conditions, see "Never-started check" and "Has-run check" in [watcher.md](watcher.md) §3 Step 2. When fetching Pods fails, the has-run check uses only the values of the K8s Job (exception to the principle). The checks look at whether a container started rather than at the kind of error, because a list of kinds would miss unforeseen startup failures.
 
 When the Watcher transitions a job to RUNNING, it adds the current day's consumption in the same transaction as recording `started_at`.
 
 Addition calculation: `time_limit_seconds × resource amount` (Method C: reservation only, no return). For sweep jobs: `time_limit_seconds × resource amount × parallelism` (reflecting the maximum amount of simultaneously used resources). No return even if the job completes earlier than `time_limit_seconds`. This creates an incentive for users to accurately estimate `time_limit_seconds` and improves gap filling estimation accuracy.
 
-No special processing is needed for CANCELLED. Cancellations before RUNNING have not been added, and cancellations during RUNNING have already been added and are not returned.
+For jobs cancelled after RUNNING was observed, consumption has already been added and is not returned.
 
-For jobs that finished without RUNNING being observed, consumption is added via the same calculation on the transition to a terminal state, following the principle above (see the completion fallback in [watcher.md](watcher.md) §3 Step 2, and Step 11).
+For jobs that finished, were cancelled, or were requeued without RUNNING being observed, consumption is added via the same calculation according to the table above (see the completion fallback in [watcher.md](watcher.md) §3 Step 2, and Steps 5, 6, 10, and 11).
 
 ```sql
 INSERT INTO namespace_daily_usage (namespace, usage_date, flavor, cpu_millicores_seconds, memory_mib_seconds, gpu_seconds)

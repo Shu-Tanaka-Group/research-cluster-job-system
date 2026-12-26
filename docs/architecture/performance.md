@@ -70,6 +70,8 @@ Watcher はジョブ監視に加えて以下の K8s API 呼び出しを定期実
 
 イメージ pull 失敗の検知（[watcher.md](watcher.md) §3 ステップ 11）も `list_namespaced_pod()` を使用する。呼び出しは、DISPATCHED かつ Pod がまだ起動していない（`status.active > 0` かつ `status.ready == 0`）ジョブがある namespace に限り、1 サイクルにつき namespace あたり最大 1 回である。上記の `node_name` 取得とキャッシュを共有するため、同じ namespace で両方が必要になっても呼び出しは増えない。Kueue の admit 待ちのジョブは `active` が 0 なので、混雑して admit 待ちが増えても呼び出しは増えにくい。一方、admit 済みでノードの空き待ちやイメージの pull 中のジョブがある間は、毎サイクル呼び出しが発生する。最大でも 10 秒ごとにユーザー namespace 数と同数である。
 
+このほか、`RUNNING` を観測する前にキャンセル・reset・差し戻しされたジョブの K8s Job を削除するときも、実行の有無を判定するために `list_namespaced_pod()` を使用する（[watcher.md](watcher.md) §3 ステップ 2 参照）。キャッシュは共有され、K8s Job を削除できれば次のサイクルでは呼び出さないため、影響は小さい。
+
 DB への書き込みはいずれも UPSERT（行数 = ノード数 or namespace 数 or flavor 数）であり、数十行程度のため負荷は無視できる。
 
 これらの同期処理がボトルネックになる可能性は、現在の規模（ユーザー数 10 名程度）はもちろん、数百ユーザー規模でも極めて低い。
@@ -341,7 +343,7 @@ Job/Pod の作成・状態更新は全て etcd への write であり、Raft 合
 
 | テーブル | 行数の見積もり | 更新頻度 |
 |---|---|---|
-| `namespace_daily_usage` | ユーザー数 × flavor 数 × ウィンドウ日数（例: 200 × 2 × 7 = 2,800 行） | ジョブ RUNNING 遷移時。RUNNING を観測せずに完了した短時間ジョブに対しては SUCCEEDED/FAILED 遷移時に fallback で記録（未起動と確認できた場合を除く） |
+| `namespace_daily_usage` | ユーザー数 × flavor 数 × ウィンドウ日数（例: 200 × 2 × 7 = 2,800 行） | ジョブの 1 回の実行につき 1 回（条件は [database.md](database.md) §5.2 参照） |
 | `node_resources` | 計算ノード数（10〜50 行） | 300 秒間隔 |
 | `flavor_quotas` | flavor 数（2〜5 行） | 300 秒間隔 |
 | `namespace_resource_quotas` | ユーザー namespace 数（20〜200 行） | 10 秒間隔 |
