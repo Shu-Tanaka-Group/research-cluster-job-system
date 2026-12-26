@@ -650,7 +650,9 @@ image が変更された場合、`SET` イベントの `payload_json` にも `im
 
 ### Race condition 対策
 
-Dispatcher の CAS（`UPDATE ... WHERE status = 'QUEUED'`）との競合を防ぐため、パラメータ更新は `WHERE status IN ('QUEUED', 'HELD')` 条件付きの UPDATE で行う。status が変更されていた場合（rowcount = 0）は `skipped` として返す。
+Dispatcher の CAS（`UPDATE ... WHERE status = 'QUEUED'`）との競合を防ぐため、パラメータ更新は `WHERE status IN ('QUEUED', 'HELD')` 条件付きの UPDATE で行う。更新件数が 0 の場合は、cancel / hold / release と同じ規則（§5「他の状態変更との競合」参照）で `not_found` または `skipped` を返す。
+
+行がなくなるのは、読み込みと更新の間に cancel と delete の両方が commit された場合である。一括変更（§12）では、該当するジョブだけを `not_found` とし、同じリクエストの他のジョブの変更は維持する。
 
 ## 12. POST /v1/jobs/set
 

@@ -583,6 +583,20 @@ def _change_statuses(
     return changed
 
 
+def _describe_unchanged(session: Session, namespace: str, job_id: int) -> dict:
+    """Describe a job that a conditional UPDATE did not match.
+
+    Only the status is read again, because the row may have been deleted since
+    the job was loaded (docs/architecture/api.md sections 5 and 11).
+    """
+    status = session.scalar(
+        select(Job.status).where(Job.namespace == namespace, Job.job_id == job_id)
+    )
+    if status is None:
+        return {"not_found": True}
+    return {"job_id": job_id, "status": status, "skipped": True}
+
+
 def _change_status(
     session: Session, namespace: str, job_id: int,
     allowed: set[str], new_status: str, event_type: str,
@@ -592,13 +606,7 @@ def _change_status(
         session, namespace, [job_id], allowed, new_status, event_type
     ):
         return {"job_id": job_id, "status": new_status}
-
-    status = session.scalar(
-        select(Job.status).where(Job.namespace == namespace, Job.job_id == job_id)
-    )
-    if status is None:
-        return {"not_found": True}
-    return {"job_id": job_id, "status": status, "skipped": True}
+    return _describe_unchanged(session, namespace, job_id)
 
 
 def _apply_to_jobs(
@@ -748,9 +756,8 @@ def set_single(
     )
 
     if result.rowcount == 0:
-        # Status changed between read and write (race condition)
-        session.expire(job)
-        return {"job_id": job_id, "status": job.status, "skipped": True}
+        # The status changed or the job was deleted between read and write
+        return _describe_unchanged(session, namespace, job_id)
 
     # Record event with changed fields
     changes = {}

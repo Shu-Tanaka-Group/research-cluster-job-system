@@ -652,7 +652,9 @@ If the job_id does not exist or belongs to another user, returns 404.
 
 ### Race Condition Prevention
 
-To prevent conflicts with the Dispatcher's CAS (`UPDATE ... WHERE status = 'QUEUED'`), parameter updates are performed with a conditional UPDATE using `WHERE status IN ('QUEUED', 'HELD')`. If the status has changed (rowcount = 0), returns as `skipped`.
+To prevent conflicts with the Dispatcher's CAS (`UPDATE ... WHERE status = 'QUEUED'`), parameter updates are performed with a conditional UPDATE using `WHERE status IN ('QUEUED', 'HELD')`. If no row is updated, the job is returned as `not_found` or `skipped` under the same rule as cancel / hold / release (see "Conflicts with Other State Changes" in §5).
+
+The row is gone when both a cancel and a delete are committed between the read and the update. In a bulk change (§12), only that job is returned as `not_found`, and the changes to the other jobs in the same request are kept.
 
 ## 12. POST /v1/jobs/set
 
