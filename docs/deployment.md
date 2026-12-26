@@ -469,7 +469,7 @@ flavor 既定イメージ（管理者定義）をこれらより優先する（[
 
 設計上の要点:
 - Replica 1 固定（複数にすると二重 dispatch が発生するため）
-- Liveness probe はファイルタイムスタンプ方式: メインループが `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` ごとに `/tmp/liveness` をタッチし、最終更新から 120 秒以上経過した場合はループ停止とみなして再起動する
+- Liveness probe はファイルタイムスタンプ方式: メインループがジョブ 1 件の dispatch ごとと 1 サイクルの完了ごとに `/tmp/liveness` をタッチし、どちらも 120 秒以上進まない場合はループ停止とみなして再起動する。`DISPATCH_BATCH_SIZE` を増やしてもしきい値の変更は不要である（[dispatcher.md](architecture/dispatcher.md) §2.1 参照）
 - `dispatcher-sa` を使用（Watcher と共用、§9 参照）
 
 ### 13.5 Watcher Deployment

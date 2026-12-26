@@ -183,7 +183,9 @@ Dispatcher は PostgreSQL をスキャンして QUEUED ジョブを選択し、K
 - 成功・失敗時に DB 状態を更新する
 - 起動時の DISPATCHING 状態リセット
 
-Dispatcher のメインループは各スキャンサイクル完了時に `/tmp/liveness` ファイルをタッチする。Kubernetes の Liveness probe がこのファイルの最終更新時刻を確認し、ループ停止を検知して再起動できるようにする（[deployment.md](../deployment.md) §13.4 参照）。
+Dispatcher のメインループは、各ジョブの dispatch 後と各スキャンサイクル完了時に `/tmp/liveness` ファイルをタッチする。Kubernetes の Liveness probe がこのファイルの最終更新時刻を確認し、ループ停止を検知して再起動できるようにする（[deployment.md](../deployment.md) §13.4 参照）。
+
+ジョブごとにタッチするため、1 サイクルで dispatch する件数（`DISPATCH_BATCH_SIZE`）は probe のしきい値に影響しない。タッチの間隔が最も長くなるのは、サイクル完了から次のサイクルの最初のジョブを dispatch し終えるまで（`DISPATCH_BUDGET_CHECK_INTERVAL_SEC` の待機 + 候補の取得とフィルタ + dispatch 1 件）である。このため `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` は probe のしきい値（120 秒）より十分に短く設定する。
 
 ```text
 dispatch_budget(namespace, flavor) = dispatch_limit - active_jobs_in_db(namespace, flavor)
@@ -277,6 +279,8 @@ class Dispatcher:
             candidates = candidates[:self.batch_size]
             for job in candidates:
                 self.dispatch(job)
+                touch("/tmp/liveness")   # §2.1 参照
+            touch("/tmp/liveness")
             time.sleep(self.check_interval)
 
     def dispatch(self, job):
