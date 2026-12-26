@@ -114,7 +114,7 @@ The default profile of Colima does not need to be running.
 scripts/verify-local-cluster.sh all
 ```
 
-`all` runs `up` → `check` → `down` in order. If a step fails, the script exits and leaves the cluster running for investigation. It takes about 7 minutes, more than half of which is spent creating the virtual machine.
+`all` runs `up` → `check` → `down` in order. If a step fails, the script exits and leaves the cluster running for investigation. It takes about 3 to 7 minutes, depending on how long creating the virtual machine takes.
 
 | Subcommand | Description |
 |---|---|
