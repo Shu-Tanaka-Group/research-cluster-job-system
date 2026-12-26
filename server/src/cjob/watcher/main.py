@@ -60,6 +60,10 @@ def run():
         cycles_per_rq_sync,
     )
 
+    # The probe fails while the file does not exist, and the first cycle can be
+    # long when work piled up during downtime (watcher.md §1).
+    LIVENESS_PATH.touch()
+
     cycle_count = 0
     while not _shutdown:
         session = create_session()

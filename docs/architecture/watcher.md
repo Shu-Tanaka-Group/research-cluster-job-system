@@ -15,7 +15,7 @@ Watcher / Reconciler は Kubernetes 側の実行状態を DB に反映する。
 - DB と Kubernetes のズレ修正
 - Prometheus カウンターメトリクス（`cjob_jobs_completed_total` / `cjob_jobs_unschedulable_requeued_total`）の提供（`WATCHER_METRICS_PORT` で `/metrics` エンドポイント）
 
-Watcher のメインループは各スキャンサイクル完了時に `/tmp/liveness` ファイルをタッチする。Kubernetes の Liveness probe がこのファイルの最終更新時刻を確認し、ループ停止を検知して再起動できるようにする（[deployment.md](../deployment.md) §13.5 参照）。
+Watcher は、メインループの開始前と各スキャンサイクル完了時に `/tmp/liveness` ファイルをタッチする。開始前にもタッチするのは、停止中に処理が溜まった状態から復帰すると最初のサイクルが長くなるためである。サイクル完了時のタッチだけでは、最初のサイクルが終わるまでファイルが存在せず probe が失敗し続け、再起動を繰り返すおそれがある。Kubernetes の Liveness probe がこのファイルの最終更新時刻を確認し、ループ停止を検知して再起動できるようにする（[deployment.md](../deployment.md) §13.5 参照）。
 
 Watcher は K8s Job の `cjob.io/namespace` ラベルから直接 namespace を取得するため、namespace の命名規則に依存しない（Watcher は既存のラベルを読み取るのみで、namespace 名の構築は行わない）。
 
@@ -168,9 +168,30 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
 
 `WATCHER_DISPATCH_GRACE_SEC` は Watcher のスキャンサイクル間隔（`DISPATCH_BUDGET_CHECK_INTERVAL_SEC`）の 2 倍以上に設定する必要がある。これにより、Dispatcher がサイクル中に K8s Job を作成した場合でも、次サイクルの先頭で取得する K8s Job 一覧に必ず含まれるようになる。現在の設定（grace 30 秒 vs サイクル間隔 10 秒）で 3 倍の余裕を確保している
 
-**`ttlSecondsAfterFinished` とスキャンサイクル間隔の関係:**
+**`ttlSecondsAfterFinished` と Watcher の停止時間の関係:**
 
-`ttlSecondsAfterFinished` は Watcher のスキャンサイクル間隔（現在は `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` を共有）より十分に長く設定する必要がある。TTL が短すぎると、Watcher の一時的な停止（再起動・障害等）中に完了した K8s Job が TTL で削除され、ステップ 8 により正常完了したジョブが FAILED として記録される。現在の設定（TTL 300秒 vs サイクル間隔 10秒）では Watcher の再起動（通常 1〜2 分）に対しても十分な余裕がある。TTL またはサイクル間隔を変更する場合は、この関係を維持すること
+Watcher の停止中に完了した K8s Job が、復帰後の最初の一覧取得より前に TTL で削除されると、ステップ 8 により正常完了したジョブが FAILED として記録される。これを避けるため、次の関係を維持する必要がある。
+
+```
+TTL > liveness 検知最大時間 + Pod 再起動時間 + 1 サイクルの処理時間
+
+liveness 検知最大時間 = しきい値 + periodSeconds × failureThreshold
+```
+
+現在の設定での値は次のとおりである（probe のパラメータは [deployment.md](../deployment.md) §13.5 参照）。
+
+| 項目 | 値 |
+|---|---|
+| TTL（`TTL_SECONDS_AFTER_FINISHED`） | 300 秒 |
+| liveness 検知最大時間 | 120 + 10 × 3 = 150 秒 |
+| Pod 再起動時間（停止猶予 30 秒を含む見込み） | 60〜120 秒 |
+| 余裕（1 サイクルの処理時間を引く前） | 300 − 150 − 60〜120 = 30〜90 秒 |
+
+1 サイクルの処理時間（サイクル間の待機を除く）を含めるのは、停止直前のサイクルで一覧を取得した後、タッチするまでの間に完了したジョブも、復帰後まで検知されないためである。
+
+TTL、probe のパラメータ、または `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` を変更する場合は、この関係を維持すること。
+
+**残リスク:** Watcher が停止してから復帰するまでの時間が TTL を超えた場合、その間に完了したジョブは、正常完了していても FAILED として記録されうる。再起動に想定以上の時間がかかった場合（ノード障害、イメージ pull の遅延、crash loop 等）に起こりうる。TTL を延ばせば余裕は増えるが、完了済みの K8s Job が残る時間も延びるため、クラスタリソース削減の観点から 300 秒を維持し、このリスクを許容する
 
 **Terminal 状態復帰ガード:**
 
