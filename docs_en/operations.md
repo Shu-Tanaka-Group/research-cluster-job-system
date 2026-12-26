@@ -624,8 +624,8 @@ For details and tuning guidelines on Dispatcher job dispatch order, frequency, a
 | `DISPATCH_BATCH_SIZE` | Upper limit on total dispatches per cycle |
 | `DISPATCH_FETCH_MULTIPLIER` | SQL candidate fetch multiplier (fetches `DISPATCH_BATCH_SIZE × multiplier`, then narrows down to `DISPATCH_BATCH_SIZE` after filtering) |
 | `DISPATCH_ROUND_SIZE` | Balance control between round-robin and DRF (consumption-based fairness) |
-| `FAIR_SHARE_WINDOW_DAYS` | Number of days in the DRF consumption aggregation window |
-| `USAGE_RETENTION_DAYS` | Retention days for `namespace_daily_usage` (set to `FAIR_SHARE_WINDOW_DAYS` or higher) |
+| `FAIR_SHARE_WINDOW_DAYS` | Number of days in the DRF consumption aggregation window (set to 1 or higher) |
+| `USAGE_RETENTION_DAYS` | Retention days for `namespace_daily_usage` (set to a value that is both `FAIR_SHARE_WINDOW_DAYS` or higher and 1 or higher) |
 
 ### 11.3 Resource Limit Adjustments
 

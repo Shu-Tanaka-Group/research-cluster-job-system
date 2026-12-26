@@ -622,8 +622,8 @@ Dispatcher のジョブ dispatch 順序・頻度・公平性に関するパラ�
 | `DISPATCH_BATCH_SIZE` | 1 サイクルあたりの dispatch 総数の上限 |
 | `DISPATCH_FETCH_MULTIPLIER` | SQL 候補取得数の倍率（`DISPATCH_BATCH_SIZE × 倍率` を取得し、フィルタ後に `DISPATCH_BATCH_SIZE` 件へ絞り込む） |
 | `DISPATCH_ROUND_SIZE` | ラウンドロビンと DRF（消費量ベースの公平性）のバランス制御 |
-| `FAIR_SHARE_WINDOW_DAYS` | DRF の消費量集計ウィンドウ日数 |
-| `USAGE_RETENTION_DAYS` | `namespace_daily_usage` の保持日数（`FAIR_SHARE_WINDOW_DAYS` 以上に設定する） |
+| `FAIR_SHARE_WINDOW_DAYS` | DRF の消費量集計ウィンドウ日数（1 以上に設定する） |
+| `USAGE_RETENTION_DAYS` | `namespace_daily_usage` の保持日数（`FAIR_SHARE_WINDOW_DAYS` 以上かつ 1 以上に設定する） |
 
 ### 11.3 リソース制限の調整
 

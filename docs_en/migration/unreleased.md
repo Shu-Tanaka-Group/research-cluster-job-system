@@ -91,23 +91,37 @@ If your overlay redefines the whole `cjob-config`, add this key. The Watcher run
 
 To change this key with `cjobctl config set`, you need to update `cjobctl` to the new version.
 
-## Confirm That the Consumption Retention Days Cover the DRF Window
+## Confirm That the Consumption Retention Days and the DRF Window Satisfy the Constraints
 
-> Related: issue #220
+> Related: issue #220 / issue #247
 
-`USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` is now a required constraint, verified by `cjobctl config set` (see [resources.md](../architecture/resources.md) §2). The check runs only when `config set` is executed and does not detect settings that already violate the constraint, so check the current values.
+`USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` and both keys being 1 or higher are now required constraints, verified by `cjobctl config set` (see [resources.md](../architecture/resources.md) §2). The check runs only when `config set` is executed and does not detect settings that already violate the constraints, so check the current values.
 
 ```bash
 cjobctl config show | grep -E 'USAGE_RETENTION_DAYS|FAIR_SHARE_WINDOW_DAYS'
 ```
 
-Treat a key that is not displayed as the code default of 7. If `USAGE_RETENTION_DAYS` is `FAIR_SHARE_WINDOW_DAYS` or higher, no work is required.
+Treat a key that is not displayed as the code default of 7. If both are 1 or higher and `USAGE_RETENTION_DAYS` is `FAIR_SHARE_WINDOW_DAYS` or higher, no work is required.
 
-If it is lower, change `USAGE_RETENTION_DAYS` to `FAIR_SHARE_WINDOW_DAYS` or higher and restart the Dispatcher. Reflect the same value in `cjob-config` in your overlay as well, adding `USAGE_RETENTION_DAYS` if it is not defined there. Otherwise, the next `kubectl apply -k` resets it to the base value (7).
+Otherwise, change them in the following order. Reflect the same values in `cjob-config` in your overlay as well, adding any changed key that is not defined there. Otherwise, the next `kubectl apply -k` resets it to the base value (7).
 
-```bash
-cjobctl config set USAGE_RETENTION_DAYS <value of FAIR_SHARE_WINDOW_DAYS or higher>
-cjobctl system restart dispatcher
-```
+1. If `USAGE_RETENTION_DAYS` is below 1 or lower than `FAIR_SHARE_WINDOW_DAYS`, change `USAGE_RETENTION_DAYS`. If you also perform step 2, use a value no lower than the one you set there
+
+   ```bash
+   cjobctl config set USAGE_RETENTION_DAYS <value that is 1 or higher and FAIR_SHARE_WINDOW_DAYS or higher>
+   ```
+
+2. If `FAIR_SHARE_WINDOW_DAYS` is below 1, change `FAIR_SHARE_WINDOW_DAYS`
+
+   ```bash
+   cjobctl config set FAIR_SHARE_WINDOW_DAYS <value that is 1 or higher and USAGE_RETENTION_DAYS or lower>
+   ```
+
+3. Restart the Dispatcher. If you performed step 2, restart the Submit API as well
+
+   ```bash
+   cjobctl system restart dispatcher
+   cjobctl system restart submit-api   # Only if you performed step 2
+   ```
 
 Consumption that has already been deleted is not restored. The DRF scores and the values shown by `cjob usage` remain lower than the actual consumption until `FAIR_SHARE_WINDOW_DAYS` days of consumption have accumulated after the change.

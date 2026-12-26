@@ -471,9 +471,18 @@ $ cjobctl config set RESOURCE_FLAVORS --from-file flavors.json
 Warning: 'DEFAULT_FLAVOR' is not set in the ConfigMap; skipping the consistency check.
 ```
 
-**`USAGE_RETENTION_DAYS` と `FAIR_SHARE_WINDOW_DAYS` の整合:**
+**`USAGE_RETENTION_DAYS` と `FAIR_SHARE_WINDOW_DAYS` の検証:**
 
-[resources.md](resources.md) §2 は `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` を要求する。この制約は `config set USAGE_RETENTION_DAYS` と `config set FAIR_SHARE_WINDOW_DAYS` の**両方**で、更新後の組み合わせに対して検証し、`USAGE_RETENTION_DAYS < FAIR_SHARE_WINDOW_DAYS` となる更新を拒否する。
+[resources.md](resources.md) §2 は、両キーが 1 以上であることと、`USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` を要求する。
+
+1 未満の値を設定する更新は、突き合わせ相手のキーの状態（未設定・パース不能を含む）によらず拒否する。
+
+```bash
+$ cjobctl config set USAGE_RETENTION_DAYS 0
+Error: 'USAGE_RETENTION_DAYS' must be 1 or more, got 0
+```
+
+大小関係の制約は `config set USAGE_RETENTION_DAYS` と `config set FAIR_SHARE_WINDOW_DAYS` の**両方**で、更新後の組み合わせに対して検証し、`USAGE_RETENTION_DAYS < FAIR_SHARE_WINDOW_DAYS` となる更新を拒否する。
 
 突き合わせ相手のキーの状態による扱いは次の通り:
 
@@ -482,12 +491,18 @@ Warning: 'DEFAULT_FLAVOR' is not set in the ConfigMap; skipping the consistency 
 
 両方の値を変更する場合は、期間を延ばすときは `USAGE_RETENTION_DAYS` を、縮めるときは `FAIR_SHARE_WINDOW_DAYS` を先に変更する。エラーメッセージには、受け付けられる値の範囲と、先に変更すべきキーを示す。ConfigMap がすでに制約を破っている状態でも、示された範囲の値であれば更新できる。
 
+`USAGE_RETENTION_DAYS` の現在値が 0 以下の場合、`FAIR_SHARE_WINDOW_DAYS` に受け付けられる値はない。このときのエラーメッセージは、値の範囲を示さず、先に `USAGE_RETENTION_DAYS` を上げることだけを案内する。
+
 ```bash
 $ cjobctl config set FAIR_SHARE_WINDOW_DAYS 30
 Error: 'FAIR_SHARE_WINDOW_DAYS' value 30 exceeds 'USAGE_RETENTION_DAYS' (current: 7); use 7 or less, or raise 'USAGE_RETENTION_DAYS' first
 
 $ cjobctl config set USAGE_RETENTION_DAYS 3
 Error: 'USAGE_RETENTION_DAYS' value 3 is less than 'FAIR_SHARE_WINDOW_DAYS' (not set, default: 7); use 7 or more, or lower 'FAIR_SHARE_WINDOW_DAYS' first
+
+# USAGE_RETENTION_DAYS がすでに 0 になっている場合
+$ cjobctl config set FAIR_SHARE_WINDOW_DAYS 7
+Error: 'FAIR_SHARE_WINDOW_DAYS' value 7 exceeds 'USAGE_RETENTION_DAYS' (current: 0); raise 'USAGE_RETENTION_DAYS' first
 ```
 
 **`value` と `--from-file` の排他:**

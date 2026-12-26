@@ -211,15 +211,23 @@ fn validate_resource_flavors(value: &str) -> Result<Vec<String>> {
 pub(crate) const DEFAULT_FAIR_SHARE_WINDOW_DAYS: i32 = 7;
 const DEFAULT_USAGE_RETENTION_DAYS: i32 = 7;
 
-/// Reject an update that results in `USAGE_RETENTION_DAYS <
-/// FAIR_SHARE_WINDOW_DAYS`, which would delete usage rows still inside the DRF
-/// window. `key` is whichever of the two is being set.
-fn validate_retention_covers_window(
+/// Validate an update of `USAGE_RETENTION_DAYS` or `FAIR_SHARE_WINDOW_DAYS`;
+/// `key` is whichever of the two is being set.
+///
+/// Rejects values below 1, which would delete or ignore even today's usage, and
+/// updates that result in `USAGE_RETENTION_DAYS < FAIR_SHARE_WINDOW_DAYS`, which
+/// would delete usage rows still inside the DRF window.
+fn validate_usage_days(
     key: &str,
     value: &str,
     data: &BTreeMap<String, String>,
     w: &mut dyn Write,
 ) -> Result<()> {
+    let new: i64 = value.parse()?; // already checked by validate_value
+    if new < 1 {
+        bail!("'{}' must be 1 or more, got {}", key, new);
+    }
+
     let setting_window = key == "FAIR_SHARE_WINDOW_DAYS";
     let (other_key, other_default) = if setting_window {
         ("USAGE_RETENTION_DAYS", DEFAULT_USAGE_RETENTION_DAYS)
@@ -227,7 +235,6 @@ fn validate_retention_covers_window(
         ("FAIR_SHARE_WINDOW_DAYS", DEFAULT_FAIR_SHARE_WINDOW_DAYS)
     };
 
-    let new: i64 = value.parse()?; // already checked by validate_value
     let (other, source) = match data.get(other_key) {
         None => (i64::from(other_default), "not set, default"),
         Some(raw) => match raw.trim().parse::<i64>() {
@@ -249,9 +256,15 @@ fn validate_retention_covers_window(
         (new < other, "is less than", "more", "lower")
     };
     if violated {
+        // No value is acceptable while the retention itself is below 1
+        let range = if other < 1 {
+            String::new()
+        } else {
+            format!("use {} or {}, or ", other, bound)
+        };
         bail!(
-            "'{}' value {} {} '{}' ({}: {}); use {} or {}, or {} '{}' first",
-            key, new, relation, other_key, source, other, other, bound, action, other_key
+            "'{}' value {} {} '{}' ({}: {}); {}{} '{}' first",
+            key, new, relation, other_key, source, other, range, action, other_key
         );
     }
     Ok(())
@@ -260,7 +273,7 @@ fn validate_retention_covers_window(
 /// Validate a value against the rest of the ConfigMap.
 ///
 /// `USAGE_RETENTION_DAYS` and `FAIR_SHARE_WINDOW_DAYS` are delegated to
-/// `validate_retention_covers_window`.
+/// `validate_usage_days`.
 ///
 /// `RESOURCE_FLAVORS` and `DEFAULT_FLAVOR` must stay consistent, so both keys
 /// verify the post-update combination. When the counterpart key is missing or
@@ -322,7 +335,7 @@ fn validate_against_configmap(
             Ok(())
         }
         "USAGE_RETENTION_DAYS" | "FAIR_SHARE_WINDOW_DAYS" => {
-            validate_retention_covers_window(key, value, data, w)
+            validate_usage_days(key, value, data, w)
         }
         _ => Ok(()),
     }
@@ -695,6 +708,56 @@ mod tests {
             "{}",
             warnings
         );
+    }
+
+    // --- USAGE_RETENTION_DAYS / FAIR_SHARE_WINDOW_DAYS: at least 1 ---
+
+    #[test]
+    fn usage_days_below_one_are_rejected_regardless_of_counterpart() {
+        for (key, other) in [
+            ("FAIR_SHARE_WINDOW_DAYS", "USAGE_RETENTION_DAYS"),
+            ("USAGE_RETENTION_DAYS", "FAIR_SHARE_WINDOW_DAYS"),
+        ] {
+            for data in [cm(&[]), cm(&[(other, "7d")]), cm(&[(other, "0")]), cm(&[(other, "7")])] {
+                for value in ["0", "-1"] {
+                    let (result, warnings) = check(key, value, &data);
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        format!("'{}' must be 1 or more, got {}", key, value)
+                    );
+                    assert_eq!(warnings, "");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn usage_days_of_one_are_accepted() {
+        for (key, other) in [
+            ("FAIR_SHARE_WINDOW_DAYS", "USAGE_RETENTION_DAYS"),
+            ("USAGE_RETENTION_DAYS", "FAIR_SHARE_WINDOW_DAYS"),
+        ] {
+            let (result, _) = check(key, "1", &cm(&[(other, "1")]));
+            assert!(result.is_ok(), "{}", key);
+        }
+    }
+
+    #[test]
+    fn setting_window_suggests_no_range_when_retention_is_below_one() {
+        let data = cm(&[("USAGE_RETENTION_DAYS", "0")]);
+        let (result, _) = check("FAIR_SHARE_WINDOW_DAYS", "7", &data);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "'FAIR_SHARE_WINDOW_DAYS' value 7 exceeds 'USAGE_RETENTION_DAYS' (current: 0); raise 'USAGE_RETENTION_DAYS' first"
+        );
+    }
+
+    #[test]
+    fn setting_retention_can_repair_when_both_are_below_one() {
+        let data = cm(&[("USAGE_RETENTION_DAYS", "0"), ("FAIR_SHARE_WINDOW_DAYS", "0")]);
+        let (result, warnings) = check("USAGE_RETENTION_DAYS", "7", &data);
+        assert!(result.is_ok());
+        assert_eq!(warnings, "");
     }
 
     // --- USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS ---
