@@ -47,6 +47,9 @@
 | 誤判定 | misjudgment | |
 | 競合（同時の状態変更どうしの） | conflict | `race` は、日本語側が `race` と書いている箇所にだけ使う |
 | 二重実行 | double execution | |
+| リセットクリーンアップ | reset cleanup | Watcher の DELETING フェーズ 2 |
+| namespace のロック | namespace lock | `user_job_counters` の行ロック |
+| 直列化する | serialize | |
 
 ## スケジューリング
 

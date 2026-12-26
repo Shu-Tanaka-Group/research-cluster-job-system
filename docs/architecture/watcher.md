@@ -129,12 +129,18 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
    対応する K8s Job が存在する場合は、ステップ 5 と同じく必要なら使用量を加算したうえで削除する（`propagation_policy="Background"` で Pod も連動削除）
 
    **フェーズ 2（完了確認とクリーンアップ）：**
-   次以降のスキャンサイクルで、namespace 内の全 `DELETING` ジョブについて対応する K8s Job が K8s 上に存在しないことを確認する。全件の K8s Job が消滅していた場合、以下を**単一トランザクション**で実行する。
+   次以降のスキャンサイクルで、namespace 内の全 `DELETING` ジョブについて対応する K8s Job が K8s 上に存在しないことを確認する。全件の K8s Job が消滅していた場合、以下を namespace ごとに**単一トランザクション**で実行する。
 
-   1. `jobs` テーブルから該当 namespace の全レコードを削除する（`job_events` は `ON DELETE CASCADE` で連動削除される）
-   2. `user_job_counters` の `next_id` を 1 にリセットする
+   1. namespace のロックを取る（[database.md](database.md) §2 参照）
+   2. `jobs` テーブルから該当 namespace の `DELETING` のレコードを削除する（`job_events` は `ON DELETE CASCADE` で連動削除される）
+   3. 該当 namespace にジョブが 1 件も残っていなければ、`user_job_counters` の `next_id` を 1 にリセットする
 
    （トランザクション内で途中クラッシュした場合はすべてロールバックされ、次のサイクルで再実行される）
+
+   **投入されたジョブを巻き込まないための条件:** `DELETING` のジョブがある間は投入が拒否されるため（[api.md](api.md) §14 参照）、通常は他の状態のジョブは存在しない。ただし、Watcher が `DELETING` のジョブを読み込んだ後に別の Watcher がクリーンアップを終えると、投入が受け付けられ、新しいジョブが存在しうる。Watcher は Replica 1 だが、デプロイ中は新旧の Pod が一時的に重なる。そのため、読み込んだ時点の情報に頼らず、ロックを取ってから次の 2 つを条件にする。
+
+   - **削除の対象を `DELETING` に限定する**: 新しいジョブを削除しない
+   - **ジョブが残っていれば `next_id` を戻さない**: 残ったジョブと job_id が衝突しない。このときは warning ログを出力する
 
    （`propagation_policy="Background"` の削除は非同期で完結するため、フェーズ 1 と同一サイクルでフェーズ 2 を実行してはならない）
 

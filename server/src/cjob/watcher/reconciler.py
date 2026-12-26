@@ -9,6 +9,7 @@ from sqlalchemy import Row, and_, func, or_, select, text, tuple_, update
 from sqlalchemy.orm import Session
 from urllib3.exceptions import HTTPError
 
+from cjob.db import lock_namespace
 from cjob.metrics import (
     JOBS_COMPLETED_TOTAL,
     JOBS_UNSCHEDULABLE_REQUEUED_TOTAL,
@@ -890,8 +891,8 @@ def reconcile_cycle(
     to pull their image this long after Pod placement are marked FAILED
     (``Settings.WATCHER_IMAGE_PULL_TIMEOUT_SEC`` in production).
 
-    Each job update is committed on its own (see _update_job). The caller
-    commits the final DELETING cleanup.
+    Each job update is committed on its own (see _update_job), and so is the
+    final DELETING cleanup of each namespace.
 
     A connection error while deleting a K8s Job ends the cycle early without
     raising. The rest is left to the next cycle (watcher.md §3 Step 9).
@@ -1139,16 +1140,30 @@ def _run_steps(
                 ns,
                 len(del_jobs),
             )
-            # Single transaction: delete all jobs + reset counter
-            session.execute(
-                text("DELETE FROM jobs WHERE namespace = :namespace"),
-                {"namespace": ns},
-            )
+            # Single transaction: delete the jobs + reset the counter. del_jobs may
+            # be outdated, so jobs submitted since then must survive.
+            lock_namespace(session, ns)
             session.execute(
                 text(
-                    "UPDATE user_job_counters SET next_id = 1 "
-                    "WHERE namespace = :namespace"
+                    "DELETE FROM jobs "
+                    "WHERE namespace = :namespace AND status = 'DELETING'"
                 ),
                 {"namespace": ns},
             )
-            logger.info("Reset complete for namespace %s", ns)
+            counter = session.execute(
+                text(
+                    "UPDATE user_job_counters SET next_id = 1 "
+                    "WHERE namespace = :namespace AND NOT EXISTS "
+                    "(SELECT 1 FROM jobs WHERE namespace = :namespace)"
+                ),
+                {"namespace": ns},
+            )
+            session.commit()
+            if counter.rowcount > 0:
+                logger.info("Reset complete for namespace %s", ns)
+            else:
+                logger.warning(
+                    "Kept the job_id counter of namespace %s: "
+                    "it has jobs that are not being reset",
+                    ns,
+                )

@@ -165,6 +165,8 @@ If the namespace has even one job in the `DELETING` state, returns 409 (reset in
 { "detail": "Cannot submit jobs while reset is in progress. Please wait and try again." }
 ```
 
+The job count and `DELETING` checks are performed after taking the namespace lock (see §14).
+
 ## 2.1 POST /v1/sweep
 
 Submit a single parameter sweep job. Executed as a K8s Indexed Job, with each task identified by `$CJOB_INDEX` (0-origin).
@@ -694,6 +696,10 @@ Jobs in DELETING state are not deleted and returned as `skipped` because Watcher
 When `job_ids` is omitted (equivalent to `--all`), all completed jobs in the namespace are targeted for deletion.
 Counters are not reset.
 
+The state is checked as part of the condition of the DELETE statement, and only the rows that were actually deleted are returned as `deleted`. This keeps rows that a concurrent reset changed to `DELETING` from being deleted. If such a row disappeared before the Watcher's cleanup, submissions would be accepted before the reset completes, and job_id numbering would not return to 1.
+
+The specified job_ids are processed one at a time, because a single statement could exceed PostgreSQL's limit on the number of parameters (65,535). For each specified job_id that could not be deleted, the state is read again: it is returned as `not_found` if the row does not exist, and as `skipped` if it does. A job that finished after the deletion was attempted is reported as `"running"`, matching its state at the time of the attempt.
+
 ### request (individual specification)
 
 ```json
@@ -729,7 +735,7 @@ The `reason` value is one of three: `"running"` (QUEUED / DISPATCHING / DISPATCH
 The CLI branches its message based on `reason`. For QUEUED / DISPATCHING / DISPATCHED / RUNNING, it prompts the user to run `cjob cancel` first; for HELD, it prompts `cjob release` or `cjob cancel`; for DELETING, it displays that a reset is in progress (see [cli.md](cli.md) §10).
 
 **Design difference from §6 (cancel):**
-The `skipped` in §6 has only a single meaning of "already finished or processed," so a flat list of job_ids is sufficient. In contrast, the `skipped` in §11 fundamentally differs in the action the CLI should take: "running (should prompt cancel)", "on hold (should prompt release or cancel)", and "DELETING (nothing can be done)". Furthermore, having the CLI first check the state via `GET /v1/jobs/{job_id}` and then branch introduces a race condition, so that approach is not adopted. Including `reason` in the response allows the skip decision and reason retrieval to be done atomically.
+The `skipped` in §6 has only a single meaning of "already finished or processed," so a flat list of job_ids is sufficient. In contrast, the `skipped` in §11 fundamentally differs in the action the CLI should take: "running (should prompt cancel)", "on hold (should prompt release or cancel)", and "DELETING (nothing can be done)". Furthermore, having the CLI first check the state via `GET /v1/jobs/{job_id}` and then branch introduces a race condition, so that approach is not adopted. Including `reason` in the response allows the skip decision and reason retrieval to be done in a single request.
 
 ## 14. POST /v1/reset
 
@@ -747,6 +753,15 @@ Therefore, when the response is returned, the reset is not yet complete.
 
 The job_id counter reset (`next_id = 1`) is performed by the Watcher after all `DELETING` records have been processed.
 This ensures that even if a new job is submitted before reset completion, job_id=1 is not issued, preventing K8s Job name collisions.
+
+### Conflicts with Submission
+
+Reset and submission (`POST /v1/jobs` / `POST /v1/sweep`) both check first and then write. If the other side commits between the check and the write, `DELETING` jobs and the submitted job coexist, and job_id numbering can no longer be returned to 1. To prevent this, both take the namespace lock (see [database.md](database.md) §2) before the check. The side that takes the lock later makes its decision based on the result of the other side.
+
+| Side that takes the lock first | Result |
+|---|---|
+| Submission | The submission succeeds, and the reset returns 409 because there are incomplete jobs |
+| Reset | The reset is accepted, and the submission returns 409 because a reset is in progress |
 
 ### response (success · 202 Accepted)
 

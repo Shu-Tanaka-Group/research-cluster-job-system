@@ -131,12 +131,18 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
    If a corresponding K8s Job exists, add usage if necessary as in Step 5, then delete it (`propagation_policy="Background"` also deletes Pods as a side effect).
 
    **Phase 2 (completion confirmation and cleanup):**
-   In subsequent scan cycles, verify that no corresponding K8s Jobs exist on K8s for all `DELETING` jobs in the namespace. If all K8s Jobs have disappeared, execute the following in a **single transaction**:
+   In subsequent scan cycles, verify that no corresponding K8s Jobs exist on K8s for all `DELETING` jobs in the namespace. If all K8s Jobs have disappeared, execute the following in a **single transaction** per namespace:
 
-   1. Delete all records for the namespace from the `jobs` table (`job_events` are deleted transitively via `ON DELETE CASCADE`).
-   2. Reset `user_job_counters.next_id` to 1.
+   1. Take the namespace lock (see [database.md](database.md) §2).
+   2. Delete the `DELETING` records for the namespace from the `jobs` table (`job_events` are deleted transitively via `ON DELETE CASCADE`).
+   3. If no jobs remain in the namespace, reset `user_job_counters.next_id` to 1.
 
    (If the transaction crashes midway, everything is rolled back and retried in the next cycle.)
+
+   **Conditions that keep submitted jobs from being deleted:** Submissions are rejected while there are `DELETING` jobs (see [api.md](api.md) §14), so normally there are no jobs in other states. However, if another Watcher finishes the cleanup after this Watcher has read the `DELETING` jobs, submissions are accepted and new jobs may exist. The Watcher is fixed at Replica 1, but the old and new Pods temporarily overlap during a deployment. For this reason, the Watcher does not rely on what it read earlier, and applies the following two conditions after taking the lock.
+
+   - **Only `DELETING` jobs are deleted**: New jobs are not deleted
+   - **`next_id` is not reset if any jobs remain**: This avoids job_id collisions with the remaining jobs. A warning is logged in this case
 
    (Since `propagation_policy="Background"` deletion completes asynchronously, Phase 2 must not be executed in the same cycle as Phase 1.)
 

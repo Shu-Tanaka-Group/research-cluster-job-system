@@ -91,6 +91,22 @@ ON CONFLICT (namespace) DO UPDATE
 RETURNING next_id - 1;   -- 発行された job_id
 ```
 
+### namespace のロック
+
+このテーブルの行ロックを、投入、reset、Watcher のリセットクリーンアップを namespace 単位で直列化するロックとしても使う（用途は [api.md](api.md) §14 と [watcher.md](watcher.md) §3 ステップ 6 参照）。値を変えない UPSERT でロックを取り、commit または rollback まで保持する。
+
+```sql
+INSERT INTO user_job_counters (namespace, next_id)
+VALUES (:namespace, 1)
+ON CONFLICT (namespace) DO UPDATE
+    SET next_id = user_job_counters.next_id;
+```
+
+- **UPSERT を使う理由**: `SELECT ... FOR UPDATE` は、行がまだない namespace をロックできない。UPSERT は行を作ってロックする。作られる行の `next_id = 1` は、reset 完了後と同じ状態である
+- **確認より先にロックを取る**: `READ COMMITTED`（PostgreSQL の既定）では文ごとに最新の commit 結果を読むため、ロック待ちの間に相手が commit した内容が、その後の確認に反映される
+- **ロックの範囲**: 同じ namespace の投入どうしも、ロックの取得から commit まで直列になる。他の namespace には影響しない
+- **ロックの順序**: このロックを使う処理は、`jobs` の行を変更する前に取る。逆順に取ると、デッドロックが起こりうる
+
 ## 3. `job_events` テーブル
 
 ```sql

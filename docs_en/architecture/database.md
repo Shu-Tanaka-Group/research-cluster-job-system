@@ -93,6 +93,22 @@ ON CONFLICT (namespace) DO UPDATE
 RETURNING next_id - 1;   -- The issued job_id
 ```
 
+### Namespace Lock
+
+The row lock of this table is also used as a lock that serializes submission, reset, and the Watcher's reset cleanup per namespace (for its use, see [api.md](api.md) §14 and [watcher.md](watcher.md) §3 Step 6). The lock is taken with an UPSERT that does not change the value, and is held until commit or rollback.
+
+```sql
+INSERT INTO user_job_counters (namespace, next_id)
+VALUES (:namespace, 1)
+ON CONFLICT (namespace) DO UPDATE
+    SET next_id = user_job_counters.next_id;
+```
+
+- **Why an UPSERT is used**: `SELECT ... FOR UPDATE` cannot lock a namespace that has no row yet. An UPSERT creates the row and locks it. `next_id = 1` in the created row is the same state as after a reset completes
+- **The lock is taken before the check**: Under `READ COMMITTED` (the PostgreSQL default), each statement reads the latest committed data, so whatever the other side committed during the lock wait is reflected in the checks that follow
+- **Scope of the lock**: Submissions to the same namespace are also serialized from taking the lock until commit. Other namespaces are not affected
+- **Lock order**: Operations that use this lock take it before changing rows in `jobs`. Taking them in the reverse order could cause a deadlock
+
 ## 3. `job_events` Table
 
 ```sql
