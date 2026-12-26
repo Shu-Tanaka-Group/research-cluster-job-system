@@ -72,8 +72,10 @@ pub async fn connect(config: &DatabaseConfig, k8s_namespace: &str) -> Result<DbC
         .host("127.0.0.1")
         .port(local_port)
         .dbname(&config.database)
-        .user(&config.user)
-        .password(&config.password);
+        .user(&config.user);
+    if let Some(password) = &config.password {
+        pg_config.password(password);
+    }
 
     let (client, connection) = pg_config
         .connect(NoTls)

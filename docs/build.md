@@ -137,11 +137,12 @@ cargo build --release
 [database]
 database = "cjob"
 user = "cjob"
-password = "xxx"
 
 [kubernetes]
 namespace = "cjob-system"
 ```
+
+標準構成では DB パスワードの設定は不要である。`password` が必要になる条件は [cjobctl.md](architecture/cjobctl.md) §4 を参照。
 
 DB コマンド実行時は `kubectl port-forward` が自動的に起動・終了される（`kubectl` が PATH に必要）。
 
