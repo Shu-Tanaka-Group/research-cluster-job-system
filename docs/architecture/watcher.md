@@ -96,7 +96,7 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
 7. `cjob.io/job-id` ラベルに対応する DB レコードが存在しない K8s Job（orphan Job）は削除する
 8. DB 上で DISPATCHED / RUNNING だが、対応する K8s Job が K8s 上に存在しないジョブを FAILED に遷移させる（`last_error` に `"K8s Job not found (TTL expired or manually deleted)"` を設定し、`finished_at` を現在時刻に設定する）。これにより `ttlSecondsAfterFinished` による K8s Job の自動削除や、手動削除によって DB と K8s の状態が乖離した場合に自動修復される
 
-   **Dispatcher grace period:** DISPATCHED ジョブのうち `dispatched_at` が `NOW() - WATCHER_DISPATCH_GRACE_SEC` より新しいものは対象外とする。Dispatcher がジョブを投入した直後に Watcher が reconcile サイクルを回すと、そのサイクルの先頭で取得した K8s Job 一覧には新しく作成された Job がまだ含まれない race が発生し、この保護が無いと新規ジョブが即座に FAILED として誤記録される。RUNNING ジョブには grace period を適用しない（1 度でも K8s Job を観測できていれば次サイクルでも観測できるため、消失は実際の削除を意味する）
+   **Dispatcher grace period:** DISPATCHED ジョブのうち `dispatched_at` が「サイクルの開始時刻 − `WATCHER_DISPATCH_GRACE_SEC`」より新しいものは対象外とする。本ステップの実行時刻ではなくサイクルの開始時刻（K8s Job 一覧の取得直後）を基準にするのは、途中の API 呼び出しに時間がかかっても猶予期間が短くならないようにするためである。Dispatcher がジョブを投入した直後に Watcher が reconcile サイクルを回すと、そのサイクルの先頭で取得した K8s Job 一覧には新しく作成された Job がまだ含まれない race が発生し、この保護が無いと新規ジョブが即座に FAILED として誤記録される。RUNNING ジョブには grace period を適用しない（1 度でも K8s Job を観測できていれば次サイクルでも観測できるため、消失は実際の削除を意味する）
 
 9. 実行時間が制限時間を超えたジョブを終了させる（制限時間の強制）
 
@@ -106,9 +106,20 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
 
    **処理順序:** K8s Job を `propagation_policy="Background"` で削除し（Pod も連動削除され、SIGTERM 後 grace period で終了する）、**削除成功（404 を含む）を確認してから** DB を更新する。`status` を `FAILED`、`last_error` を `"time limit exceeded"`、`finished_at` を現在時刻に設定し、`job_events` に `FAILED` を追加し、`cjob_jobs_completed_total{status="failed"}` をインクリメントする。使用量（`namespace_daily_usage`）は RUNNING 遷移時に計上済みのため加算しない
 
+   削除の失敗は、原因によって次のように扱う。
+
+   - **API エラー（404 を除く）**: 特定の Job に固有の場合があるため、そのジョブだけを次サイクルに回し、処理を続ける
+   - **接続エラー**: そこでサイクルを終え、それまでの更新を commit する。残りの処理は次サイクルで行う
+
+   接続エラーで更新を取り消さないのは、K8s Job を削除済みのジョブの更新も失われ、次サイクルのステップ 8 で「K8s Job not found」として記録されてしまうためである。残りの処理を続けないのは、接続できない API サーバーに 1 件ずつ削除を試みると liveness probe のしきい値を超えうることと、待っている間に古くなった K8s Job 一覧をもとに DB を更新しないためである。
+
+   削除の接続のタイムアウトは 3 秒とする。クライアントは最大 3 回再試行するため、API サーバーに接続できないときは約 12 秒でサイクルを終える。応答のタイムアウトは設定しない。API サーバーが削除を受け付けていても、応答が遅いだけで失敗とみなすと、次サイクルのステップ 8 がそのジョブを「K8s Job not found」として `FAILED` にするためである。
+
+   これらの扱いは、K8s Job を削除するすべてのステップに共通する。
+
    削除を先に行うのは、逆順にすると削除失敗時に K8s Job が生き残り、そのジョブが完走した際にステップ 4 が `SUCCEEDED` で DB を上書きしてしまうためである（terminal 状態復帰ガードは RUNNING への遷移しか防いでいない）。削除先行であれば、削除に失敗したジョブは RUNNING のまま次サイクルで再試行される。
 
-   削除成功後・DB commit 前に Watcher がクラッシュした場合、次サイクルのステップ 8 がこのジョブを拾い `last_error` が `"K8s Job not found (TTL expired or manually deleted)"` になる。ウィンドウはミリ秒オーダーであり、最終状態（FAILED）は正しいため許容する。
+   削除成功後・DB commit 前に Watcher がクラッシュした場合、次サイクルのステップ 8 がこのジョブを拾い `last_error` が `"K8s Job not found (TTL expired or manually deleted)"` になる。この間隔は当該サイクルの残りの処理が終わるまでの短い時間であり、最終状態（FAILED）は正しいため許容する。
 
    **実行位置:** ステップ 4 の状態同期をすべて終えた後、ステップ 8 の消失チェックより前に実行する。ステップ 4 より後にすることで、当該サイクルで自然に SUCCEEDED / FAILED へ遷移したジョブを誤って削除しない。ステップ 8 より前にすることで、本ステップで FAILED にしたジョブがステップ 8 に二重に拾われない
 
@@ -116,6 +127,8 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
 
    - 検知の粒度はスキャンサイクル間隔（`DISPATCH_BUDGET_CHECK_INTERVAL_SEC`、デフォルト 10 秒）になる。24 時間の制限時間に対して無視できる誤差である
    - Watcher が長時間停止した場合、制限時間を超えたジョブが走り続ける。liveness probe によりループ停止は自動復帰するが、crash loop 等は復帰しない。影響はリソース占有に限られ、データ損失は発生しない
+   - 特定の K8s Job の削除が毎回接続エラーになると、サイクルがそこで終わり、それより後の処理が進まない
+   - API サーバーに接続できても応答がない、または非常に遅い状態が続くと、liveness probe が DB の commit 前に Watcher を再起動し、当該サイクルの更新が失われる
    - `started_at` は Watcher が RUNNING を観測した時刻であり、コンテナの実際の起動時刻より最大 1 スキャンサイクル遅れる。ユーザーに有利に働くため許容する
    - 本変更以前に作成された K8s Job は `activeDeadlineSeconds` を保持したまま実行を継続するため、ロールアウト時点で実行中のジョブには旧挙動が残る（[migration](../migration.md) 参照）
 
@@ -169,6 +182,8 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
 
     **対象:** `status = 'DISPATCHED'` かつ、K8s Job の `status.active > 0` かつ `status.ready == 0`（未設定を含む）のジョブ。Kueue の admit 待ちのジョブは `active` が 0 であり Pod がないため、対象にしない。`RUNNING` のジョブも対象にせず、制限時間の強制（ステップ 9）に任せる。1 つでも Pod が動いていればイメージ名は正しく、一部のノードでの pull 失敗を理由に sweep 全体を止めるべきではないためである。
 
+    K8s Job 一覧を取得してから Pod を取得するまでの間に Pod が動き始めると、一覧の `status.ready` は 0 のままである。このため、取得した Pod に `Ready` condition が True のもの（削除処理中の Pod を除く）があるジョブは対象から外し、当該サイクルでは滞留ガードの対象からも除外する。次サイクルの状態同期で `RUNNING` になる。
+
     **判定:** 対象ジョブの Pod を取得し（§5.4）、`status.containerStatuses[].state.waiting.reason` を検査する。
 
     | reason | 判定 |
@@ -210,6 +225,7 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
 
     - 測るのは「配置されてからの時間」であり、「pull の失敗が続いた時間」ではない。PVC の attach に閾値以上の時間がかかった後や、大きなイメージの pull が閾値以上続いた後で pull に失敗すると、一時的な失敗であっても 1 回の検知で `FAILED` になる
     - 短時間のタスクだけが完了し、`RUNNING` を観測していない sweep では、イメージ名が正しくても、特定のノードでの pull 失敗が閾値まで続くと sweep 全体が `FAILED` になる。対象外にすると滞留ガードが差し戻し、完了済みのタスクも再実行されるため、`FAILED` にするほうを選ぶ
+    - K8s Job の削除後、DB の commit 前に Watcher がクラッシュするか commit に失敗すると、次サイクルのステップ 8 がジョブを `FAILED` にする。このとき `last_error` にはイメージ名と reason が残らず、タスクが実行済みの sweep の使用量も加算されない。発生はまれであるため許容する（ステップ 9 と同じ）
 
 **滞留ガードと隙間充填の関係:**
 
@@ -341,11 +357,11 @@ reconcile サイクルの DB 読み込みは以下の方針でメモリ常駐量
 
 reconcile 中の `node_name` 記録とイメージ pull 失敗の検知（§3 ステップ 11）は、`CoreV1Api.list_namespaced_pod()` で取得した Pod の情報を使用する。Job 単位で `label_selector=job-name=...` を指定して呼び出すと Job 数 × API 呼び出しの N+1 になるため、namespace 単位のキャッシュに統合する。
 
-- reconcile サイクル内で初めてその namespace の Pod が必要になった時点で `list_namespaced_pod(namespace, label_selector="job-name")` を 1 回だけ呼び出し、`job-name` ラベルから、ノード名のリストと、イメージ pull 失敗の情報（reason・イメージ名・`PodScheduled` の時刻）のリストへのマップを構築する。生の Pod オブジェクトはマップの構築後に破棄する
+- reconcile サイクル内で初めてその namespace の Pod が必要になった時点で `list_namespaced_pod(namespace, label_selector="job-name")` を 1 回だけ呼び出し、`job-name` ラベルから、ノード名のリスト、イメージ pull 失敗の情報（reason・イメージ名・`PodScheduled` の時刻）のリスト、`Ready` の Pod の有無をまとめた情報へのマップを構築する。生の Pod オブジェクトは構築後に破棄する
 - 同じ namespace の以降の Job はキャッシュから解決する
 - サイクル終了時にキャッシュは破棄される
 
-これにより API 呼び出し回数は namespace 数に比例するだけとなり、同時に保持する `V1PodList` の個数も最大 1 個となる。Pod 取得の失敗（API エラーと接続エラー）では reconcile を継続する。失敗したこともキャッシュし、同じサイクルでは再取得しない。`node_name` の記録では該当 Job のノード名を空として扱う。イメージ pull 失敗の検知では「Pod が存在しない」と区別し、滞留ガードの差し戻しを見送る（§3 ステップ 10 参照）。
+これにより API 呼び出し回数は namespace 数に比例するだけとなり、同時に保持する `V1PodList` の個数も最大 1 個となる。Pod 取得の失敗（API エラーと接続エラー）では reconcile を継続する。失敗したこともキャッシュし、同じサイクルでは再取得しない。接続のタイムアウトは 3 秒とする。応答のタイムアウトは、Pod の多い namespace で一覧の取得に時間がかかっても失敗にしないため、設定しない。`node_name` の記録では該当 Job のノード名を空として扱う。イメージ pull 失敗の検知では「Pod が存在しない」と区別し、滞留ガードの差し戻しを見送る（§3 ステップ 10 参照）。
 
 ### 5.5 設定
 

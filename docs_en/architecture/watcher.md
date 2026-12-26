@@ -98,7 +98,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
 7. Delete K8s Jobs whose `cjob.io/job-id` label has no corresponding DB record (orphan Jobs).
 8. Transition jobs that are DISPATCHED / RUNNING in the DB but whose corresponding K8s Job no longer exists to FAILED (set `last_error` to `"K8s Job not found (TTL expired or manually deleted)"` and `finished_at` to the current time). This provides automatic recovery when DB and K8s state diverge due to automatic K8s Job deletion via `ttlSecondsAfterFinished` or manual deletion.
 
-   **Dispatcher grace period:** DISPATCHED jobs whose `dispatched_at` is newer than `NOW() - WATCHER_DISPATCH_GRACE_SEC` are excluded from this check. When the Dispatcher creates a job immediately after the Watcher snapshots the K8s Job list at the start of a reconcile cycle, that cycle's list will not yet contain the newly-created Job; without this guard, freshly dispatched jobs would be incorrectly recorded as FAILED. The grace period is not applied to RUNNING jobs (once observed, their K8s Job will remain visible in subsequent cycles, so disappearance indicates a real deletion).
+   **Dispatcher grace period:** DISPATCHED jobs whose `dispatched_at` is newer than "cycle start time − `WATCHER_DISPATCH_GRACE_SEC`" are excluded from this check. The cycle start time (right after the K8s Job list is fetched) is used instead of the time this step runs, so that slow API calls in between do not shorten the grace period. When the Dispatcher creates a job immediately after the Watcher snapshots the K8s Job list at the start of a reconcile cycle, that cycle's list will not yet contain the newly-created Job; without this guard, freshly dispatched jobs would be incorrectly recorded as FAILED. The grace period is not applied to RUNNING jobs (once observed, their K8s Job will remain visible in subsequent cycles, so disappearance indicates a real deletion).
 
 9. Terminate jobs whose execution time exceeded the time limit (time limit enforcement)
 
@@ -108,9 +108,20 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
 
    **Order of operations:** delete the K8s Job with `propagation_policy="Background"` (Pods are deleted along with it and terminate after SIGTERM plus the grace period), and update the DB **only after the deletion succeeds (including 404)**. Set `status` to `FAILED`, `last_error` to `"time limit exceeded"`, and `finished_at` to the current time; append `FAILED` to `job_events`; and increment `cjob_jobs_completed_total{status="failed"}`. Usage (`namespace_daily_usage`) is not added, because it was already recorded on the RUNNING transition.
 
+   A failed deletion is handled according to its cause:
+
+   - **API error (except 404)**: it may be specific to one Job, so only that job is left to the next cycle and processing continues
+   - **Connection error**: the cycle ends there and the updates made so far are committed. The remaining processing is done in the next cycle
+
+   The updates are not rolled back on a connection error because the updates of jobs whose K8s Jobs were already deleted would also be lost, and Step 8 of the next cycle would record them as "K8s Job not found". The remaining processing is not continued because trying deletions one by one against an unreachable API server could exceed the liveness probe threshold, and because the DB must not be updated from a K8s Job list that became stale while waiting.
+
+   The connect timeout for a deletion is 3 seconds. The client retries up to 3 times, so the cycle ends in about 12 seconds when the API server is unreachable. No read timeout is set. If a deletion were treated as failed just because the response is slow, even though the API server accepted it, Step 8 of the next cycle would mark the job `FAILED` as "K8s Job not found".
+
+   This handling applies to every step that deletes a K8s Job.
+
    Deletion comes first because in the reverse order a failed deletion would leave the K8s Job alive, and if that job then ran to completion Step 4 would overwrite the DB with `SUCCEEDED` (the terminal-state regression guard only blocks transitions to RUNNING). With deletion first, a job whose deletion failed stays RUNNING and is retried on the next cycle.
 
-   If the Watcher crashes after a successful deletion but before the DB commit, the next cycle's Step 8 picks the job up and `last_error` becomes `"K8s Job not found (TTL expired or manually deleted)"`. The window is on the order of milliseconds and the final state (FAILED) is correct, so this is acceptable.
+   If the Watcher crashes after a successful deletion but before the DB commit, the next cycle's Step 8 picks the job up and `last_error` becomes `"K8s Job not found (TTL expired or manually deleted)"`. The window is only the short time until the rest of the cycle finishes and the final state (FAILED) is correct, so this is acceptable.
 
    **Execution position:** run after all of Step 4's status synchronization is complete, and before Step 8's disappearance check. Running it after Step 4 avoids deleting jobs that naturally transitioned to SUCCEEDED / FAILED in the same cycle. Running it before Step 8 keeps the jobs it just marked FAILED from being picked up twice.
 
@@ -118,6 +129,8 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
 
    - Detection granularity equals the scan cycle interval (`DISPATCH_BUDGET_CHECK_INTERVAL_SEC`, default 10 seconds). This is a negligible error relative to a 24-hour time limit
    - If the Watcher is stopped for a long period, jobs past their time limit keep running. The liveness probe automatically recovers a stalled loop, but a crash loop is not recovered. The impact is limited to resource occupation; no data loss occurs
+   - If the deletion of a particular K8s Job results in a connection error every time, the cycle ends there and the processing after it does not progress
+   - If the API server stays reachable but does not respond, or responds very slowly, the liveness probe restarts the Watcher before the DB commit and the updates of that cycle are lost
    - `started_at` is the time the Watcher observed RUNNING, which lags the container's actual start time by at most one scan cycle. This works in the user's favor, so it is acceptable
    - K8s Jobs created before this change keep running with their `activeDeadlineSeconds`, so jobs already running at rollout time retain the old behavior (see [migration](../migration.md))
 
@@ -171,6 +184,8 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
 
     **Targets:** jobs with `status = 'DISPATCHED'` whose K8s Job has `status.active > 0` and `status.ready == 0` (including unset). Jobs waiting for Kueue to admit them have `active` 0 and no Pod, so they are not targeted. `RUNNING` jobs are not targeted either and are left to time-limit enforcement (Step 9). If even one Pod is running, the image name is correct, and an image pull failure on some nodes should not stop the entire sweep.
 
+    If a Pod starts running between fetching the K8s Job list and fetching the Pods, `status.ready` in the list is still 0. Therefore, a job that has a fetched Pod whose `Ready` condition is True (excluding Pods being deleted) is removed from the targets, and is also excluded from the stall guard for this cycle. It becomes `RUNNING` in the status sync of the next cycle.
+
     **Decision:** fetch the Pods of the target jobs (§5.4) and inspect `status.containerStatuses[].state.waiting.reason`.
 
     | reason | Decision |
@@ -212,6 +227,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
 
     - What is measured is the time since placement, not how long the pull has been failing. If the pull fails after a PVC attach that took longer than the threshold, or after the pull of a large image ran longer than the threshold, the job becomes `FAILED` on a single detection even if the failure is temporary
     - For a sweep in which only short tasks have completed and `RUNNING` has not been observed, an image pull failure on a particular node that lasts until the threshold makes the entire sweep `FAILED` even if the image name is correct. If such sweeps were not targeted, the stall guard would requeue them and the completed tasks would run again, so `FAILED` is preferred
+    - If the Watcher crashes or the commit fails after the K8s Job is deleted but before the DB commit, Step 8 of the next cycle marks the job `FAILED`. In that case, `last_error` does not retain the image name and reason, and usage is not added for a sweep whose tasks have run. This is accepted because it is rare (same as Step 9)
 
 **Relationship between the stall guard and gap filling:**
 
@@ -343,11 +359,11 @@ DB reads during the reconcile cycle suppress resident memory by the following st
 
 `node_name` recording during reconcile and image pull failure detection (§3 Step 11) use Pod information fetched with `CoreV1Api.list_namespaced_pod()`. Calling it per Job with `label_selector=job-name=...` would result in N+1 API calls with respect to the number of Jobs, so the calls are consolidated into a per-namespace cache.
 
-- The first time a Pod is needed for a namespace within the reconcile cycle, `list_namespaced_pod(namespace, label_selector="job-name")` is called once and maps from the `job-name` label to the list of node names and to the list of image pull failures (reason, image name, and `PodScheduled` time) are constructed. The raw Pod objects are discarded after the maps are constructed.
+- The first time a Pod is needed for a namespace within the reconcile cycle, `list_namespaced_pod(namespace, label_selector="job-name")` is called once and a map from the `job-name` label to a record holding the list of node names, the list of image pull failures (reason, image name, and `PodScheduled` time), and whether there is a `Ready` Pod is constructed. The raw Pod objects are discarded after construction.
 - Subsequent Jobs in the same namespace are resolved from the cache.
 - The cache is discarded at the end of the cycle.
 
-As a result, the number of API calls scales only with the number of namespaces, and at most one `V1PodList` is retained at a time. When fetching Pods fails (API errors and connection errors), reconcile continues. The failure itself is also cached, and the fetch is not retried in the same cycle. `node_name` recording treats the affected Job's node name as empty. Image pull failure detection distinguishes this from "no Pod exists", and the stall guard defers the requeue (see §3 Step 10).
+As a result, the number of API calls scales only with the number of namespaces, and at most one `V1PodList` is retained at a time. When fetching Pods fails (API errors and connection errors), reconcile continues. The failure itself is also cached, and the fetch is not retried in the same cycle. The connect timeout is 3 seconds. No read timeout is set, so that a slow list in a namespace with many Pods is not treated as a failure. `node_name` recording treats the affected Job's node name as empty. Image pull failure detection distinguishes this from "no Pod exists", and the stall guard defers the requeue (see §3 Step 10).
 
 ### 5.5 Configuration
 

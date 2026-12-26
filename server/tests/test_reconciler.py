@@ -23,10 +23,12 @@ from cjob.metrics import JOBS_COMPLETED_TOTAL, JOBS_UNSCHEDULABLE_REQUEUED_TOTAL
 from cjob.models import Job, JobEvent, NamespaceDailyUsage, UserJobCounter
 from cjob.resource_utils import parse_cpu_millicores, parse_memory_mib
 from cjob.watcher.reconciler import (
+    API_REQUEST_TIMEOUT,
     LightJobCondition,
     LightK8sJob,
     NamespacePodNodeResolver,
     _as_utc,
+    _delete_k8s_job,
     _merge_node_names,
     list_cjob_k8s_jobs,
     reconcile_cycle,
@@ -1264,6 +1266,7 @@ class TestNamespacePodNodeResolver:
         assert call.kwargs == {
             "namespace": "alice",
             "label_selector": "job-name",
+            "_request_timeout": API_REQUEST_TIMEOUT,
         }
 
     @patch("cjob.watcher.reconciler.k8s_client.CoreV1Api")
@@ -1302,9 +1305,9 @@ class TestNamespacePodNodeResolver:
         resolver = NamespacePodNodeResolver()
 
         assert resolver.resolve(NS, "cjob-alice-1") == ["node-1"]
-        (failure,) = resolver.image_pull_failures(NS, "cjob-alice-1")
+        (failure,) = resolver.get(NS, "cjob-alice-1").image_pull_failures
         assert (failure.reason, failure.image) == ("ErrImagePull", BAD_IMAGE)
-        assert resolver.image_pull_failures(NS, "cjob-alice-2") == []
+        assert resolver.get(NS, "cjob-alice-2").image_pull_failures == []
         assert core_v1_api.list_namespaced_pod.call_count == 1
 
     @pytest.mark.parametrize("error", [
@@ -1316,7 +1319,7 @@ class TestNamespacePodNodeResolver:
 
         resolver = NamespacePodNodeResolver()
 
-        assert resolver.image_pull_failures(NS, "cjob-alice-1") is None
+        assert resolver.get(NS, "cjob-alice-1") is None
         assert resolver.resolve(NS, "cjob-alice-1") == []
         assert core_v1_api.list_namespaced_pod.call_count == 1
 
@@ -1850,7 +1853,7 @@ BAD_IMAGE = "registry/cjob-cuda:9.9.9"
 
 
 def _make_pod(job_name, reason, *, scheduled_ago=timedelta(0), terminating=False,
-              node="node-1"):
+              ready=False, node="node-1"):
     """Build a Pod placed ``scheduled_ago`` ago and waiting with ``reason``.
 
     ``reason=None`` is a running container; ``scheduled_ago=None`` leaves out
@@ -1863,6 +1866,8 @@ def _make_pod(job_name, reason, *, scheduled_ago=timedelta(0), terminating=False
             type="PodScheduled", status="True",
             last_transition_time=now - scheduled_ago,
         ))
+    if ready:
+        conditions.append(V1PodCondition(type="Ready", status="True"))
     waiting = V1ContainerStateWaiting(reason=reason) if reason else None
     return V1Pod(
         metadata=V1ObjectMeta(
@@ -2025,6 +2030,34 @@ class TestImagePullFailure:
         assert self._run(db_session, k8s_jobs).status == "RUNNING"
         mock_delete.assert_not_called()
 
+    @pytest.mark.parametrize("ago", [timedelta(minutes=15), timedelta(hours=2)])
+    def test_pod_started_after_job_list_protects_the_sweep(
+        self, mock_delete, core_v1_api, db_session, ago
+    ):
+        """Neither Step 11 nor the stall guard may act on the stale ready count."""
+        self._dispatched(db_session, ago=ago, completions=3, parallelism=2)
+        self._pods(
+            core_v1_api,
+            _make_pod("cjob-alice-1", None, ready=True),
+            _make_pod("cjob-alice-1", "ImagePullBackOff", scheduled_ago=self.OVER),
+        )
+        k8s_jobs = [_make_sweep_k8s_job(NS, 1, "cjob-alice-1", active=2, ready=0)]
+
+        assert self._run(db_session, k8s_jobs).status == "DISPATCHED"
+        mock_delete.assert_not_called()
+
+    def test_terminating_ready_pod_does_not_protect_the_job(
+        self, mock_delete, core_v1_api, db_session
+    ):
+        self._dispatched(db_session)
+        self._pods(
+            core_v1_api,
+            _make_pod("cjob-alice-1", None, ready=True, terminating=True),
+            _make_pod("cjob-alice-1", "ErrImagePull", scheduled_ago=self.OVER),
+        )
+
+        assert self._run(db_session).status == "FAILED"
+
     def test_pods_are_not_fetched_without_active_pods(
         self, mock_delete, core_v1_api, db_session
     ):
@@ -2153,3 +2186,151 @@ class TestImagePullFailure:
         self._pods(core_v1_api, _make_pod("cjob-alice-1", "InvalidImageName"))
 
         assert self._run(db_session, image_pull_timeout_sec=0).status == "FAILED"
+
+
+CONNECTION_ERROR = MaxRetryError(pool=None, url="/", reason=None)
+
+
+@pytest.fixture
+def delete_api():
+    with patch("cjob.watcher.reconciler.k8s_client.BatchV1Api") as mock_cls:
+        yield mock_cls.return_value.delete_namespaced_job
+
+
+class TestDeleteK8sJob:
+    @pytest.mark.parametrize("error, expected", [
+        (None, True),
+        (ApiException(status=404), True),
+        (ApiException(status=500), False),
+    ])
+    def test_result(self, delete_api, error, expected):
+        delete_api.side_effect = error
+
+        assert _delete_k8s_job(NS, "cjob-alice-1") is expected
+        assert delete_api.call_args.kwargs["_request_timeout"] == API_REQUEST_TIMEOUT
+
+
+class TestConnectionError:
+    """A connection error on delete ends the cycle but keeps finished work."""
+
+    @staticmethod
+    def _jobs(session, core_v1_api, *job_ids, reason="InvalidImageName", **kwargs):
+        names = {job_id: f"cjob-alice-{job_id}" for job_id in job_ids}
+        for job_id, name in names.items():
+            _insert_job(session, job_id, k8s_job_name=name, **kwargs)
+        core_v1_api.list_namespaced_pod.return_value.items = [
+            _make_pod(name, reason) for name in names.values()
+        ]
+        return [
+            _make_k8s_job(NS, job_id, name, active=1, ready=0)
+            for job_id, name in names.items()
+        ]
+
+    @staticmethod
+    def _statuses(session, *job_ids):
+        return [session.get(Job, (NS, job_id)).status for job_id in job_ids]
+
+    def test_finished_jobs_are_kept_and_the_rest_left(
+        self, delete_api, core_v1_api, db_session
+    ):
+        k8s_jobs = self._jobs(db_session, core_v1_api, 1, 2, 3)
+        delete_api.side_effect = [None, CONNECTION_ERROR]
+
+        reconcile_cycle(db_session, k8s_jobs)
+
+        assert self._statuses(db_session, 1, 2, 3) == [
+            "FAILED", "DISPATCHED", "DISPATCHED",
+        ]
+        assert delete_api.call_count == 2
+
+        delete_api.side_effect = None
+        reconcile_cycle(db_session, k8s_jobs)
+
+        assert self._statuses(db_session, 2, 3) == ["FAILED", "FAILED"]
+
+    def test_api_error_does_not_end_the_cycle(
+        self, delete_api, core_v1_api, db_session
+    ):
+        k8s_jobs = self._jobs(db_session, core_v1_api, 1, 2)
+        delete_api.side_effect = [ApiException(status=500), None]
+
+        reconcile_cycle(db_session, k8s_jobs)
+
+        assert self._statuses(db_session, 1, 2) == ["DISPATCHED", "FAILED"]
+
+    def test_status_sync_is_left_to_the_next_cycle(
+        self, delete_api, core_v1_api, db_session
+    ):
+        """A transition made without the Pod list would lose the node name."""
+        k8s_jobs = self._jobs(db_session, core_v1_api, 1, status="CANCELLED")
+        _insert_job(db_session, 2, k8s_job_name="cjob-alice-2")
+        k8s_jobs.append(_make_k8s_job(NS, 2, "cjob-alice-2", active=1, ready=1))
+        core_v1_api.list_namespaced_pod.return_value.items = [
+            _make_pod("cjob-alice-2", None, ready=True)
+        ]
+        delete_api.side_effect = CONNECTION_ERROR
+
+        reconcile_cycle(db_session, k8s_jobs)
+        assert self._statuses(db_session, 2) == ["DISPATCHED"]
+
+        delete_api.side_effect = None
+        reconcile_cycle(db_session, k8s_jobs)
+        assert self._statuses(db_session, 2) == ["RUNNING"]
+        assert db_session.get(Job, (NS, 2)).node_name == "node-1"
+
+    def test_disappearance_check_is_left_to_the_next_cycle(
+        self, delete_api, core_v1_api, db_session
+    ):
+        k8s_jobs = self._jobs(db_session, core_v1_api, 1, status="CANCELLED")
+        _insert_job(db_session, 2, status="RUNNING")
+        delete_api.side_effect = CONNECTION_ERROR
+
+        reconcile_cycle(db_session, k8s_jobs)
+
+        assert self._statuses(db_session, 2) == ["RUNNING"]
+
+    def test_pod_fetch_error_does_not_end_the_cycle(
+        self, delete_api, core_v1_api, db_session
+    ):
+        k8s_jobs = self._jobs(db_session, core_v1_api, 1)
+        _insert_job(
+            db_session, 2, k8s_job_name="cjob-alice-2", status="RUNNING",
+            started_at=datetime.now(timezone.utc) - timedelta(days=9),
+            time_limit_seconds=60,
+        )
+        k8s_jobs.append(_make_k8s_job(NS, 2, "cjob-alice-2", active=1, ready=1))
+        _insert_job(db_session, 3, k8s_job_name="cjob-alice-3", status="CANCELLED",
+                    namespace="user-bob")
+        k8s_jobs.append(
+            _make_k8s_job("user-bob", 3, "cjob-alice-3", active=1, ready=1)
+        )
+        core_v1_api.list_namespaced_pod.side_effect = CONNECTION_ERROR
+
+        reconcile_cycle(db_session, k8s_jobs)
+
+        assert self._statuses(db_session, 1, 2) == ["DISPATCHED", "FAILED"]
+        assert delete_api.call_count == 2
+
+
+def test_grace_period_is_measured_from_the_cycle_start(delete_api, db_session):
+    """A slow API call must not use up the grace period of a new job."""
+    start = datetime.now(timezone.utc)
+    clock = [start]
+    _insert_job(db_session, 1, k8s_job_name="cjob-alice-1", status="CANCELLED")
+    _insert_job(db_session, 2, dispatched_at=start)
+
+    def slow_delete(**kwargs):
+        clock[0] = start + timedelta(seconds=48)
+
+    delete_api.side_effect = slow_delete
+
+    with patch("cjob.watcher.reconciler.datetime") as mock_datetime:
+        mock_datetime.now.side_effect = lambda tz=None: clock[0]
+        reconcile_cycle(
+            db_session,
+            [_make_k8s_job(NS, 1, "cjob-alice-1", active=1, ready=1)],
+            dispatch_grace_sec=30,
+        )
+
+    assert clock[0] > start
+    assert db_session.get(Job, (NS, 2)).status == "DISPATCHED"
