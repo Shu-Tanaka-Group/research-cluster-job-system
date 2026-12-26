@@ -623,7 +623,7 @@ candidates = filter_by_node_capacity(session, candidates, settings)  # 追加
 - **kube-scheduler の選択を予測しきれない**: least-loaded による仮配置は kube-scheduler のデフォルト挙動を模倣するが、anti-affinity・topology spread・追加プラグイン等の影響で実選択と乖離する可能性がある。乖離が起きると候補は通過しても実 admit で配置できないケースが残る。ただし通過させない場合と比べて改善される
 - **sweep RUNNING の per-node 推定誤差**: 均等分配は近似であり、実際の pod 配置が偏っている場合に誤差が生じる。誤差は cluster-wide では相殺されるが、特定ノードの判定が緩く/厳しくなる可能性がある。誤差の影響は小さく、次サイクルで状態が更新されれば自然に補正される
 - **node_resources の同期遅延**: Watcher が 300 秒間隔でしか同期しないため、ノード追加・撤去の検知に最大 5 分の遅延がある。新ノード追加時は古い情報で判定するため候補が誤って除外されるが、5 分後に補正される
-- **node_name が DB に未記録の RUNNING ジョブ**: §2 完了フォールバック等で `node_name` が NULL のまま RUNNING になっているジョブは per-node 控除に反映されない。in-flight 控除と同じ best-fit 仮配置で扱う
+- **node_name が DB に未記録の RUNNING ジョブ**: Watcher が Pod の取得に失敗すると、`node_name` が NULL のまま RUNNING になる。このジョブは実際のノードが不明なため、DISPATCHING/DISPATCHED ジョブと同じ least-loaded 仮配置で控除する。仮配置先が実際のノードと異なる間は、実際のノードの残量を多く見積もる。Watcher は次に取得できたサイクルで `node_name` を記録するため、通常は一時的である（[watcher.md](watcher.md) §4.3.1 参照）
 - **すり抜けた滞留の後始末**: 上記の限界により候補が通過しても実 admit で配置できないケースは残る。この滞留は Watcher の DISPATCHED 滞留ガードが `WATCHER_DISPATCH_TIMEOUT_SEC` 経過後に `QUEUED` へ差し戻し、指数バックオフを設定する（[watcher.md](watcher.md) §3 ステップ 10 参照）。プレチェックが「空いている」と誤判定し続ける構造的なケース（cjob 以外の Pod による占有等）では dispatch → 差し戻し のループになるが、バックオフにより浪費は減衰する
 
 #### 2.6.6 擬似コード

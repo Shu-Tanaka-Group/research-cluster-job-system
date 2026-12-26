@@ -36,6 +36,9 @@ from cjob.watcher.reconciler import (
 
 
 NS = "alice"
+CONNECTION_ERROR = MaxRetryError(pool=None, url="/", reason=None)
+# Errors that a Pod fetch tolerates.
+POD_FETCH_ERRORS = [ApiException(status=503, reason="boom"), CONNECTION_ERROR]
 
 
 @pytest.fixture(autouse=True)
@@ -858,6 +861,78 @@ class TestSweepNodeNameAccumulation:
         assert job.node_name == "node-1,node-2,node-3"
 
 
+# ── Retrying node_name after a failed Pod fetch ──
+
+
+@patch("cjob.watcher.reconciler._delete_k8s_job")
+class TestNodeNameRetry:
+    """Jobs that have run but lack node_name are retried (watcher.md §4.3.1)."""
+
+    RUNNING = dict(active=1)
+    SUCCEEDED = dict(conditions=[V1JobCondition(type="Complete", status="True")])
+    FAILED = dict(conditions=[V1JobCondition(type="Failed", status="True")])
+
+    @staticmethod
+    def _cycle(session, k8s_status):
+        reconcile_cycle(
+            session, [_make_k8s_job(NS, 1, "cjob-alice-1", **k8s_status)]
+        )
+        session.expire_all()
+        return session.get(Job, (NS, 1))
+
+    @pytest.mark.parametrize("error", POD_FETCH_ERRORS)
+    @pytest.mark.parametrize("status, k8s_status", [
+        ("RUNNING", RUNNING),
+        ("SUCCEEDED", SUCCEEDED),
+        ("FAILED", FAILED),
+    ])
+    def test_recorded_once_fetch_recovers(
+        self, mock_delete, core_v1_api, db_session, status, k8s_status, error
+    ):
+        _insert_job(db_session, 1, status="DISPATCHED")
+        list_pods = core_v1_api.list_namespaced_pod
+        list_pods.return_value.items = [_make_pod("cjob-alice-1", None)]
+
+        # The status is updated even while the fetch keeps failing.
+        list_pods.side_effect = error
+        for _ in range(2):
+            job = self._cycle(db_session, k8s_status)
+            assert (job.status, job.node_name) == (status, None)
+
+        list_pods.side_effect = None
+        job = self._cycle(db_session, k8s_status)
+        assert (job.status, job.node_name) == (status, "node-1")
+
+        # Once recorded, the Pods are not fetched again.
+        list_pods.reset_mock()
+        self._cycle(db_session, k8s_status)
+        list_pods.assert_not_called()
+
+    def test_retry_does_not_repeat_the_transition(
+        self, mock_delete, core_v1_api, db_session
+    ):
+        """Recording node_name later adds no event, usage or timestamp change."""
+        _insert_job(db_session, 1, status="DISPATCHED")
+        list_pods = core_v1_api.list_namespaced_pod
+        list_pods.return_value.items = [_make_pod("cjob-alice-1", None)]
+
+        def snapshot(job):
+            usage = db_session.query(NamespaceDailyUsage).one()
+            events = db_session.query(JobEvent.event_type).all()
+            return (
+                job.finished_at, usage.cpu_millicores_seconds,
+                [e.event_type for e in events],
+            )
+
+        list_pods.side_effect = ApiException(status=503)
+        before = snapshot(self._cycle(db_session, self.SUCCEEDED))
+        list_pods.side_effect = None
+        job = self._cycle(db_session, self.SUCCEEDED)
+
+        assert job.node_name == "node-1"
+        assert snapshot(job) == before
+
+
 # ── Disappeared K8s Jobs (Step 8) ──
 
 
@@ -1310,10 +1385,7 @@ class TestNamespacePodNodeResolver:
         assert resolver.get(NS, "cjob-alice-2").image_pull_failures == []
         assert core_v1_api.list_namespaced_pod.call_count == 1
 
-    @pytest.mark.parametrize("error", [
-        ApiException(status=503, reason="boom"),
-        MaxRetryError(pool=None, url="/", reason=None),
-    ])
+    @pytest.mark.parametrize("error", POD_FETCH_ERRORS)
     def test_fetch_failure_is_distinguished_from_no_pods(self, core_v1_api, error):
         core_v1_api.list_namespaced_pod.side_effect = error
 
@@ -1322,6 +1394,28 @@ class TestNamespacePodNodeResolver:
         assert resolver.get(NS, "cjob-alice-1") is None
         assert resolver.resolve(NS, "cjob-alice-1") == []
         assert core_v1_api.list_namespaced_pod.call_count == 1
+
+    @pytest.mark.parametrize("error, other_namespace_fetched", [
+        (ApiException(status=403), True),
+        (CONNECTION_ERROR, False),
+    ])
+    def test_connection_error_stops_further_fetches(
+        self, core_v1_api, error, other_namespace_fetched
+    ):
+        """Only a connection error is expected to hit every namespace."""
+        list_pods = core_v1_api.list_namespaced_pod
+        resolver = NamespacePodNodeResolver()
+        resolver.get("fetched-before", "cjob-1")
+        list_pods.reset_mock()
+
+        list_pods.side_effect = error
+        assert resolver.get(NS, "cjob-1") is None
+        list_pods.side_effect = None
+
+        assert (resolver.get("bob", "cjob-1") is not None) == other_namespace_fetched
+        assert list_pods.call_count == 1 + other_namespace_fetched
+        # Results fetched before the error stay available.
+        assert resolver.get("fetched-before", "cjob-1") is not None
 
 
 # ── Prometheus metrics ──
@@ -2186,9 +2280,6 @@ class TestImagePullFailure:
         self._pods(core_v1_api, _make_pod("cjob-alice-1", "InvalidImageName"))
 
         assert self._run(db_session, image_pull_timeout_sec=0).status == "FAILED"
-
-
-CONNECTION_ERROR = MaxRetryError(pool=None, url="/", reason=None)
 
 
 @pytest.fixture

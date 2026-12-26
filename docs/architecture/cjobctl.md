@@ -137,7 +137,7 @@ password = "<password>"
 
 `DISPATCHED`・`STARTED` は NULL を含む可能性があるため、`--sort` の NULL 処理は `FINISHED` と同様（`--reverse` 未指定時は `NULLS LAST`、指定時は `NULLS FIRST`）とする。
 
-ノード名は Watcher が RUNNING 遷移時に Pod の `spec.nodeName` から取得し DB に記録する。一瞬で完了するジョブ（RUNNING を経由せず直接 SUCCEEDED/FAILED に遷移）の場合は、完了遷移時にフォールバックとして Pod から取得を試みる。QUEUED / DISPATCHED 等の未実行ジョブは `-` 表示となる。
+ノード名は Watcher が RUNNING 遷移時に Pod の `spec.nodeName` から取得し DB に記録する。一瞬で完了するジョブ（RUNNING を経由せず直接 SUCCEEDED/FAILED に遷移）の場合は、完了遷移時にフォールバックとして Pod から取得を試みる。記録できなかった場合は、K8s Job が存在する間、再取得する（[watcher.md](watcher.md) §4.3.1 参照）。QUEUED / DISPATCHED 等の未実行ジョブは `-` 表示となる。
 
 ### 5.2 リソース消費量
 

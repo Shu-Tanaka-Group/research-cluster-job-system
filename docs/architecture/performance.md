@@ -66,7 +66,7 @@ Watcher はジョブ監視に加えて以下の K8s API 呼び出しを定期実
 
 ノードリソースと nominalQuota の同期は 300 秒間隔であるため、K8s API への負荷はほぼ無視できる。ノードリソース同期に含まれる `list_pod_for_all_namespaces()` は全クラスタの Pod 一覧を取得するためレスポンスサイズは相対的に大きいが、300 秒間隔かつ DaemonSet の割当計算のみに使用されるため影響は小さい。ResourceQuota の同期は 10 秒間隔（Watcher のメインループと同サイクル）で 2 回の API 呼び出しを行うが、レスポンスサイズは小さく（数十 namespace のリスト）、ジョブ監視の `list_job_for_all_namespaces()` と比較して軽量である。
 
-上記の定期同期に加えて、Watcher はジョブ状態遷移（RUNNING 遷移時・終了遷移時・sweep の index 変化時）の契機で `list_namespaced_pod()` をオンデマンドで呼び出し、Pod の `node_name` を取得して DB に反映する。このコストは active ジョブ数と状態遷移頻度に比例するため、高頻度短時間ジョブワークロード（§2.2）では無視できず、Watcher の負荷要因の一つになる。
+上記の定期同期に加えて、Watcher はジョブ状態遷移（RUNNING 遷移時・終了遷移時・sweep の index 変化時）の契機で `list_namespaced_pod()` をオンデマンドで呼び出し、Pod の `node_name` を取得して DB に反映する。このコストは active ジョブ数と状態遷移頻度に比例するため、高頻度短時間ジョブワークロード（§2.2）では無視できず、Watcher の負荷要因の一つになる。Pod の取得に失敗するなどして `node_name` を記録できなかったジョブがある namespace では、記録できるまで毎サイクル呼び出す（[watcher.md](watcher.md) §4.3.1 参照）。この場合も 1 サイクルにつき namespace あたり最大 1 回である。
 
 イメージ pull 失敗の検知（[watcher.md](watcher.md) §3 ステップ 11）も `list_namespaced_pod()` を使用する。呼び出しは、DISPATCHED かつ Pod がまだ起動していない（`status.active > 0` かつ `status.ready == 0`）ジョブがある namespace に限り、1 サイクルにつき namespace あたり最大 1 回である。上記の `node_name` 取得とキャッシュを共有するため、同じ namespace で両方が必要になっても呼び出しは増えない。Kueue の admit 待ちのジョブは `active` が 0 なので、混雑して admit 待ちが増えても呼び出しは増えにくい。一方、admit 済みでノードの空き待ちやイメージの pull 中のジョブがある間は、毎サイクル呼び出しが発生する。最大でも 10 秒ごとにユーザー namespace 数と同数である。
 

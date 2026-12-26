@@ -327,9 +327,17 @@ When the first Pod enters RUNNING (K8s Job's `status.active >= 1` and `status.re
 
 1. **On RUNNING transition**: Fetch all Pods of the Job with `CoreV1Api().list_namespaced_pod()` and merge each Pod's `spec.nodeName` into `node_name`.
 2. **On sweep `succeeded_count` / `failed_count` change**: Fetch the Pod list, and if there are new node names, add them to `node_name`. By calling the API only when the counters change, rather than every cycle, additional load on K8s API (etcd) is minimized.
-3. **Completion fallback**: Jobs that transition directly to SUCCEEDED/FAILED without going through RUNNING attempt to retrieve node names from Pods on the completion transition if `node_name` is not already recorded (Pods remain until `ttlSecondsAfterFinished`).
+3. **When `node_name` is not recorded**: For jobs whose status, after applying this cycle's state transition, is `RUNNING` / `SUCCEEDED` / `FAILED` and whose `node_name` is NULL, fetching is attempted every cycle until it is recorded, as long as the K8s Job exists. This covers jobs that transitioned directly to SUCCEEDED/FAILED without going through RUNNING, and jobs whose Pod fetch failed in an earlier cycle (Pods of finished jobs remain until `ttlSecondsAfterFinished`).
 
-An append-only recording approach is adopted, so once recorded, node names are never removed. If a Pod starts, completes, and is deleted within a time shorter than the reconcile interval, its node name may be missed. If the Pod has already been deleted, `node_name` remains NULL.
+An append-only recording approach is adopted, so once recorded, node names are never removed. If a Pod starts, completes, and is deleted within a time shorter than the reconcile interval, its node name may be missed.
+
+**When fetching Pods fails:** The state and the sweep progress are updated without recording `node_name`. If the update waited for a successful fetch, the state would stop being updated while failures continue (such as a 403 caused by an RBAC misconfiguration), and time-limit enforcement (§3 Step 9), which targets `RUNNING`, would not work either. On the other hand, the `node_name` of `RUNNING` jobs is used by the Dispatcher to calculate per-node remaining capacity (see [dispatcher.md](dispatcher.md) §2.6), so the period in which it is NULL must be kept short. For this reason, condition 3 fetches it again from the next cycle. The API calls share the cache in §5.4, so there is at most one call per namespace per cycle regardless of the number of affected jobs.
+
+**Expected Constraints:**
+
+- Fetching again for finished jobs is limited to the time until the K8s Job is deleted by `ttlSecondsAfterFinished`. If the fetch does not succeed by then, `node_name` remains NULL
+- If only the Pods of a finished job have been deleted first, `node_name` cannot be recorded, and the fetch is repeated every cycle until the K8s Job is deleted
+- If a fetch fails after some nodes of a sweep have been recorded, it is not retried because `node_name` is not NULL. The missing node names are filled in the next time `succeeded_count` / `failed_count` changes. If the fetch fails at the last change, they remain missing
 
 ### 4.4 Resource Usage Addition
 
@@ -386,7 +394,11 @@ DB reads during the reconcile cycle suppress resident memory by the following st
 - Subsequent Jobs in the same namespace are resolved from the cache.
 - The cache is discarded at the end of the cycle.
 
-As a result, the number of API calls scales only with the number of namespaces, and at most one `V1PodList` is retained at a time. When fetching Pods fails (API errors and connection errors), reconcile continues. The failure itself is also cached, and the fetch is not retried in the same cycle. The connect timeout is 3 seconds. No read timeout is set, so that a slow list in a namespace with many Pods is not treated as a failure. `node_name` recording treats the affected Job's node name as empty. Image pull failure detection distinguishes this from "no Pod exists", and the stall guard defers the requeue (see §3 Step 10).
+As a result, the number of API calls scales only with the number of namespaces, and at most one `V1PodList` is retained at a time. When fetching Pods fails (API errors and connection errors), reconcile continues. The failure itself is also cached, and the fetch is not retried in the same cycle. The connect timeout is 3 seconds. No read timeout is set, so that a slow list in a namespace with many Pods is not treated as a failure.
+
+When a connection error occurs, Pods of namespaces not yet fetched in that cycle are not fetched either, and are treated as failed fetches. The client retries up to 3 times, so a single fetch takes about 12 seconds when the API server is unreachable, and repeating this for each namespace could exceed the liveness probe threshold. API errors (such as 403) return immediately and may be specific to one namespace, so fetching continues for the other namespaces. As a result, if fetching for a particular namespace causes a connection error every time, `node_name` recording and image pull failure detection do not progress for the namespaces after it (the same constraint as connection errors when deleting K8s Jobs, see §3 Step 9).
+
+When a fetch fails, `node_name` recording treats the affected Job's node name as empty and fetches it again from the next cycle onward (see §4.3.1). Image pull failure detection distinguishes this from "no Pod exists", and the stall guard defers the requeue (see §3 Step 10).
 
 ### 5.5 Configuration
 

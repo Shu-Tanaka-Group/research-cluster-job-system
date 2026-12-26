@@ -38,7 +38,7 @@ CREATE TABLE jobs (
     failed_indexes    TEXT,          -- Failed indexes (K8s compressed notation, e.g., "50")
     succeeded_count   INTEGER,       -- Number of succeeded tasks
     failed_count      INTEGER,       -- Number of failed tasks
-    node_name         TEXT,          -- Job execution node name (comma-separated list). Watcher cumulatively records at RUNNING transition and when sweep succeeded_count/failed_count changes. Fetched at completion transition if RUNNING is skipped. Single node name for regular jobs; all used node names for sweep jobs
+    node_name         TEXT,          -- Job execution node name (comma-separated list). Watcher cumulatively records at RUNNING transition and when sweep succeeded_count/failed_count changes. Fetched at completion transition if RUNNING is skipped. If not recorded, fetched again while the K8s Job exists. Single node name for regular jobs; all used node names for sweep jobs
     cpu_millicores    INTEGER,       -- Parsed numeric value of cpu string (millicores). "500m" → 500, "2" → 2000. Used in Dispatcher in-flight CTE
     memory_mib        INTEGER,       -- Parsed numeric value of memory string (MiB). "4Gi" → 4096, "500Mi" → 500. Used in Dispatcher in-flight CTE
     PRIMARY KEY (namespace, job_id)

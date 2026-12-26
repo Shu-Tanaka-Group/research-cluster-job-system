@@ -808,8 +808,8 @@ def _subtract_in_flight_least_loaded(
     (spread) so that candidates evaluated later see a residual that already
     accounts for in-flight jobs.
 
-    Also handles RUNNING jobs without node_name (e.g. completion fallback in
-    watcher.md §3) for consistency.
+    Also handles RUNNING jobs whose node_name the Watcher could not record yet
+    (watcher.md §4.3.1).
     """
     rows = (
         session.execute(

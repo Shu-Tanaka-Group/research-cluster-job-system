@@ -185,11 +185,14 @@ WATCHER_CASES = {
              completions=4, parallelism=1, succeeded_count=0, failed_count=0),
         [_k8s_job(active=1, ready=1, succeeded=1, completed_indexes="0")], None,
     ),
+    "step4_missing_node_name": (
+        dict(status="SUCCEEDED"), [_k8s_job(conditions=COMPLETE)], None,
+    ),
     "step8_disappeared": (
         dict(status="RUNNING", started_at=datetime.now(timezone.utc)), [], None,
     ),
     "step9_time_limit": (
-        dict(status="RUNNING", started_at=LONG_AGO),
+        dict(status="RUNNING", started_at=LONG_AGO, node_name="node-1"),
         [_k8s_job(active=1, ready=1)], None,
     ),
     "step10_stalled": (

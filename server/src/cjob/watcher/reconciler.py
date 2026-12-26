@@ -279,16 +279,17 @@ class NamespacePodNodeResolver:
     """Resolve Pod information for K8s Jobs with a per-namespace cache.
 
     reconcile_cycle may need node names (RUNNING transition, sweep count
-    changes, completion fallback) and image pull failures for many Jobs in the
-    same namespace. Rather than calling ``list_namespaced_pod()`` once per Job
-    (N+1), this class caches what it needs from all Pods in a namespace on the
-    first lookup and serves subsequent lookups from memory. See watcher.md
-    §5.4.
+    changes, jobs whose node name is missing) and image pull failures for many
+    Jobs in the same namespace. Rather than calling ``list_namespaced_pod()``
+    once per Job (N+1), this class caches what it needs from all Pods in a
+    namespace on the first lookup and serves subsequent lookups from memory.
+    See watcher.md §5.4.
     """
 
     def __init__(self) -> None:
         # namespace -> K8s Job name -> JobPods; None if the fetch failed.
         self._cache: dict[str, dict[str, JobPods] | None] = {}
+        self._connection_failed = False
 
     def get(self, namespace: str, k8s_job_name: str) -> JobPods | None:
         """Return the Job's Pod information, or None if the fetch failed."""
@@ -302,8 +303,12 @@ class NamespacePodNodeResolver:
         pods = self.get(namespace, k8s_job_name)
         return list(pods.node_names) if pods else []
 
-    @staticmethod
-    def _fetch_namespace(namespace: str) -> dict[str, JobPods] | None:
+    def _fetch_namespace(self, namespace: str) -> dict[str, JobPods] | None:
+        # Each connection failure takes several seconds, so failing once per
+        # namespace could exceed the liveness threshold (watcher.md §5.4).
+        if self._connection_failed:
+            return None
+
         core_v1 = k8s_client.CoreV1Api()
         try:
             pods = core_v1.list_namespaced_pod(
@@ -313,6 +318,7 @@ class NamespacePodNodeResolver:
             )
         except (ApiException, HTTPError) as e:
             logger.warning("Failed to fetch Pods for namespace %s: %s", namespace, e)
+            self._connection_failed = isinstance(e, HTTPError)
             return None
 
         result: dict[str, JobPods] = {}
@@ -881,9 +887,15 @@ def _run_steps(
             if new_status == "FAILED" and reason == "DeadlineExceeded":
                 values["last_error"] = "time limit exceeded"
 
+        # A failed Pod fetch does not hold back the status update, so a job that
+        # has run may lack its node name. Retry until it is recorded
+        # (watcher.md §4.3.1).
+        node_name_missing = db_job.node_name is None and (
+            (new_status or old_status) in ("RUNNING", "SUCCEEDED", "FAILED")
+        )
         if kj_name and (
             values.keys() & {"succeeded_count", "failed_count", "started_at"}
-            or (finished and db_job.node_name is None)
+            or node_name_missing
         ):
             node_name = _merge_node_names(
                 db_job.node_name, pod_resolver.resolve(ns, kj_name)
