@@ -22,9 +22,13 @@
 
 ### Python (server)
 
-- 通常実行: `cd server && uv run --extra test --extra api --with httpx python -m pytest tests/ -v`
-- 統合テスト込み（Docker 必須）: `cd server && uv run --extra integration --extra api --with httpx python -m pytest -v`
-- `--extra test`（pytest）/ `--extra api`（fastapi）/ `--with httpx`（Starlette TestClient）はいずれも省略不可
+- 標準（ユニットテスト + 統合テスト）: `uv run --directory server --extra integration --extra api --with httpx python -m pytest --require-docker`
+  - リポジトリのルートで実行する。変更が DB に関係するかどうかにかかわらず、着手前と完了後の両方でこのコマンドを使う
+  - `Operation not permitted` で失敗した場合は、Docker の停止ではなくサンドボックスによる拒否である。同じコマンドをサンドボックス外で実行する許可をユーザーに求める
+  - それ以外の理由で Docker に接続できない場合は、Docker の起動をユーザーに依頼する
+- 代替（ユニットテストのみ）: `uv run --directory server --extra test --extra api --with httpx python -m pytest -m "not integration"`
+  - Docker を起動できない、またはサンドボックス外での実行が許可されなかった場合に限る。統合テストが未実施であることを、完了報告と PR の Test plan に明記する
+- `--extra integration`（pytest / testcontainers）/ `--extra api`（fastapi）/ `--with httpx`（Starlette TestClient）はいずれも省略不可
 - `uv run pytest` ではなくエントリポイント問題を避けるため `uv run python -m pytest` を使う
 
 ### Rust (cli)

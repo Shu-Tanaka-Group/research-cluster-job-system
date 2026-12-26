@@ -6,16 +6,26 @@
 
 ### Python (Server)
 
+Run the following from the repository root. It covers both the unit tests and the integration tests (§2), and is the standard way to run the tests.
+
 ```bash
-cd server
-uv run --extra test --extra api --with httpx python -m pytest tests/ -v
+uv run --directory server --extra integration --extra api --with httpx python -m pytest --require-docker
+```
+
+With `--require-docker`, the integration tests fail instead of being skipped when Docker cannot be reached.
+
+Only in environments where Docker is not running, run just the unit tests instead. In this case, treat the integration tests as not run.
+
+```bash
+uv run --directory server --extra test --extra api --with httpx python -m pytest -m "not integration"
 ```
 
 On the first run, `uv` automatically creates a virtual environment and installs dependencies. Running the tests requires the following in addition to the base dependencies.
 
 | Dependency | How to specify | Why it is needed |
 |---|---|---|
-| `pytest` | `--extra test` | Test runner |
+| `pytest` | `--extra integration` or `--extra test` | Test runner |
+| `testcontainers` | `--extra integration` | Starts the PostgreSQL container for the integration tests |
 | `fastapi` | `--extra api` | Some tests use FastAPI's HTTPException |
 | `httpx` | `--with httpx` | Required by Starlette's `TestClient`, which `tests/test_cli_endpoints.py` uses. It is not included in any `pyproject.toml` extra |
 
@@ -39,25 +49,35 @@ No additional dependency installation is required.
 ### Prerequisites
 
 - A Docker-compatible runtime (Docker Desktop / Colima) must be running
-- When using Colima, the following environment variables are required:
+- When using the default profile of Colima, no environment variables need to be set. If `DOCKER_HOST` is not set and `/var/run/docker.sock` does not exist, `tests/conftest.py` looks for the socket in the following order and uses the first one found
+  1. `$COLIMA_HOME/default/docker.sock`
+  2. `$XDG_CONFIG_HOME/colima/default/docker.sock`
+  3. `~/.config/colima/default/docker.sock`
+  4. `~/.colima/default/docker.sock`
+- If the socket is in any other location, specify it with environment variables
   ```bash
-  export DOCKER_HOST=unix://$HOME/.config/colima/default/docker.sock
+  export DOCKER_HOST=unix:///path/to/docker.sock
   export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
   ```
 
 ### How to Run
 
+To run them together with the unit tests, use the standard command in §1. To run only the integration tests, add `-m integration`.
+
 ```bash
-cd server
-
-# Integration tests only
-uv run --extra integration --extra api --with httpx python -m pytest -m integration -v
-
-# Unit tests + integration tests
-uv run --extra integration --extra api --with httpx python -m pytest -v
+uv run --directory server --extra integration --extra api --with httpx python -m pytest --require-docker -m integration
 ```
 
-Integration tests are automatically skipped in environments where Docker is not available.
+### Behavior When Docker Cannot Be Reached
+
+| Situation | With `--require-docker` | Without `--require-docker` |
+|---|---|---|
+| Docker cannot be reached, or `testcontainers` is missing | Fail | Skip (exit code is 0) |
+| Docker was reached, but starting the container or creating the tables failed | Fail | Fail |
+
+A skip without `--require-docker` is hard to tell apart from a success, so always add the option when checking for regressions.
+
+If the error message is `Operation not permitted`, Docker is not stopped; the execution environment, such as a sandbox, is denying the connection to the socket.
 
 ### How It Works
 
