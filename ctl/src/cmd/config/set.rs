@@ -69,8 +69,6 @@ const CONFIG_KEYS: &[ConfigKeyMeta] = &[
     // Paths
     ConfigKeyMeta { key: "WORKSPACE_MOUNT_PATH", value_type: ValueType::String, components: &["dispatcher"], updatable: true },
     ConfigKeyMeta { key: "LOG_BASE_DIR", value_type: ValueType::String, components: &["submit-api"], updatable: true },
-    // Logging
-    ConfigKeyMeta { key: "LOG_LEVEL", value_type: ValueType::String, components: &["dispatcher", "watcher", "submit-api"], updatable: true },
 ];
 
 fn find_key(name: &str) -> Option<&'static ConfigKeyMeta> {
@@ -667,10 +665,6 @@ mod tests {
     fn restart_targets_actually_receive_the_key() {
         // Restarting a component has no effect unless its Deployment injects the key
         for meta in CONFIG_KEYS {
-            // LOG_LEVEL is not injected anywhere; its removal is tracked in issue #219
-            if meta.key == "LOG_LEVEL" {
-                continue;
-            }
             for component in meta.components {
                 let manifest = read_base(&format!("{}/deployment.yaml", component));
                 let injected = manifest

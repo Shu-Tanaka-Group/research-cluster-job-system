@@ -519,7 +519,6 @@ After update, the restart commands for the affected components are displayed. Th
 | `JOB_NODE_TAINT` | string | dispatcher |
 | `WATCHER_METRICS_PORT` | int | watcher |
 | `DISPATCHER_METRICS_PORT` | int | dispatcher |
-| `LOG_LEVEL` | string | dispatcher, watcher, submit-api |
 
 **Non-updatable keys:**
 

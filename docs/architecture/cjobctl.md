@@ -517,7 +517,6 @@ Warning: 'DEFAULT_FLAVOR' is not set in the ConfigMap; skipping the consistency 
 | `JOB_NODE_TAINT` | string | dispatcher |
 | `WATCHER_METRICS_PORT` | int | watcher |
 | `DISPATCHER_METRICS_PORT` | int | dispatcher |
-| `LOG_LEVEL` | string | dispatcher, watcher, submit-api |
 
 **更新不可キー:**
 
