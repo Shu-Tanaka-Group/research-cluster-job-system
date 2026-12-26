@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from kubernetes.client import (
+    CoreV1Api,
     V1ContainerState,
     V1ContainerStateWaiting,
     V1ContainerStatus,
@@ -1311,6 +1312,30 @@ class TestLightK8sJobFromV1Job:
             status=V1JobStatus(),
         )
         assert LightK8sJob.from_v1job(v1) is None
+
+
+class TestRequestTimeoutWithRealClient:
+    """The other tests mock the API classes, which hides a client version that
+    rejects API_REQUEST_TIMEOUT."""
+
+    @pytest.fixture
+    def http_request(self, monkeypatch):
+        monkeypatch.setattr("cjob.watcher.reconciler.k8s_client.CoreV1Api", CoreV1Api)
+        with patch("urllib3.PoolManager.request", side_effect=CONNECTION_ERROR) as mock:
+            yield mock
+
+    def _assert_connect_timeout_only(self, http_request):
+        timeout = http_request.call_args.kwargs["timeout"]
+        assert (timeout.connect_timeout, timeout.read_timeout) == (3, None)
+
+    def test_delete_job(self, http_request):
+        with pytest.raises(MaxRetryError):
+            _delete_k8s_job(NS, "cjob-alice-1")
+        self._assert_connect_timeout_only(http_request)
+
+    def test_list_pods(self, http_request):
+        assert NamespacePodNodeResolver().get(NS, "cjob-alice-1") is None
+        self._assert_connect_timeout_only(http_request)
 
 
 class TestNamespacePodNodeResolver:

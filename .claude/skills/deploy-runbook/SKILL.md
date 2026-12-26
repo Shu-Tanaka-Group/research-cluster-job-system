@@ -67,6 +67,8 @@ git rev-list --count <T1>..HEAD   # 0 なら HEAD == T1（ケース 2）
 | `server/src/cjob/dispatcher/` | dispatcher のイメージ build & push、再起動 | Step 2, 4 |
 | `server/src/cjob/watcher/` | watcher のイメージ build & push、再起動 | Step 2, 4 |
 | `server/src/cjob/*.py`（`config.py` / `models.py` / `metrics.py` / `db.py` / `resource_utils.py` 等の共有モジュール） | 3 コンポーネントすべての build & push、再起動 | Step 2, 4 |
+| `server/uv.lock`、`server/pyproject.toml` | 依存パッケージの変更 → 3 コンポーネントすべての build & push、再起動。リリースのたびに変わる cjob 自身の `version` だけの差分なら不要 | Step 2, 4 |
+| `server/Dockerfile.{api,dispatcher,watcher}` | 対応するコンポーネント（`api` は submit-api）のイメージ build & push、再起動 | Step 2, 4 |
 | `ctl/src/` | cjobctl のビルド | Step 3.1 |
 | `cli/src/` | cjob CLI のビルド **と配布**（`cjobctl cli deploy`） | Step 3.2, 6 |
 | `k8s/base/configmap-postgres-schema.yaml`、`ctl/src/cmd/db_migrate.rs`、`server/src/cjob/models.py` のスキーマ変更 | DB スキーマ更新（`cjobctl db migrate`）。cjobctl のビルドが前提になる | Step 3.1, 5 |
@@ -83,7 +85,7 @@ git rev-list --count <T1>..HEAD   # 0 なら HEAD == T1（ケース 2）
 
 Kyverno ポリシーは Kustomize 管理外のため、変更があれば個別適用が必要になる。
 
-**表に該当しない変更パスの扱い:** `server/src/`・`cli/`・`ctl/`・`k8s/` 配下で表のどの行にも当てはまらない変更があれば、表の穴とみなして diff の内容を読み、運用影響の有無を判断する。判断した結果は報告に含める（表を後から拡充するため）。テストコード（`server/tests/`・`*/src/**/tests`）と設計書（`docs/`・`docs_en/`）のみの変更は運用作業を伴わない。
+**表に該当しない変更パスの扱い:** `server/`・`cli/`・`ctl/`・`k8s/` 配下で表のどの行にも当てはまらない変更があれば、表の穴とみなして diff の内容を読み、運用影響の有無を判断する。判断した結果は報告に含める（表を後から拡充するため）。テストコード（`server/tests/`・`*/src/**/tests`）と設計書（`docs/`・`docs_en/`）のみの変更は運用作業を伴わない。
 
 導出結果は「作業」「根拠となる変更パス」「標準手順の該当 Step」の 3 列で内部的に保持する。
 

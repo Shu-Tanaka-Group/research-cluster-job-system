@@ -45,6 +45,28 @@ docker build -t your-registry/cjob-dispatcher:${VERSION} -f server/Dockerfile.di
 docker build -t your-registry/cjob-watcher:${VERSION} -f server/Dockerfile.watcher server/
 ```
 
+### Dependency Versions
+
+The images install the dependency versions recorded in `server/uv.lock`. The tests use the same `uv.lock`, so the versions that were tested are the versions in the images. The specifiers in `pyproject.toml` express the allowed range and are not used to pick the latest versions at build time.
+
+If `uv.lock` does not match `pyproject.toml`, the build fails. When changing the dependencies or `version` in `pyproject.toml`, update `uv.lock` and commit it together.
+
+```bash
+uv lock --directory server
+```
+
+Dependencies are not updated automatically. To take in security fixes and the like, update them as follows, and run the tests in [testing.md](testing.md) before committing.
+
+```bash
+# All packages
+uv lock --directory server --upgrade
+
+# A specific package
+uv lock --directory server --upgrade-package <package>
+```
+
+The version of uv used for the installation is pinned in each Dockerfile.
+
 ## Pushing to Registry
 
 ```bash
