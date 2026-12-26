@@ -473,9 +473,18 @@ $ cjobctl config set RESOURCE_FLAVORS --from-file flavors.json
 Warning: 'DEFAULT_FLAVOR' is not set in the ConfigMap; skipping the consistency check.
 ```
 
-**Consistency between `USAGE_RETENTION_DAYS` and `FAIR_SHARE_WINDOW_DAYS`:**
+**Verification of `USAGE_RETENTION_DAYS` and `FAIR_SHARE_WINDOW_DAYS`:**
 
-[resources.md](resources.md) §2 requires `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS`. This constraint is verified against the post-update combination in **both** `config set USAGE_RETENTION_DAYS` and `config set FAIR_SHARE_WINDOW_DAYS`, and an update that results in `USAGE_RETENTION_DAYS < FAIR_SHARE_WINDOW_DAYS` is rejected.
+[resources.md](resources.md) §2 requires that both keys are 1 or higher and that `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS`.
+
+An update that sets a value below 1 is rejected regardless of the state of the counterpart key (including not set and not parseable).
+
+```bash
+$ cjobctl config set USAGE_RETENTION_DAYS 0
+Error: 'USAGE_RETENTION_DAYS' must be 1 or more, got 0
+```
+
+The ordering constraint is verified against the post-update combination in **both** `config set USAGE_RETENTION_DAYS` and `config set FAIR_SHARE_WINDOW_DAYS`, and an update that results in `USAGE_RETENTION_DAYS < FAIR_SHARE_WINDOW_DAYS` is rejected.
 
 The handling depends on the state of the counterpart key:
 
@@ -484,12 +493,18 @@ The handling depends on the state of the counterpart key:
 
 When changing both values, change `USAGE_RETENTION_DAYS` first to extend the period, and `FAIR_SHARE_WINDOW_DAYS` first to shorten it. The error message indicates the range of accepted values and which key to change first. Even when the ConfigMap already violates the constraint, an update to a value within the indicated range is accepted.
 
+When the current value of `USAGE_RETENTION_DAYS` is 0 or less, no value is accepted for `FAIR_SHARE_WINDOW_DAYS`. In this case, the error message does not indicate a range and only tells you to raise `USAGE_RETENTION_DAYS` first.
+
 ```bash
 $ cjobctl config set FAIR_SHARE_WINDOW_DAYS 30
 Error: 'FAIR_SHARE_WINDOW_DAYS' value 30 exceeds 'USAGE_RETENTION_DAYS' (current: 7); use 7 or less, or raise 'USAGE_RETENTION_DAYS' first
 
 $ cjobctl config set USAGE_RETENTION_DAYS 3
 Error: 'USAGE_RETENTION_DAYS' value 3 is less than 'FAIR_SHARE_WINDOW_DAYS' (not set, default: 7); use 7 or more, or lower 'FAIR_SHARE_WINDOW_DAYS' first
+
+# When USAGE_RETENTION_DAYS is already 0
+$ cjobctl config set FAIR_SHARE_WINDOW_DAYS 7
+Error: 'FAIR_SHARE_WINDOW_DAYS' value 7 exceeds 'USAGE_RETENTION_DAYS' (current: 0); raise 'USAGE_RETENTION_DAYS' first
 ```
 
 **Exclusivity of `value` and `--from-file`:**

@@ -218,7 +218,7 @@ Old days outside the window naturally fall out of the aggregation. Each day, the
 
 Immediately before the Dispatcher executes `fetch_dispatchable_jobs()`, it deletes old rows outside the retention period. The retention period is controlled by `USAGE_RETENTION_DAYS` (default 7). It is configured with a separate key from the DRF calculation window (`FAIR_SHARE_WINDOW_DAYS`), allowing longer retention of consumption data for future use cases beyond DRF (e.g., usage statistics).
 
-`USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` is required (equality is allowed). If this is violated, data within the DRF window is deleted first and the scores are underestimated (see [resources.md](resources.md) §2).
+`USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` is required (equality is allowed). If this is violated, data within the DRF window is deleted first and the scores are underestimated. In addition, both keys must be 1 or higher (see [resources.md](resources.md) §2).
 
 ```sql
 DELETE FROM namespace_daily_usage

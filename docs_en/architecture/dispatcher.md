@@ -35,7 +35,7 @@ This approach ensures that resource consumption in smaller flavors is not dilute
 
 The per-flavor capacity used for DRF normalization is the smaller of the allocatable total from the `node_resources` table ([database.md](database.md) §6) and the nominalQuota from the `flavor_quotas` table ([database.md](database.md) §7) (weight is not applied here; weight is applied after the dominant share calculation). Because the Watcher periodically synchronizes node `allocatable` and ClusterQueue nominalQuota, node additions/removals and quota changes are automatically reflected. If the `flavor_quotas` table is empty (Watcher not yet synchronized), the allocatable total from `node_resources` is used as-is (treated as weight 1.0). If the `node_resources` table is also empty, DRF sorting is disabled and falls back to ordering by namespace name.
 
-**Retention of consumption data:** Deletion of old rows from `namespace_daily_usage` is controlled by `USAGE_RETENTION_DAYS` (default 7). This is configured with a separate key from the DRF calculation window (`FAIR_SHARE_WINDOW_DAYS`), allowing longer retention of consumption data for future use cases beyond DRF. However, `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` is required (see [resources.md](resources.md) §2).
+**Retention of consumption data:** Deletion of old rows from `namespace_daily_usage` is controlled by `USAGE_RETENTION_DAYS` (default 7). This is configured with a separate key from the DRF calculation window (`FAIR_SHARE_WINDOW_DAYS`), allowing longer retention of consumption data for future use cases beyond DRF. However, both keys must be 1 or higher, and `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` is required (see [resources.md](resources.md) §2).
 
 ### 1.2 DB Scan Query Policy
 

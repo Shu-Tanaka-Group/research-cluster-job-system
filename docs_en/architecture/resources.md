@@ -116,12 +116,17 @@ See [dispatcher.md](dispatcher.md) §2.6 for details on the per-node bin-packing
 
 | Setting | Location | Value | Manager | Scope | Description |
 |---|---|---|---|---|---|
-| `FAIR_SHARE_WINDOW_DAYS` | ConfigMap | 7 | Dispatcher / Submit API | Global | Number of days for the sliding window used to aggregate consumption in DRF. Dispatcher calculates the dominant share by summing the per-day consumption over the last N days. Submit API uses it as the number of days returned by `GET /v1/usage` (`cjob usage`). |
-| `USAGE_RETENTION_DAYS` | ConfigMap | 7 | Dispatcher | Global | Retention period (in days) for `namespace_daily_usage`. Can be set to a longer period than `FAIR_SHARE_WINDOW_DAYS` when consumption data is referenced for purposes other than DRF. Set to `FAIR_SHARE_WINDOW_DAYS` or higher (see the constraint below). |
+| `FAIR_SHARE_WINDOW_DAYS` | ConfigMap | 7 | Dispatcher / Submit API | Global | Number of days for the sliding window used to aggregate consumption in DRF. Dispatcher calculates the dominant share by summing the per-day consumption over the last N days. Submit API uses it as the number of days returned by `GET /v1/usage` (`cjob usage`). Set to 1 or higher (see the constraints below). |
+| `USAGE_RETENTION_DAYS` | ConfigMap | 7 | Dispatcher | Global | Retention period (in days) for `namespace_daily_usage`. Can be set to a longer period than `FAIR_SHARE_WINDOW_DAYS` when consumption data is referenced for purposes other than DRF. Set to a value that is both `FAIR_SHARE_WINDOW_DAYS` or higher and 1 or higher (see the constraints below). |
 
-**Constraint:** `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` is required (equality is allowed). If this is violated, data within the DRF window is deleted before it is aggregated. As a result, the DRF scores and the values aggregated by `cjob usage` / `cjobctl usage list` are underestimated without any warning.
+**Constraints:** The following two conditions must be satisfied. No warning is issued when they are violated.
 
-This constraint is verified by `cjobctl config set` (see [cjobctl.md](cjobctl.md) §5.5). It is not verified at server startup, so note that a violation is not detected if the ConfigMap is changed directly with `kubectl` instead of going through `cjobctl`.
+- **`USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` (equality is allowed)**: If this is violated, data within the DRF window is deleted before it is aggregated. As a result, the DRF scores and the values aggregated by `cjob usage` / `cjobctl usage list` are underestimated
+- **Both keys are 1 or higher**: Values of 0 or less have no valid use. Violating this results in the following behavior
+  - `USAGE_RETENTION_DAYS` is 0 or less: Consumption, including that of the current day, is deleted every time the Dispatcher fetches dispatch candidates. Deleted consumption cannot be restored
+  - `FAIR_SHARE_WINDOW_DAYS` is 0 or less: Even the current day is excluded from aggregation. Past consumption is not reflected in the DRF scores, and the window aggregates of `cjob usage` and `cjobctl usage list` are also empty
+
+These constraints are verified by `cjobctl config set` (see [cjobctl.md](cjobctl.md) §5.5). They are not verified at server startup, so note that a violation is not detected if the ConfigMap is changed directly with `kubectl` instead of going through `cjobctl`.
 
 The cluster-wide resource capacity used for DRF normalization is dynamically obtained via `SUM()` from the `node_resources` table ([database.md](database.md) §6). The former `CLUSTER_TOTAL_CPU_MILLICORES` / `CLUSTER_TOTAL_MEMORY_MIB` / `CLUSTER_TOTAL_GPUS` settings are deprecated. The CPU and memory in `node_resources` are the effective allocatable values with DaemonSet Pod requests subtracted (see [watcher.md](watcher.md) §1.1).
 
