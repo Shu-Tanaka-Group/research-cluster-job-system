@@ -6,7 +6,11 @@ import time
 from kubernetes import config as k8s_config
 from prometheus_client import start_http_server
 
-from cjob.config import get_settings
+from cjob.config import (
+    DISPATCHER_CONFIG_KEYS,
+    get_settings,
+    warn_missing_config_keys,
+)
 from cjob.db import create_session
 from cjob.models import Job
 
@@ -62,8 +66,11 @@ def dispatch_one(session, job, settings):
         session.commit()
     except QuotaExceededError as e:
         session.rollback()
+        # Twice the sync interval: the race can occur at any point after the
+        # last sync, so a single interval may end before the next one completes
+        # (dispatcher.md §2.5).
         defer_to_queue(
-            session, ns, jid, settings.RESOURCE_QUOTA_SYNC_INTERVAL_SEC
+            session, ns, jid, settings.RESOURCE_QUOTA_SYNC_INTERVAL_SEC * 2
         )
         session.commit()
         logger.info(
@@ -103,6 +110,7 @@ def run():
     )
 
     logger.info("Dispatcher starting")
+    warn_missing_config_keys(settings, DISPATCHER_CONFIG_KEYS)
     k8s_config.load_incluster_config()
 
     start_http_server(settings.DISPATCHER_METRICS_PORT)

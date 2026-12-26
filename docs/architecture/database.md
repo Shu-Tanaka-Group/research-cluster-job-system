@@ -57,7 +57,7 @@ CREATE INDEX idx_jobs_namespace_status ON jobs (namespace, status);
 | 経路 | 設定者 | 間隔 | `retry_count` | `unschedulable_count` |
 |---|---|---|---|---|
 | K8s API 一時障害の再試行（`RETRY`） | Dispatcher | `DISPATCH_RETRY_INTERVAL_SEC` | +1 | 変化なし |
-| ResourceQuota race の差し戻し（`DEFERRED`） | Dispatcher | `RESOURCE_QUOTA_SYNC_INTERVAL_SEC` | 変化なし | 変化なし |
+| ResourceQuota race の差し戻し（`DEFERRED`） | Dispatcher | `RESOURCE_QUOTA_SYNC_INTERVAL_SEC × 2`（根拠は [dispatcher.md](dispatcher.md) §2.5 参照） | 変化なし | 変化なし |
 | DISPATCHED 滞留ガードの差し戻し（`UNSCHEDULABLE`） | Watcher | `min(WATCHER_DISPATCH_TIMEOUT_SEC × 2^(n-1), WATCHER_DISPATCH_BACKOFF_MAX_SEC)` | 変化なし | +1 |
 
 `unschedulable_count` は DISPATCHED 滞留ガード（[watcher.md](watcher.md) §3 ステップ 10 参照）がジョブを `QUEUED` に差し戻した累積回数である。用途は 2 つある。

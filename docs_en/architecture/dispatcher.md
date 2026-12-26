@@ -219,6 +219,7 @@ Handling differs per failure scenario.
 | Scenario | Action | Retry Interval | Limit |
 |---|---|---|---|
 | Temporary K8s API failure | Set `retry_after` and revert to `QUEUED` | After `DISPATCH_RETRY_INTERVAL_SEC` seconds | `DISPATCH_MAX_RETRIES` times |
+| ResourceQuota race (`DEFERRED`, see §2.5) | Set `retry_after` and requeue to `QUEUED` (`retry_count` is not incremented) | After `RESOURCE_QUOTA_SYNC_INTERVAL_SEC × 2` seconds | None (until ResourceQuota capacity recovers) |
 | Insufficient dispatch budget | Re-evaluated in the next scan (naturally retried) | Every `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` seconds | None (until budget recovers) |
 | Validation error | Immediately FAILED | None | None |
 | Permanent K8s error | Immediately FAILED | None | None |
@@ -555,7 +556,7 @@ candidates = filter_by_resource_quota(session, candidates)  # added
 1. When `create_k8s_job` receives a 403, it inspects the K8s API response body (JSON) for a `message` field containing `exceeded quota`. If found, it raises the dedicated `QuotaExceededError`.
 2. `dispatch_one` catches `QuotaExceededError` and reverts the job status from `DISPATCHING` back to `QUEUED` via the `defer_to_queue` helper.
 3. **`retry_count` is intentionally not incremented.** A ResourceQuota race is not the job's fault — it is a consequence of the pre-check cache lag — and should not consume the retry budget (`DISPATCH_MAX_RETRIES`).
-4. `retry_after = NOW() + RESOURCE_QUOTA_SYNC_INTERVAL_SEC` is set so the dispatcher waits until the next Watcher sync has had a chance to refresh the cache, preventing the same job from hitting the race again in the very next cycle.
+4. `retry_after = NOW() + RESOURCE_QUOTA_SYNC_INTERVAL_SEC × 2` is set so the dispatcher waits until the next Watcher sync has refreshed the cache, preventing the same job from hitting the race again in the very next cycle. The interval is doubled because the race can occur at any point after the previous sync, so with a single interval the wait may end before the next sync completes. This follows the same reasoning as requiring `WATCHER_DISPATCH_GRACE_SEC` to be at least twice the cycle interval ([watcher.md](watcher.md) §3): race protection is uniformly set to twice the period. Because the Watcher's sync period is never shorter than its main loop interval, this margin holds only if `RESOURCE_QUOTA_SYNC_INTERVAL_SEC` is set to at least `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` (both default to 10 seconds).
 5. A `job_events` row with `event_type='DEFERRED'` is recorded for observability.
 
 Other 403s (RBAC denial, PodSecurityPolicy, etc. — true permanent errors) still raise `PermanentK8sError` and transition the job to FAILED. The distinction is made by checking whether the body `message` contains `exceeded quota`.

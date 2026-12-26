@@ -503,7 +503,7 @@ Warning: 'DEFAULT_FLAVOR' is not set in the ConfigMap; skipping the consistency 
 | `WATCHER_DISPATCH_BACKOFF_MAX_SEC` | int | watcher |
 | `CLUSTER_QUEUE_NAME` | string | watcher |
 | `RESOURCE_QUOTA_NAME` | string | watcher |
-| `RESOURCE_QUOTA_SYNC_INTERVAL_SEC` | int | watcher |
+| `RESOURCE_QUOTA_SYNC_INTERVAL_SEC` | int | watcher, dispatcher |
 | `USER_NAMESPACE_LABEL` | string | watcher |
 | `MAX_QUEUED_JOBS_PER_NAMESPACE` | int | submit-api |
 | `MAX_SWEEP_COMPLETIONS` | int | submit-api |

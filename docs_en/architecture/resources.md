@@ -108,7 +108,7 @@ See [dispatcher.md](dispatcher.md) §2.6 for details on the per-node bin-packing
 
 | Setting | Location | Value | Manager | Scope | Description |
 |---|---|---|---|---|---|
-| `FAIR_SHARE_WINDOW_DAYS` | ConfigMap | 7 | Dispatcher | Global | Number of days for the sliding window used to aggregate consumption in DRF. Dominant share is calculated by summing the per-day consumption over the last N days. |
+| `FAIR_SHARE_WINDOW_DAYS` | ConfigMap | 7 | Dispatcher / Submit API | Global | Number of days for the sliding window used to aggregate consumption in DRF. Dispatcher calculates the dominant share by summing the per-day consumption over the last N days. Submit API uses it as the number of days returned by `GET /v1/usage` (`cjob usage`). |
 | `USAGE_RETENTION_DAYS` | ConfigMap | 7 | Dispatcher | Global | Retention period (in days) for `namespace_daily_usage`. Independent of `FAIR_SHARE_WINDOW_DAYS`; can be set to a longer period when consumption data is referenced for purposes other than DRF. |
 
 The cluster-wide resource capacity used for DRF normalization is dynamically obtained via `SUM()` from the `node_resources` table ([database.md](database.md) §6). The former `CLUSTER_TOTAL_CPU_MILLICORES` / `CLUSTER_TOTAL_MEMORY_MIB` / `CLUSTER_TOTAL_GPUS` settings are deprecated. The CPU and memory in `node_resources` are the effective allocatable values with DaemonSet Pod requests subtracted (see [watcher.md](watcher.md) §1.1).
@@ -124,7 +124,7 @@ For details on per-day resource consumption, see [database.md](database.md) §5;
 | `NODE_RESOURCE_SYNC_INTERVAL_SEC` | ConfigMap | 300 (5 min) | Watcher | Global | Node resource synchronization interval (in seconds). Executed once every N cycles of the Watcher's main loop. |
 | `CLUSTER_QUEUE_NAME` | ConfigMap | `cjob-cluster-queue` | Watcher / cjobctl | Global | Name of the ClusterQueue. Used by Watcher during nominalQuota synchronization and by cjobctl in the `cluster` subcommands (`show-quota` / `set-quota` / `flavor-usage`). ClusterQueue is cluster-scoped and cannot be separated by namespace, so deployments that place several CJob instances on one cluster distinguish them here. |
 | `RESOURCE_QUOTA_NAME` | ConfigMap | `computing-quota` | Watcher | Global | Name of the ResourceQuota object read from user namespaces. Used by Watcher during ResourceQuota synchronization. |
-| `RESOURCE_QUOTA_SYNC_INTERVAL_SEC` | ConfigMap | 10 | Watcher | Global | ResourceQuota synchronization interval (in seconds). Executed once every N cycles of the Watcher's main loop. Operates on an interval independent of `NODE_RESOURCE_SYNC_INTERVAL_SEC`. |
+| `RESOURCE_QUOTA_SYNC_INTERVAL_SEC` | ConfigMap | 10 | Watcher / Dispatcher | Global | ResourceQuota synchronization interval (in seconds). Executed once every N cycles of the Watcher's main loop. Operates on an interval independent of `NODE_RESOURCE_SYNC_INTERVAL_SEC`. Dispatcher sets `retry_after` of jobs requeued on a ResourceQuota race (`DEFERRED`) to twice this value (see [dispatcher.md](dispatcher.md) §2.5). Set it to at least `DISPATCH_BUDGET_CHECK_INTERVAL_SEC`. |
 | `USER_NAMESPACE_LABEL` | ConfigMap | `cjob.io/user-namespace=true` | Watcher | Global | Label selector for identifying user namespaces. Used by Watcher to retrieve the list of user namespaces during ResourceQuota synchronization. |
 
 #### Example `RESOURCE_FLAVORS` Configuration

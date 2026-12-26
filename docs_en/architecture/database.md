@@ -59,7 +59,7 @@ CREATE INDEX idx_jobs_namespace_status ON jobs (namespace, status);
 | Path | Set by | Interval | `retry_count` | `unschedulable_count` |
 |---|---|---|---|---|
 | Retry after a transient K8s API error (`RETRY`) | Dispatcher | `DISPATCH_RETRY_INTERVAL_SEC` | +1 | unchanged |
-| Rollback on a ResourceQuota race (`DEFERRED`) | Dispatcher | `RESOURCE_QUOTA_SYNC_INTERVAL_SEC` | unchanged | unchanged |
+| Rollback on a ResourceQuota race (`DEFERRED`) | Dispatcher | `RESOURCE_QUOTA_SYNC_INTERVAL_SEC × 2` (see [dispatcher.md](dispatcher.md) §2.5 for the rationale) | unchanged | unchanged |
 | Requeue by the DISPATCHED stall guard (`UNSCHEDULABLE`) | Watcher | `min(WATCHER_DISPATCH_TIMEOUT_SEC × 2^(n-1), WATCHER_DISPATCH_BACKOFF_MAX_SEC)` | unchanged | +1 |
 
 `unschedulable_count` is the cumulative number of times the DISPATCHED stall guard (see [watcher.md](watcher.md) §3 Step 10) has requeued the job to `QUEUED`. It serves two purposes.

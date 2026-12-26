@@ -19,3 +19,40 @@
    ```bash
    cjobctl jobs list
    ```
+
+## ConfigMap のキー欠落を起動ログで確認する
+
+> 関連: issue #228
+
+Submit API / Dispatcher / Watcher の Deployment は、`RESOURCE_FLAVORS` を除く全ての ConfigMap キーを `optional: true` で参照するようになった。`cjob-config` にキーが無い場合、Pod は起動に失敗せず、コード既定値で動作して WARNING を出力する（[deployment.md](../deployment.md) §6.2 参照）。
+
+変更は 3 コンポーネントの Deployment とイメージの両方に含まれるため、[標準移行手順](../migration.md) Step 4 のとおり `?ref=` と `newTag` を揃えて再適用すること。適用後、警告が出ていないことを確認する。
+
+```bash
+for c in submit-api dispatcher watcher; do
+  kubectl logs -n cjob-system -l app=$c --tail=-1 | grep "Config keys not set in ConfigMap"
+done
+```
+
+警告が出た場合は、表示されたキーを overlay の `cjob-config` に追記するか、コード既定値のままでよいかを判断する。
+
+`RESOURCE_FLAVORS` は従来どおり必須であり、欠けていると Pod は起動しない。
+
+## 既定値から変更済みの設定値が新たに反映される
+
+> 関連: issue #218
+
+次の 2 キーは、`cjob-config` の値を変更しても一部のコンポーネントに反映されていなかった（env に注入されておらず、常にコード既定値で動作していた）。本バージョンから反映される。
+
+| キー | 新たに反映されるコンポーネント | 影響 |
+|---|---|---|
+| `RESOURCE_QUOTA_SYNC_INTERVAL_SEC`（既定 10） | Dispatcher | ResourceQuota race で差し戻されたジョブの再 dispatch までの待機時間 |
+| `FAIR_SHARE_WINDOW_DAYS`（既定 7） | Submit API | `cjob usage` が表示する日数 |
+
+いずれも既定値のまま運用している場合、作業は不要である。変更している場合は、適用後にその値で動作が変わるため、意図した値であるかを Step 4 の適用前に確認する。
+
+```bash
+cjobctl config show | grep -E 'RESOURCE_QUOTA_SYNC_INTERVAL_SEC|FAIR_SHARE_WINDOW_DAYS'
+```
+
+Dispatcher と Submit API の再起動は、Step 4 の適用時に Deployment の変更に伴って自動的に行われる。

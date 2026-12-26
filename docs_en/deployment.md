@@ -166,12 +166,32 @@ env:
       configMapKeyRef:
         name: cjob-config
         key: POSTGRES_HOST
+        optional: true
   - name: POSTGRES_PASSWORD
     valueFrom:
       secretKeyRef:
         name: postgres-secret
         key: POSTGRES_PASSWORD
 ```
+
+**Policy for `optional`:**
+
+| Reference | `optional: true` | Behavior when the key is missing |
+|---|---|---|
+| `configMapKeyRef` (other than `RESOURCE_FLAVORS`) | Set | Runs with the code default (`Settings` in `server/src/cjob/config.py`) and logs a WARNING at startup |
+| `configMapKeyRef` for `RESOURCE_FLAVORS` | Not set | The Pod does not start, with `CreateContainerConfigError` |
+| `secretKeyRef` (`postgres-secret`) | Not set | Same as above. The code default of `POSTGRES_PASSWORD` is an empty string, and the DB cannot be reached with it |
+
+Only `RESOURCE_FLAVORS` is required because its code default contains only the cpu flavor and cannot represent the cluster's configuration. Starting with the default would lose the GPU flavor definitions: Submit API would reject submissions to GPU flavors, and Dispatcher would create waiting GPU jobs as K8s Jobs without a `nodeSelector`. Failing to start is safer than continuing to run with incorrect placement.
+
+**Warning for keys that were not injected:** At startup, each component logs a single WARNING line listing the keys that should be injected from the ConfigMap but are absent from env, together with the code defaults in use. Only the keys that the Deployment injects into that component are covered. Keys that are intentionally not injected (e.g., `USER_NAMESPACE_LABEL` for Submit API) are not reported. The key lists are defined as `SUBMIT_API_CONFIG_KEYS` / `DISPATCHER_CONFIG_KEYS` / `WATCHER_CONFIG_KEYS` in `config.py`.
+
+This warning detects cases where the key itself is absent from the ConfigMap, such as when an overlay defines `cjob-config` in full and a new key was not added to it, or when only the Deployment was applied without updating the ConfigMap. If a key name is misspelled in a strategic merge patch overlay (the approach in `k8s/overlay-example/`), no warning is logged because the correct key keeps its base value. Check the applied values with `cjobctl config show`.
+
+**Consistency of duplicated definitions:** `server/tests/test_deployment_config.py` verifies that the following match.
+
+- The key lists in `config.py` and the `configMapKeyRef` entries of each Deployment
+- The defaults in `config.py` and the values in the base ConfigMap (except `RESOURCE_FLAVORS`)
 
 ### 6.3 Resources Referenced by Each Component
 

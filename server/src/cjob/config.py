@@ -1,8 +1,11 @@
 import json
+import logging
 from functools import cached_property, lru_cache
 
 from pydantic import BaseModel, ConfigDict
 from pydantic_settings import BaseSettings
+
+logger = logging.getLogger(__name__)
 
 
 class FlavorDefinition(BaseModel):
@@ -121,6 +124,78 @@ class Settings(BaseSettings):
         return (
             f"postgresql+psycopg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
             f"@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+        )
+
+
+# Keys each component's Deployment injects from the cjob-config ConfigMap with
+# "optional: true". Keep in sync with k8s/base/*/deployment.yaml (checked by
+# tests/test_deployment_config.py). RESOURCE_FLAVORS is absent because it is a
+# required reference: without it the Pod does not start. See
+# docs/deployment.md section 6.2.
+SUBMIT_API_CONFIG_KEYS = (
+    "POSTGRES_HOST",
+    "POSTGRES_PORT",
+    "POSTGRES_DB",
+    "DEFAULT_FLAVOR",
+    "MAX_QUEUED_JOBS_PER_NAMESPACE",
+    "MAX_SWEEP_COMPLETIONS",
+    "FAIR_SHARE_WINDOW_DAYS",
+    "LOG_BASE_DIR",
+    "DEFAULT_TIME_LIMIT_SECONDS",
+    "MAX_TIME_LIMIT_SECONDS",
+)
+DISPATCHER_CONFIG_KEYS = (
+    "POSTGRES_HOST",
+    "POSTGRES_PORT",
+    "POSTGRES_DB",
+    "DISPATCH_BUDGET_PER_NAMESPACE",
+    "DISPATCH_BATCH_SIZE",
+    "DISPATCH_FETCH_MULTIPLIER",
+    "DISPATCH_ROUND_SIZE",
+    "DISPATCH_BUDGET_CHECK_INTERVAL_SEC",
+    "DISPATCH_RETRY_INTERVAL_SEC",
+    "DISPATCH_MAX_RETRIES",
+    "GAP_FILLING_ENABLED",
+    "GAP_FILLING_STALL_THRESHOLD_SEC",
+    "NODE_BIN_PACKING_ENABLED",
+    "FAIR_SHARE_WINDOW_DAYS",
+    "RESOURCE_QUOTA_SYNC_INTERVAL_SEC",
+    "USAGE_RETENTION_DAYS",
+    "DEFAULT_FLAVOR",
+    "KUEUE_LOCAL_QUEUE_NAME",
+    "WORKSPACE_MOUNT_PATH",
+    "LOG_BASE_DIR",
+    "TTL_SECONDS_AFTER_FINISHED",
+    "CPU_LIMIT_BUFFER_MULTIPLIER",
+    "JOB_NODE_TAINT",
+    "DISPATCHER_METRICS_PORT",
+)
+WATCHER_CONFIG_KEYS = (
+    "POSTGRES_HOST",
+    "POSTGRES_PORT",
+    "POSTGRES_DB",
+    "DISPATCH_BUDGET_CHECK_INTERVAL_SEC",
+    "DEFAULT_FLAVOR",
+    "CLUSTER_QUEUE_NAME",
+    "NODE_RESOURCE_SYNC_INTERVAL_SEC",
+    "WATCHER_K8S_LIST_PAGE_SIZE",
+    "WATCHER_DISPATCH_GRACE_SEC",
+    "WATCHER_DISPATCH_TIMEOUT_SEC",
+    "WATCHER_DISPATCH_BACKOFF_MAX_SEC",
+    "RESOURCE_QUOTA_NAME",
+    "RESOURCE_QUOTA_SYNC_INTERVAL_SEC",
+    "USER_NAMESPACE_LABEL",
+    "WATCHER_METRICS_PORT",
+)
+
+
+def warn_missing_config_keys(settings: Settings, keys: tuple[str, ...]) -> None:
+    """Warn about ConfigMap keys that were not injected and fell back to defaults."""
+    missing = [key for key in keys if key not in settings.model_fields_set]
+    if missing:
+        logger.warning(
+            "Config keys not set in ConfigMap, using code defaults: %s",
+            ", ".join(f"{key}={getattr(settings, key)!r}" for key in missing),
         )
 
 

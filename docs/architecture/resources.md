@@ -106,7 +106,7 @@ per-node bin-packing プレチェックの詳細は [dispatcher.md](dispatcher.m
 
 | 設定 | 設定箇所 | 値 | 管理主体 | 適用単位 | 説明 |
 |---|---|---|---|---|---|
-| `FAIR_SHARE_WINDOW_DAYS` | ConfigMap | 7 | Dispatcher | 全体 | DRF の消費量集計に使用するスライディングウィンドウの日数。直近 N 日分の日別消費量を合計して dominant share を計算する |
+| `FAIR_SHARE_WINDOW_DAYS` | ConfigMap | 7 | Dispatcher / Submit API | 全体 | DRF の消費量集計に使用するスライディングウィンドウの日数。Dispatcher が直近 N 日分の日別消費量を合計して dominant share を計算する。Submit API は `GET /v1/usage`（`cjob usage`）で返す日数として使用する |
 | `USAGE_RETENTION_DAYS` | ConfigMap | 7 | Dispatcher | 全体 | `namespace_daily_usage` の保持日数。`FAIR_SHARE_WINDOW_DAYS` と独立しており、DRF 以外の用途で消費量データを参照する場合に長い期間を設定できる |
 
 DRF 正規化に使用するクラスタ全体のリソース容量は、`node_resources` テーブル（[database.md](database.md) §6）から `SUM()` で動的に取得する。従来の `CLUSTER_TOTAL_CPU_MILLICORES` / `CLUSTER_TOTAL_MEMORY_MIB` / `CLUSTER_TOTAL_GPUS` は廃止された。`node_resources` の CPU・memory は DaemonSet Pod の request 分を差し引いた effective allocatable である（[watcher.md](watcher.md) §1.1 参照）。
@@ -122,7 +122,7 @@ DRF 正規化に使用するクラスタ全体のリソース容量は、`node_r
 | `NODE_RESOURCE_SYNC_INTERVAL_SEC` | ConfigMap | 300 (5分) | Watcher | 全体 | ノードリソース同期間隔（秒）。Watcher のメインループの N サイクルに 1 回実行する |
 | `CLUSTER_QUEUE_NAME` | ConfigMap | `cjob-cluster-queue` | Watcher / cjobctl | 全体 | ClusterQueue の名前。Watcher が nominalQuota 同期時に、cjobctl が `cluster` サブコマンド（`show-quota` / `set-quota` / `flavor-usage`）で使用する。ClusterQueue は cluster-scoped であり namespace で分離できないため、同一クラスタに複数の CJob インスタンスを置く場合はここで名前を分ける |
 | `RESOURCE_QUOTA_NAME` | ConfigMap | `computing-quota` | Watcher | 全体 | user namespace から読み取る ResourceQuota オブジェクトの名前。Watcher が ResourceQuota 同期時に使用する |
-| `RESOURCE_QUOTA_SYNC_INTERVAL_SEC` | ConfigMap | 10 | Watcher | 全体 | ResourceQuota 同期間隔（秒）。Watcher のメインループの N サイクルに 1 回実行する。`NODE_RESOURCE_SYNC_INTERVAL_SEC` とは独立した間隔で動作する |
+| `RESOURCE_QUOTA_SYNC_INTERVAL_SEC` | ConfigMap | 10 | Watcher / Dispatcher | 全体 | ResourceQuota 同期間隔（秒）。Watcher のメインループの N サイクルに 1 回実行する。`NODE_RESOURCE_SYNC_INTERVAL_SEC` とは独立した間隔で動作する。Dispatcher は ResourceQuota race で差し戻したジョブ（`DEFERRED`）の `retry_after` をこの値の 2 倍に設定する（[dispatcher.md](dispatcher.md) §2.5 参照）。`DISPATCH_BUDGET_CHECK_INTERVAL_SEC` 以上に設定する |
 | `USER_NAMESPACE_LABEL` | ConfigMap | `cjob.io/user-namespace=true` | Watcher | 全体 | ユーザー namespace を識別するラベルセレクタ。Watcher が ResourceQuota 同期時にユーザー namespace の一覧取得に使用する |
 
 #### `RESOURCE_FLAVORS` の設定例

@@ -6,7 +6,11 @@ from fastapi.responses import JSONResponse
 from prometheus_client import make_asgi_app
 from sqlalchemy.exc import OperationalError
 
-from cjob.config import get_settings
+from cjob.config import (
+    SUBMIT_API_CONFIG_KEYS,
+    get_settings,
+    warn_missing_config_keys,
+)
 
 from .routes import router
 
@@ -35,6 +39,8 @@ def create_app() -> FastAPI:
         level=getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO),
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
+
+    warn_missing_config_keys(settings, SUBMIT_API_CONFIG_KEYS)
 
     app = FastAPI(title="CJob Submit API", lifespan=lifespan)
     app.include_router(router)

@@ -164,12 +164,32 @@ env:
       configMapKeyRef:
         name: cjob-config
         key: POSTGRES_HOST
+        optional: true
   - name: POSTGRES_PASSWORD
     valueFrom:
       secretKeyRef:
         name: postgres-secret
         key: POSTGRES_PASSWORD
 ```
+
+**`optional` の指定方針:**
+
+| 参照 | `optional: true` | キーが無い場合の挙動 |
+|---|---|---|
+| `configMapKeyRef`（`RESOURCE_FLAVORS` 以外） | 付ける | コード既定値（`server/src/cjob/config.py` の `Settings`）で動作し、起動時に WARNING を出力する |
+| `configMapKeyRef` の `RESOURCE_FLAVORS` | 付けない | Pod が `CreateContainerConfigError` で起動しない |
+| `secretKeyRef`（`postgres-secret`） | 付けない | 同上。`POSTGRES_PASSWORD` のコード既定値は空文字であり、既定値では DB に接続できないため |
+
+`RESOURCE_FLAVORS` だけを必須とするのは、コード既定値が cpu flavor のみで、クラスタの構成を表せないためである。既定値で起動すると GPU flavor の定義が失われ、Submit API は GPU flavor への投入を拒否し、Dispatcher は待機中の GPU ジョブを `nodeSelector` なしの K8s Job として作成する。誤った配置で動き続けるより、起動に失敗するほうが安全である。
+
+**未注入キーの警告:** 各コンポーネントは起動時に、ConfigMap から注入されるはずのキーのうち env に存在しないものを、使用するコード既定値とともに 1 行の WARNING で出力する。対象はコンポーネントごとに Deployment が注入するキーに限る。意図的に注入していないキー（例: Submit API における `USER_NAMESPACE_LABEL`）は警告しない。キーの一覧は `config.py` の `SUBMIT_API_CONFIG_KEYS` / `DISPATCHER_CONFIG_KEYS` / `WATCHER_CONFIG_KEYS` で定義する。
+
+この警告が検出するのは、ConfigMap にキーそのものが無い場合である。overlay で `cjob-config` を丸ごと定義していて新しいキーの追記を忘れた場合や、ConfigMap を更新せずに Deployment だけを適用した場合が該当する。strategic merge patch の overlay（`k8s/overlay-example/` の方式）でキー名を誤記した場合は、正しいキーが base の値のまま残るため警告は出ない。適用後の値は `cjobctl config show` で確認する。
+
+**二重管理の整合:** 次の一致は `server/tests/test_deployment_config.py` で検証する。
+
+- `config.py` のキー一覧と、各 Deployment の `configMapKeyRef`
+- `config.py` の既定値と、base ConfigMap の値（`RESOURCE_FLAVORS` を除く）
 
 ### 6.3 各コンポーネントが参照するリソース
 

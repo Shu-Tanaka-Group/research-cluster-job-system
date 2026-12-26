@@ -29,16 +29,19 @@ spec:
                 configMapKeyRef:
                   name: cjob-config
                   key: POSTGRES_HOST
+                  optional: true
             - name: POSTGRES_PORT
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: POSTGRES_PORT
+                  optional: true
             - name: POSTGRES_DB
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: POSTGRES_DB
+                  optional: true
             - name: POSTGRES_USER
               valueFrom:
                 secretKeyRef:
@@ -49,6 +52,8 @@ spec:
                 secretKeyRef:
                   name: postgres-secret
                   key: POSTGRES_PASSWORD
+            # Required on purpose (no "optional"): the code default has only the
+            # cpu flavor. See docs/deployment.md section 6.2.
             - name: RESOURCE_FLAVORS
               valueFrom:
                 configMapKeyRef:
@@ -59,31 +64,43 @@ spec:
                 configMapKeyRef:
                   name: cjob-config
                   key: DEFAULT_FLAVOR
+                  optional: true
             - name: MAX_QUEUED_JOBS_PER_NAMESPACE
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: MAX_QUEUED_JOBS_PER_NAMESPACE
+                  optional: true
             - name: MAX_SWEEP_COMPLETIONS
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: MAX_SWEEP_COMPLETIONS
+                  optional: true
+            - name: FAIR_SHARE_WINDOW_DAYS
+              valueFrom:
+                configMapKeyRef:
+                  name: cjob-config
+                  key: FAIR_SHARE_WINDOW_DAYS
+                  optional: true
             - name: LOG_BASE_DIR
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: LOG_BASE_DIR
+                  optional: true
             - name: DEFAULT_TIME_LIMIT_SECONDS
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: DEFAULT_TIME_LIMIT_SECONDS
+                  optional: true
             - name: MAX_TIME_LIMIT_SECONDS
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: MAX_TIME_LIMIT_SECONDS
+                  optional: true
           resources:
             requests:
               cpu: "100m"
