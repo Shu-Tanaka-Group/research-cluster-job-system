@@ -281,22 +281,30 @@ def _image_pull_failures(pod: k8s_client.V1Pod) -> list[ImagePullFailure]:
     return failures
 
 
+def _container_started(container: k8s_client.V1ContainerStatus) -> bool | None:
+    """Whether the container has started, or None if its status proves neither.
+
+    A container that failed to start has the Unix epoch as its start time. A
+    missing start time proves nothing: kubelet lost track of the container,
+    which may have run (watcher.md §3 Step 2).
+    """
+    state = container.state
+    if state is None:
+        return None
+    if state.running is not None:
+        return True
+    started_at = state.terminated.started_at if state.terminated else None
+    return None if started_at is None else started_at.timestamp() > 0
+
+
 def _never_started(pod: k8s_client.V1Pod) -> bool:
     """Whether the Pod is confirmed to have failed before any container started.
 
-    A Pod rejected by its node has no container statuses. A container that
-    failed to start has the Unix epoch as its start time. A missing start time
-    proves nothing: kubelet lost track of the container, which may have run
-    (watcher.md §3 Step 2).
+    A Pod rejected by its node has no container statuses.
     """
-    if pod.status.phase != "Failed":
-        return False
-    for container in pod.status.container_statuses or []:
-        terminated = container.state.terminated if container.state else None
-        started_at = terminated.started_at if terminated else None
-        if started_at is None or started_at.timestamp() > 0:
-            return False
-    return True
+    return pod.status.phase == "Failed" and all(
+        _container_started(c) is False for c in pod.status.container_statuses or []
+    )
 
 
 def _has_started_container(pod: k8s_client.V1Pod) -> bool:
@@ -305,16 +313,7 @@ def _has_started_container(pod: k8s_client.V1Pod) -> bool:
     The phase is ignored: kubelet holds it back until the Pod has fully stopped,
     even after its containers exit (watcher.md §3 Step 2).
     """
-    for container in pod.status.container_statuses or []:
-        state = container.state
-        if state is None:
-            continue
-        if state.running is not None:
-            return True
-        started_at = state.terminated.started_at if state.terminated else None
-        if started_at is not None and started_at.timestamp() > 0:
-            return True
-    return False
+    return any(_container_started(c) for c in pod.status.container_statuses or [])
 
 
 def _controller_uid(meta: k8s_client.V1ObjectMeta) -> str | None:
@@ -975,7 +974,7 @@ def _run_steps(
         node_name_missing = db_job.node_name is None and (
             (new_status or old_status) in ("RUNNING", "SUCCEEDED", "FAILED")
         )
-        if kj_name and (
+        if (
             values.keys() & {"succeeded_count", "failed_count", "started_at"}
             or node_name_missing
         ):

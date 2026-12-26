@@ -1371,15 +1371,11 @@ class TestNamespacePodNodeResolver:
 
     @patch("cjob.watcher.reconciler.k8s_client.CoreV1Api")
     def test_single_fetch_per_namespace(self, mock_core_cls):
-        pod_a = MagicMock()
-        pod_a.metadata = _pod_metadata("cjob-alice-1")
-        pod_a.spec = MagicMock(node_name="node-1")
-        pod_b = MagicMock()
-        pod_b.metadata = _pod_metadata("cjob-alice-2")
-        pod_b.spec = MagicMock(node_name="node-2")
-
         mock_api = MagicMock()
-        mock_api.list_namespaced_pod.return_value = MagicMock(items=[pod_a, pod_b])
+        mock_api.list_namespaced_pod.return_value = MagicMock(items=[
+            _make_pod("cjob-alice-1", None, node="node-1"),
+            _make_pod("cjob-alice-2", None, node="node-2"),
+        ])
         mock_core_cls.return_value = mock_api
 
         resolver = NamespacePodNodeResolver()
@@ -1412,13 +1408,11 @@ class TestNamespacePodNodeResolver:
         assert mock_api.list_namespaced_pod.call_count == 1
 
     @patch("cjob.watcher.reconciler.k8s_client.CoreV1Api")
-    def test_unknown_job_name_returns_empty(self, mock_core_cls):
-        pod = MagicMock()
-        pod.metadata = _pod_metadata("cjob-alice-1")
-        pod.spec = MagicMock(node_name="node-1")
-
+    def test_unknown_job_uid_returns_empty(self, mock_core_cls):
         mock_api = MagicMock()
-        mock_api.list_namespaced_pod.return_value = MagicMock(items=[pod])
+        mock_api.list_namespaced_pod.return_value = MagicMock(
+            items=[_make_pod("cjob-alice-1", None)]
+        )
         mock_core_cls.return_value = mock_api
 
         resolver = NamespacePodNodeResolver()
@@ -2369,9 +2363,9 @@ REJECTED = {
 }
 
 
-def _failed_with(container_state):
+def _with_container(container_state, phase="Failed"):
     return {
-        "phase": "Failed",
+        "phase": phase,
         "containerStatuses": [{
             "name": "worker", "image": "test:1.0", "imageID": "", "ready": False,
             "restartCount": 0, "state": container_state,
@@ -2380,19 +2374,19 @@ def _failed_with(container_state):
 
 
 def _exited(started_at, reason="Error", exit_code=1):
-    return _failed_with({"terminated": {
+    return _with_container({"terminated": {
         "exitCode": exit_code, "reason": reason, "startedAt": started_at,
     }})
 
 
 START_ERROR = _exited("1970-01-01T00:00:00Z", "StartError", 128)
 RAN = _exited("2026-12-26T11:04:25Z")
-RUNNING = _failed_with({"running": {"startedAt": "2026-12-26T11:04:25Z"}}) | {
-    "phase": "Running",
-}
+RUNNING = _with_container(
+    {"running": {"startedAt": "2026-12-26T11:04:25Z"}}, phase="Running"
+)
 STATUS_UNKNOWN = _exited(None, "ContainerStatusUnknown", 137)
 # The control plane can fail the Pod of a lost node, leaving a stale status.
-STALE_WAITING = _failed_with({"waiting": {"reason": "ContainerCreating"}})
+STALE_WAITING = _with_container({"waiting": {"reason": "ContainerCreating"}})
 
 
 def _pod_from_status(status, **metadata):
