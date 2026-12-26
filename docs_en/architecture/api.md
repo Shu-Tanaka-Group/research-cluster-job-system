@@ -392,6 +392,20 @@ Cancel a job.
 
 After deleting the K8s Job, the Watcher confirms that the DB status is `CANCELLED` and maintains that state (does not transition to `FAILED`).
 
+### Conflicts with Other State Changes
+
+cancel / hold / release use an UPDATE conditioned on the target states so that they do not overwrite a concurrent state change by the Dispatcher or the Watcher. Events and metrics are recorded only when the update took effect.
+
+| Operation | UPDATE condition |
+|---|---|
+| cancel | `status IN ('QUEUED', 'DISPATCHING', 'DISPATCHED', 'RUNNING', 'HELD')` |
+| hold | `status = 'QUEUED'` |
+| release | `status = 'HELD'` |
+
+If no row was updated, the state is read again: a missing row is returned as `not_found` (404 for single-job operations), and otherwise the current state is returned as `skipped`. When `job_ids` is omitted for hold / release (equivalent to `--all`), a single UPDATE both selects and updates the jobs, so `skipped` and `not_found` are always empty.
+
+The condition is not a match with the state read just before, so that a cancel does not fail merely because the job moved from `QUEUED` to `DISPATCHING` while it was being processed.
+
 ### response
 
 ```json
@@ -440,7 +454,7 @@ Put a job on hold. Jobs on hold are excluded from Dispatcher dispatch targets.
 | State | API processing |
 |---|---|
 | `QUEUED` | Updates DB to `HELD`. Since the Dispatcher only retrieves jobs with `status = 'QUEUED'`, `HELD` jobs are automatically skipped |
-| `DISPATCHING` / `DISPATCHED` / `RUNNING` | Already in dispatch processing or running, cannot be held. Returned as `skipped` |
+| `DISPATCHING` / `DISPATCHED` / `RUNNING` | Already in dispatch processing or running, cannot be held. Returned as `skipped`. The same applies when the Dispatcher's CAS update wins a conflict with the hold (see §5) |
 | `HELD` | Already on hold. Returned as `skipped` |
 | `SUCCEEDED` / `FAILED` / `CANCELLED` | Already completed. Returned as `skipped` |
 | `DELETING` | Reset in progress. Returned as `skipped` |
@@ -502,7 +516,7 @@ Return a held job to the queue.
 |---|---|
 | `HELD` | Updates DB to `QUEUED`. The Dispatcher selects it as a dispatch target on the next scan |
 | `QUEUED` / `DISPATCHING` / `DISPATCHED` / `RUNNING` | Not on hold. Returned as `skipped` |
-| `SUCCEEDED` / `FAILED` / `CANCELLED` | Already completed. Returned as `skipped` |
+| `SUCCEEDED` / `FAILED` / `CANCELLED` | Already completed. Returned as `skipped`. The same applies when a cancel wins a conflict with the release (see §5) |
 | `DELETING` | Reset in progress. Returned as `skipped` |
 
 ### response
