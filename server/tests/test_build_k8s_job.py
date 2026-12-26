@@ -98,6 +98,16 @@ class TestBuildK8sJob:
         manifest = build_k8s_job(job, settings)
 
         assert manifest.spec.backoff_limit == 0
+        assert manifest.spec.backoff_limit_per_index is None
+
+    def test_failed_task_does_not_stop_sweep(self):
+        """backoffLimit also applies with backoffLimitPerIndex (#265)."""
+        job = _make_job(completions=10, parallelism=5)
+        settings = _make_settings()
+        manifest = build_k8s_job(job, settings)
+
+        assert manifest.spec.backoff_limit is None
+        assert manifest.spec.backoff_limit_per_index == 0
 
     def test_container_resources(self):
         job = _make_job(cpu="4", memory="8Gi")

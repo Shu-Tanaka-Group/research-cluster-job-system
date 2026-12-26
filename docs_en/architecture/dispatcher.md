@@ -735,6 +735,10 @@ spec:
 
 With `backoffLimitPerIndex: 0`, a task that fails once is immediately added to `failedIndexes` without retry. In sweep jobs, retrying failed tasks occupies parallelism slots and prevents other tasks from running, so the slot must be immediately freed.
 
+`backoffLimit` is not set for sweep jobs. `backoffLimit` is the limit on the number of failures of the whole Job, and it also applies when `backoffLimitPerIndex` is set. With 0, the first task failure forcibly terminates all running Pods, and the remaining tasks are never run. When it is omitted from a Job with `backoffLimitPerIndex`, K8s sets a practically unlimited value (2147483647).
+
+The remaining tasks continue even if some tasks fail, because a failure with a parameter-specific cause (divergence, running out of memory at a particular size, etc.) does not affect the other tasks, and aborting the Job would lose computations that are running normally. When tasks fail for a cause common to all of them, the user stops the job with `cjob cancel`.
+
 For normal jobs, `backoffLimit: 0` is explicitly set so that failures result in immediate FAILED without retry. In research computation, jobs that error typically produce the same result on retry, and the disadvantage of increased Error Pods from retries (up to 7 by default) outweighs the benefit.
 
 ### 3.3 Command Wrapper
