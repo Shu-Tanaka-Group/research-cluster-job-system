@@ -1,7 +1,7 @@
 """Integration tests for concurrent job status changes on real PostgreSQL.
 
 The Watcher and the Submit API must not overwrite a status that another
-connection committed after they read the job (watcher.md §3, api.md §5), and
+connection committed after they read the job (watcher.md §3, api.md §5 and §11), and
 submissions must not slip into a reset (api.md §14). Row locks behave
 differently on SQLite, so these tests need PostgreSQL.
 """
@@ -25,6 +25,8 @@ from cjob.api.services import (
     hold_single,
     release_single,
     reset,
+    set_bulk,
+    set_single,
     submit_job,
     submit_sweep,
 )
@@ -430,6 +432,44 @@ class TestApiDoesNotOverwrite:
 
         assert result.held == [2]
         assert _job(engine, 1).status == "DISPATCHING"
+
+
+class TestSetWithConcurrentChange:
+    CHANGES = dict(
+        cpu="4", memory=None, gpu=None, flavor=None, image=None,
+        time_limit_seconds=None,
+    )
+
+    def test_keeps_concurrent_status(self, engine, session, race):
+        _insert_job(engine, status="QUEUED", cpu="1")
+        race(lambda: _set_status(engine, "DISPATCHING"))
+
+        result = set_single(session, NS, 1, **self.CHANGES)
+        session.commit()
+
+        assert result == {"job_id": 1, "status": "DISPATCHING", "skipped": True}
+        assert _job(engine).cpu == "1"
+        assert _count(engine, JobEvent) == 0
+
+    def test_deleted_job_is_not_found(self, engine, session, race):
+        _insert_job(engine, status="QUEUED")
+        race(lambda: _delete(engine))
+
+        assert set_single(session, NS, 1, **self.CHANGES) == {"not_found": True}
+
+    def test_deleted_job_does_not_undo_changes_to_other_jobs(
+        self, engine, session, race
+    ):
+        for job_id in (1, 2, 3):
+            _insert_job(engine, job_id, status="QUEUED")
+        # Skip the UPDATE of job 1, so that job 2 is deleted after it was read.
+        race(lambda: race(lambda: _delete(engine, 2)))
+
+        result = set_bulk(session, NS, [1, 2, 3], **self.CHANGES)
+        session.commit()
+
+        assert (result.modified, result.skipped, result.not_found) == ([1, 3], [], [2])
+        assert _job(engine, 1).cpu == _job(engine, 3).cpu == "4"
 
 
 def _submit(submit, request_type, session, **extra):
