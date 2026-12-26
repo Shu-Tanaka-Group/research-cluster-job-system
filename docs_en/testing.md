@@ -94,7 +94,83 @@ If the error message is `Operation not permitted`, Docker is not stopped; the ex
 - Each test isolates data via transaction rollback (no need to restart the container). `tests/test_integration_status_races.py`, which commits from several connections, deletes the rows of all tables after each test instead of rolling back
 - The container is automatically destroyed at the end of the test session
 
-## 3. Test Coverage
+## 3. Startup Check on a Local Cluster
+
+Apply locally built images and a verification overlay to a disposable local cluster, and check that each component starts and that one job completes. Run this before a release ([versioning.md](versioning.md) Step 7).
+
+The tests in §1 do not cover the processing after `load_incluster_config()` in the Dispatcher / Watcher, the startup of the images, the resolution of env by kubelet, RBAC, probes, or the Kustomize composition. This procedure covers them.
+
+### Prerequisites
+
+- The following commands must be available on macOS: `colima` (0.10.3 or later) / `docker` / `kubectl` / `curl`
+- GitHub, Docker Hub, PyPI, and the image registry of Kueue (`registry.k8s.io`) must be reachable
+- 4 CPU cores and 8 GiB of memory must be available for a dedicated virtual machine
+
+The default profile of Colima does not need to be running.
+
+### How to Run
+
+```bash
+scripts/verify-local-cluster.sh all
+```
+
+`all` runs `up` → `check` → `down` in order. If a step fails, the script exits and leaves the cluster running for investigation. It takes about 7 minutes, more than half of which is spent creating the virtual machine.
+
+| Subcommand | Description |
+|---|---|
+| `up` | Creates the cluster, builds the images, and applies Kueue and the verification resources |
+| `check` | Applies cjob and verifies the check items. Can be run repeatedly while the cluster is kept |
+| `kubectl <args>` | Runs `kubectl` against the verification cluster (for investigating failures) |
+| `down` | Deletes the cluster and the container data |
+
+After changing the code, start again from `up`. The DB schema (`configmap-postgres-schema.yaml`) is applied only on the first startup of PostgreSQL, so if the schema was changed, run `down` before `up`.
+
+The following environment variables change the defaults.
+
+| Environment variable | Default | Description |
+|---|---|---|
+| `K3S_VERSION` | `v1.36.4+k3s1` | Kubernetes version of the cluster, given as a [k3s release tag](https://github.com/k3s-io/k3s/releases). It does not affect an existing cluster, so run `down` first when changing it |
+| `STABLE_SECONDS` | `60` | How long to check that nothing restarts, in seconds. Must be 46 or more (to detect a stopped main loop) |
+
+### Check Items
+
+| # | Item | Criteria |
+|---|---|---|
+| 1 | All components become Ready and do not restart | The rollout of each Deployment completes, and after `STABLE_SECONDS` the Pods have not been replaced and their restart counts are 0. For the Dispatcher / Watcher, the livenessProbe command succeeds and the main loop has completed a cycle within the last 45 seconds (the livenessProbe takes up to 210 seconds to detect a stopped loop, so the modification time of `/tmp/liveness` is checked directly) |
+| 2 | A job completes | A job submitted to the Submit API from a Pod in a user namespace reaches `SUCCEEDED`, and its standard output is written to the log on the PVC |
+| 3 | The logs show no problems | The logs of all components contain no lines at `WARNING` or higher and no tracebacks. This includes the `Config keys not set in ConfigMap` warning, DB connection errors, and RBAC denials (403) |
+| 4 | Components start without the optional keys | After reducing the ConfigMap to `RESOURCE_FLAVORS` only and restarting, all components log the warning and become Ready |
+| 5 | Components do not start without `RESOURCE_FLAVORS` | After removing `RESOURCE_FLAVORS` from the ConfigMap and restarting, all components end up in `CreateContainerConfigError` |
+
+Item 2 targets defects that items 1 and 3 alone cannot detect. `/healthz` of the Submit API connects to neither the DB nor the K8s API, and the Dispatcher does not call the K8s API until it dispatches a job. Being Ready and having no errors in the logs therefore does not mean that the DB connection and RBAC are correct.
+
+### Configuration
+
+| Item | Description |
+|---|---|
+| Cluster | k3s (1 node) started with the dedicated Colima profile `cjob-verify`. It is a separate virtual machine from the default profile used by the integration tests (§2) |
+| Images | Built with Docker inside the profile. k3s uses the same Docker, so pushing to a registry is not needed |
+| Overlay | [`k8s/overlay-local-verify/`](../k8s/overlay-local-verify/kustomization.yaml). Changes the StorageClass to `local-path`, the k3s default, and the accessMode of the `cli-binary` PVC to `ReadWriteOnce` (`local-path` does not support `ReadWriteMany`). `JOB_NODE_TAINT` is empty because the only node is shared with the system components |
+| Kueue | Uses the same version and `integrations` settings as [deployment.md](deployment.md) §15 |
+| Verification resources | ResourceFlavor / ClusterQueue, and the user namespace `verify-user` (LocalQueue / ResourceQuota / PVC / submitting Pod). Defined in [`cluster-resources.yaml`](../k8s/overlay-local-verify/cluster-resources.yaml) |
+
+### Preventing Accidental Changes to a Live Cluster
+
+- Only `.local-verify/kubeconfig` (not tracked by Git) is used as the kubeconfig. `~/.kube/config` is neither read nor written
+- Before calling `kubectl`, the script checks that the API server is at `127.0.0.1` and that `colima-cjob-verify` is the only node, and aborts otherwise
+- The current contexts of Docker and Kubernetes are not changed
+
+**Do not run `colima delete --profile cjob-verify` directly.** Without the dedicated `KUBECONFIG`, Colima modifies `~/.kube/config`. Always use `down` for deletion.
+
+### What This Does Not Check
+
+- The contents of the production overlay, and the network, StorageClass, GPU nodes, and Kyverno policies of the production environment
+- amd64 images. On an Apple Silicon Mac, arm64 images are built, so dependency problems specific to amd64 cannot be detected
+- The behavior of `cjob` / `cjobctl`. The job is submitted by calling the Submit API directly
+- RBAC for deleting K8s Jobs (`cjob cancel`, etc.)
+- Schema migration of an existing DB
+
+## 4. Test Coverage
 
 ### Tested
 
@@ -140,12 +216,12 @@ If the error message is `Operation not permitted`, Docker is not stopped; the ex
 | Target | Reason |
 |---|---|
 | `api/routes.py` | Testable with FastAPI TestClient, but business logic is already covered by services.py tests. HTTP status codes, authentication, and JSON serialization are not validated. |
-| `dispatcher/main.py::run` (except liveness touches) | Main loop. Depends on K8s `load_incluster_config()` and signal handling, making unit testing difficult. |
+| `dispatcher/main.py::run` (except liveness touches) | Main loop. Depends on K8s `load_incluster_config()` and signal handling, making unit testing difficult. Startup and the processing of one job are checked in §3. |
 | `watcher/main.py` (except liveness touches) | Same as above. |
 | `cli/src/client.rs` | HTTP client. Testing requires adding a mock library such as httpmock. |
 | `ctl/src/cmd/usage.rs::quota` | Only displays DB SELECT + K8s namespace list cross-referenced results. No pure functions suitable for testing. |
 
-## 3. Technical Constraints of the Test Infrastructure
+## 5. Technical Constraints of the Test Infrastructure
 
 ### Use of SQLite In-Memory DB
 

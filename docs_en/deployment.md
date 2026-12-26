@@ -13,8 +13,9 @@ K8s manifests are managed using Kustomize base / overlay structure.
 ```
 In the repository:
   k8s/
-    base/              # Environment-independent manifests (including default values)
-    overlay-example/   # Sample overlay (copy and use)
+    base/                  # Environment-independent manifests (including default values)
+    overlay-example/       # Sample overlay (copy and use)
+    overlay-local-verify/  # For the startup check on a local cluster (testing.md §3). Do not apply to a production environment
 
 Outside the repository (created by administrators):
   my-overlay/

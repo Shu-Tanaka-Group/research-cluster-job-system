@@ -148,11 +148,17 @@ git checkout -b release/vX.Y.Z
 git push -u origin release/vX.Y.Z
 ```
 
+Before creating the PR, run the startup check on a local cluster with the contents of the release branch ([testing.md](testing.md) §3). Pushing a tag is hard to undo and a live cluster cannot be updated often, so defects that prevent startup are to be detected at this point.
+
+```bash
+scripts/verify-local-cluster.sh all
+```
+
 Create the PR with the `/create-pr` skill. Title it `Bump version to X.Y.Z` and include the following in the body.
 
 - `## Summary` — main changes since the previous version, with issue numbers
 - `## Post-apply actions` — a summary of `docs/migration/vX.Y.Z.md`, linking to that file for details
-- `## Test plan` — idempotency of `sync-version.sh`, version consistency across files, lock file updates, migration guide rename and link addition, and the return of `unreleased.md` to its template state
+- `## Test plan` — idempotency of `sync-version.sh`, version consistency across files, lock file updates, migration guide rename and link addition, the return of `unreleased.md` to its template state, and the result of the startup check on a local cluster
 
 After merging, update `main` and tag the merge commit, then push. **The tag name has no `v` prefix** (the branch name has `v`, the tag name does not).
 
