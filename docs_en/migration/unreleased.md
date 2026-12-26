@@ -39,3 +39,22 @@ done
 If a warning is logged, decide whether to add the listed keys to `cjob-config` in the overlay or to keep the code defaults.
 
 `RESOURCE_FLAVORS` remains required as before; the Pod does not start if it is missing.
+
+## Settings Already Changed from Their Defaults Now Take Effect
+
+> Related: issue #218
+
+Changes to the following two keys in `cjob-config` were not reflected in some components (the keys were not injected into env, so those components always ran with the code defaults). They take effect from this version.
+
+| Key | Component where it newly takes effect | Effect |
+|---|---|---|
+| `RESOURCE_QUOTA_SYNC_INTERVAL_SEC` (default 10) | Dispatcher | Wait time before a job requeued on a ResourceQuota race is dispatched again |
+| `FAIR_SHARE_WINDOW_DAYS` (default 7) | Submit API | Number of days shown by `cjob usage` |
+
+No work is needed if both keys are at their defaults. If you have changed either one, behavior changes to match that value after applying, so confirm that the value is what you intend before applying in Step 4.
+
+```bash
+cjobctl config show | grep -E 'RESOURCE_QUOTA_SYNC_INTERVAL_SEC|FAIR_SHARE_WINDOW_DAYS'
+```
+
+Dispatcher and Submit API are restarted automatically when Step 4 is applied, because their Deployments change.

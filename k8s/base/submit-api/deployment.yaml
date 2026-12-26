@@ -77,6 +77,12 @@ spec:
                   name: cjob-config
                   key: MAX_SWEEP_COMPLETIONS
                   optional: true
+            - name: FAIR_SHARE_WINDOW_DAYS
+              valueFrom:
+                configMapKeyRef:
+                  name: cjob-config
+                  key: FAIR_SHARE_WINDOW_DAYS
+                  optional: true
             - name: LOG_BASE_DIR
               valueFrom:
                 configMapKeyRef:

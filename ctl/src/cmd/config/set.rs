@@ -37,6 +37,7 @@ const CONFIG_KEYS: &[ConfigKeyMeta] = &[
     ConfigKeyMeta { key: "DISPATCH_MAX_RETRIES", value_type: ValueType::Integer, components: &["dispatcher"], updatable: true },
     ConfigKeyMeta { key: "GAP_FILLING_ENABLED", value_type: ValueType::Boolean, components: &["dispatcher"], updatable: true },
     ConfigKeyMeta { key: "GAP_FILLING_STALL_THRESHOLD_SEC", value_type: ValueType::Integer, components: &["dispatcher"], updatable: true },
+    ConfigKeyMeta { key: "NODE_BIN_PACKING_ENABLED", value_type: ValueType::Boolean, components: &["dispatcher"], updatable: true },
     ConfigKeyMeta { key: "FAIR_SHARE_WINDOW_DAYS", value_type: ValueType::Integer, components: &["dispatcher", "submit-api"], updatable: true },
     ConfigKeyMeta { key: "USAGE_RETENTION_DAYS", value_type: ValueType::Integer, components: &["dispatcher"], updatable: true },
     ConfigKeyMeta { key: "CPU_LIMIT_BUFFER_MULTIPLIER", value_type: ValueType::Float, components: &["dispatcher"], updatable: true },
@@ -51,7 +52,7 @@ const CONFIG_KEYS: &[ConfigKeyMeta] = &[
     ConfigKeyMeta { key: "WATCHER_DISPATCH_BACKOFF_MAX_SEC", value_type: ValueType::Integer, components: &["watcher"], updatable: true },
     ConfigKeyMeta { key: "CLUSTER_QUEUE_NAME", value_type: ValueType::String, components: &["watcher"], updatable: true },
     ConfigKeyMeta { key: "RESOURCE_QUOTA_NAME", value_type: ValueType::String, components: &["watcher"], updatable: true },
-    ConfigKeyMeta { key: "RESOURCE_QUOTA_SYNC_INTERVAL_SEC", value_type: ValueType::Integer, components: &["watcher"], updatable: true },
+    ConfigKeyMeta { key: "RESOURCE_QUOTA_SYNC_INTERVAL_SEC", value_type: ValueType::Integer, components: &["watcher", "dispatcher"], updatable: true },
     ConfigKeyMeta { key: "WATCHER_METRICS_PORT", value_type: ValueType::Integer, components: &["watcher"], updatable: true },
     ConfigKeyMeta { key: "DISPATCHER_METRICS_PORT", value_type: ValueType::Integer, components: &["dispatcher"], updatable: true },
     // Submit API
@@ -638,6 +639,45 @@ mod tests {
             "{}",
             warnings
         );
+    }
+
+    // --- CONFIG_KEYS vs. k8s/base manifests ---
+
+    fn read_base(path: &str) -> String {
+        let full = format!("{}/../k8s/base/{}", env!("CARGO_MANIFEST_DIR"), path);
+        std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("{}: {}", full, e))
+    }
+
+    #[test]
+    fn base_configmap_keys_are_all_known() {
+        let cm: ConfigMap = serde_yaml::from_str(&read_base("configmap-cjob-config.yaml")).unwrap();
+        let unknown: Vec<String> = cm
+            .data
+            .unwrap()
+            .into_keys()
+            // Only documents the value hardcoded in the NetworkPolicy; no component reads it
+            .filter(|k| k != "PROMETHEUS_NAMESPACE_LABEL")
+            .filter(|k| find_key(k).is_none())
+            .collect();
+        assert!(unknown.is_empty(), "missing from CONFIG_KEYS: {:?}", unknown);
+    }
+
+    #[test]
+    fn restart_targets_actually_receive_the_key() {
+        // Restarting a component has no effect unless its Deployment injects the key
+        for meta in CONFIG_KEYS {
+            // LOG_LEVEL is not injected anywhere; its removal is tracked in issue #219
+            if meta.key == "LOG_LEVEL" {
+                continue;
+            }
+            for component in meta.components {
+                let manifest = read_base(&format!("{}/deployment.yaml", component));
+                let injected = manifest
+                    .lines()
+                    .any(|l| l.trim() == format!("- name: {}", meta.key));
+                assert!(injected, "{} is not injected into {}", meta.key, component);
+            }
+        }
     }
 
     // --- other keys are untouched ---

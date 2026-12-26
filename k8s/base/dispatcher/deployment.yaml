@@ -119,6 +119,12 @@ spec:
                   name: cjob-config
                   key: FAIR_SHARE_WINDOW_DAYS
                   optional: true
+            - name: RESOURCE_QUOTA_SYNC_INTERVAL_SEC
+              valueFrom:
+                configMapKeyRef:
+                  name: cjob-config
+                  key: RESOURCE_QUOTA_SYNC_INTERVAL_SEC
+                  optional: true
             - name: USAGE_RETENTION_DAYS
               valueFrom:
                 configMapKeyRef:
