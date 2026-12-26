@@ -73,7 +73,28 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
 
    **Pending Pod の扱い:** K8s Job の `status.active` は "pending and running pods which are not terminating" の数であり、ノードリソース不足等で Pod が Pending のまま留まっている Job でも `active > 0` になる。Pending Pod を RUNNING と誤判定しないため、`status.ready`（Pod の `Ready` condition が True のもの、K8s 1.26 で GA となった `JobReadyPods` 機能）の併用で「実際にコンテナが Running 中の Pod」が存在することを確認する。cjob ジョブは readiness probe を持たないため、kubelet のデフォルト挙動により全コンテナが Running になった時点で Pod Ready は True となり、`ready > 0` は「少なくとも 1 つの Pod のコンテナが Running 中」と等価になる。`status.ready` は `list_job_for_all_namespaces()` のレスポンスに既に含まれているため、追加の K8s API / etcd 負荷は発生しない（最低 K8s バージョン要件は [prerequisites.md](prerequisites.md) §1 参照）。
 
-   **完了フォールバック（使用量記録）:** 1 スキャンサイクル以内に完了したジョブは Watcher が RUNNING を観測できず、DISPATCHED から直接 SUCCEEDED / FAILED に遷移する。この場合 `started_at` は NULL のままなので、完了遷移時に `started_at` が NULL であれば `_record_resource_usage` を呼び出して `namespace_daily_usage` に使用量を加算する。`started_at` は NULL のまま維持する（実際に RUNNING を観測していないため）。sweep ジョブにも同じフォールバックが適用される。
+   **完了フォールバック（使用量記録）:** 1 スキャンサイクル以内に完了したジョブは Watcher が RUNNING を観測できず、DISPATCHED から直接 SUCCEEDED / FAILED に遷移する。この場合 `started_at` は NULL のままなので、完了遷移時に `started_at` が NULL であれば `_record_resource_usage` を呼び出して `namespace_daily_usage` に使用量を加算する。`started_at` は NULL のまま維持する（実際に RUNNING を観測していないため）。sweep ジョブにも同じフォールバックが適用される。ただし、`FAILED` に遷移するジョブが次の「未起動の判定」に該当する場合は加算しない。
+
+   **未起動の判定:** 次の条件をすべて満たすジョブは、どのコンテナも起動していないと確認できたものとして扱う。ノードが Pod の受け入れを拒否した場合（`UnexpectedAdmissionError` / `OutOfcpu` 等）や、イメージに `/bin/bash` がない場合（`StartError`）が該当する。
+
+   - K8s Job の `status.succeeded` が 0（未設定を含む）で、`status.failed` が 1 以上である
+   - 未起動と確認できた Pod の数が `status.failed` 以上である。Pod が削除されて不足する場合は、確認できないものとして扱う
+   - 終了した Pod（`status.phase` が `Succeeded` または `Failed`。削除処理中のものを除く）に、未起動と確認できないものがない。Pod は K8s Job 一覧より後に取得するため、`status.failed` に数えられていない未起動の Pod が含まれうる。数の比較だけでは、実行済みのタスクがある sweep を未起動と誤判定するおそれがある
+
+   未起動と確認できた Pod とは、削除処理中でなく、`status.phase` が `Failed` で、次のどちらかに該当するものである。
+
+   | Pod の `status.containerStatuses` | 状況 |
+   |---|---|
+   | 空（未設定を含む） | ノードが Pod の受け入れを拒否した。kubelet は `phase` / `reason` / `message` だけを設定する |
+   | 全コンテナが `state.terminated` で、`startedAt` が Unix epoch（`1970-01-01T00:00:00Z`）以前 | コンテナの作成後、起動に失敗した。containerd は起動時刻を記録しないため、epoch になる |
+
+   Pod が存在しない場合、Pod の取得に失敗した場合、`startedAt` が未設定の場合は確認できないため、加算する。`startedAt` が未設定になるのは、kubelet がコンテナの状態を取得できなかったとき（`ContainerStatusUnknown`）で、実行後にも起こるためである。Pod の情報は §5.4 のキャッシュから取得する。
+
+   想定される制約:
+
+   - 起動前のノード障害では、Pod が削除されるか `ContainerStatusUnknown` になるため、実行されていなくても加算される場合がある
+   - 起動直後に kubelet が再起動し、再起動後の kubelet が Pod の受け入れを拒否すると、実行済みでも `containerStatuses` が空になりうる。`RUNNING` を観測する前に起きた場合に限り、加算されない
+   - コンテナランタイムが cri-dockerd の場合、起動に失敗したコンテナの `startedAt` に作成時刻が入るため、起動失敗を検出できず加算される
 
 3. `cjob.io/job-id` ラベルと `cjob.io/namespace` ラベルから対応する `job_id` を特定する（`k8s_job_name` による照合は使用しない）
 4. DB 状態を更新する。ただし DB の status が `CANCELLED` または `DELETING` のジョブは上書きしない（K8s 側が完了・失敗していても DB の意図的な状態を維持する）。なお `HELD` ジョブは K8s Job が未作成のためこのステップの対象にならない。サイクルの途中で行われたキャンセルなども、「ジョブの更新とキャンセルの競合」（本節の末尾）の規則により上書きしない
@@ -206,7 +227,7 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
     - `job_events` に `FAILED` を追加する
     - `cjob_jobs_completed_total{status="failed"}` をインクリメントする
 
-    **使用量:** ジョブが実行されていないため、使用量（`namespace_daily_usage`）は加算しない。ただし、完了または失敗したタスクがある sweep（K8s Job の `status.succeeded > 0` または `status.failed > 0`）には、完了フォールバック（ステップ 2）と同じ計算で加算する。短時間のタスクは Watcher が `RUNNING` を観測する前に完了しうるため、`DISPATCHED` であってもタスクが実行済みの場合がある。加算しないと、一部の Pod だけがイメージ pull に失敗する sweep を使って、使用量を記録せずにタスクを実行できてしまう。
+    **使用量:** ジョブが実行されていないため、使用量（`namespace_daily_usage`）は加算しない。ただし、完了または失敗したタスクがある sweep（K8s Job の `status.succeeded > 0` または `status.failed > 0`）には、ステップ 2 の「未起動の判定」に該当する場合を除いて、完了フォールバックと同じ計算で加算する。短時間のタスクは Watcher が `RUNNING` を観測する前に完了しうるため、`DISPATCHED` であってもタスクが実行済みの場合がある。加算しないと、一部の Pod だけがイメージ pull に失敗する sweep を使って、使用量を記録せずにタスクを実行できてしまう。
 
     **滞留ガードとの関係:** 本ステップは `PodScheduled` の時刻、滞留ガードは `dispatched_at` を起点とする。このため Kueue の admit 待ちとノードの空き待ちが長いと、本ステップの閾値に達する前に滞留ガードが発動し、再 dispatch のたびに経過時間が最初から数え直しになる。これを防ぐため、次のジョブを滞留ガードの対象から除外する。
 
@@ -339,7 +360,7 @@ K8s Job の `status.conditions` に従う（通常ジョブと同じロジック
 
 ### 4.4 リソース使用量の加算
 
-RUNNING 遷移時に `time_limit_seconds × リソース量 × parallelism` を加算する。同時に使用するリソースの最大量を反映し、DRF の公平性計算で sweep ジョブが適切に重く評価される。RUNNING を観測せず直接完了した場合は §3 の完了フォールバックにより同じ計算で使用量が加算される。RUNNING を観測しないままイメージ pull 失敗で FAILED になった場合も、完了または失敗したタスクがあれば同じ計算で加算する（§3 ステップ 11 参照）。
+RUNNING 遷移時に `time_limit_seconds × リソース量 × parallelism` を加算する。同時に使用するリソースの最大量を反映し、DRF の公平性計算で sweep ジョブが適切に重く評価される。RUNNING を観測せず直接完了した場合は §3 の完了フォールバックにより同じ計算で使用量が加算される。RUNNING を観測しないままイメージ pull 失敗で FAILED になった場合も、完了または失敗したタスクがあれば同じ計算で加算する（§3 ステップ 11 参照）。どちらの場合も、§3 ステップ 2 の「未起動の判定」に該当すれば加算しない。一部のタスクだけが未起動の場合は、減額せず全量を加算する。
 
 ### 4.5 CANCELLED 時の処理
 
@@ -386,9 +407,9 @@ reconcile サイクルの DB 読み込みは以下の方針でメモリ常駐量
 
 ### 5.4 Pod 取得の namespace 単位バッチング
 
-reconcile 中の `node_name` 記録とイメージ pull 失敗の検知（§3 ステップ 11）は、`CoreV1Api.list_namespaced_pod()` で取得した Pod の情報を使用する。Job 単位で `label_selector=job-name=...` を指定して呼び出すと Job 数 × API 呼び出しの N+1 になるため、namespace 単位のキャッシュに統合する。
+reconcile 中の `node_name` 記録、未起動の判定（§3 ステップ 2）、イメージ pull 失敗の検知（§3 ステップ 11）は、`CoreV1Api.list_namespaced_pod()` で取得した Pod の情報を使用する。Job 単位で `label_selector=job-name=...` を指定して呼び出すと Job 数 × API 呼び出しの N+1 になるため、namespace 単位のキャッシュに統合する。
 
-- reconcile サイクル内で初めてその namespace の Pod が必要になった時点で `list_namespaced_pod(namespace, label_selector="job-name")` を 1 回だけ呼び出し、`job-name` ラベルから、ノード名のリスト、イメージ pull 失敗の情報（reason・イメージ名・`PodScheduled` の時刻）のリスト、`Ready` の Pod の有無をまとめた情報へのマップを構築する。生の Pod オブジェクトは構築後に破棄する
+- reconcile サイクル内で初めてその namespace の Pod が必要になった時点で `list_namespaced_pod(namespace, label_selector="job-name")` を 1 回だけ呼び出し、`job-name` ラベルから、ノード名のリスト、イメージ pull 失敗の情報（reason・イメージ名・`PodScheduled` の時刻）のリスト、`Ready` の Pod の有無、終了した Pod のうち未起動と確認できたものとそれ以外の数をまとめた情報へのマップを構築する。生の Pod オブジェクトは構築後に破棄する
 - 同じ namespace の以降の Job はキャッシュから解決する
 - サイクル終了時にキャッシュは破棄される
 
@@ -396,7 +417,7 @@ reconcile 中の `node_name` 記録とイメージ pull 失敗の検知（§3 �
 
 接続エラーが起きた場合は、そのサイクルではまだ取得していない namespace の Pod も取得せず、取得に失敗したものとして扱う。クライアントは最大 3 回再試行するため、API サーバーに接続できないときは 1 回の取得に約 12 秒かかる。namespace ごとに繰り返すと、liveness probe のしきい値を超えうるためである。API エラー（403 など）はすぐに返り、特定の namespace に固有の場合もあるため、他の namespace の取得を続ける。この扱いにより、特定の namespace の取得が毎回接続エラーになると、それより後の namespace では `node_name` の記録とイメージ pull 失敗の検知が進まない（K8s Job の削除の接続エラーと同じ制約、§3 ステップ 9 参照）。
 
-取得に失敗した場合、`node_name` の記録では該当 Job のノード名を空として扱い、次サイクル以降に再取得する（§4.3.1 参照）。イメージ pull 失敗の検知では「Pod が存在しない」と区別し、滞留ガードの差し戻しを見送る（§3 ステップ 10 参照）。
+取得に失敗した場合、`node_name` の記録では該当 Job のノード名を空として扱い、次サイクル以降に再取得する（§4.3.1 参照）。未起動の判定では確認できないものとして扱い、使用量を加算する。イメージ pull 失敗の検知では「Pod が存在しない」と区別し、滞留ガードの差し戻しを見送る（§3 ステップ 10 参照）。
 
 ### 5.5 設定
 

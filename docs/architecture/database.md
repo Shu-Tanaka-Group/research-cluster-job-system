@@ -174,13 +174,26 @@ CREATE TABLE namespace_daily_usage (
 
 ### 5.2 加算処理
 
+**加算の原則:** 実行されたジョブに加算する。実行の有無を確認できない場合も加算する。確認できないジョブを加算しないと、実行済みのジョブが加算を免れるためである。
+
+| ジョブの経過 | 加算 | 理由 |
+|---|---|---|
+| RUNNING を観測した | する | 実行されたことが確実である |
+| RUNNING を観測せず SUCCEEDED になった | する | 完了したので、実行されている |
+| RUNNING を観測せず FAILED になった | 未起動と確認できた場合だけしない | 短時間で失敗した場合と、コンテナが起動しなかった場合がある |
+| イメージ pull 失敗で FAILED になった | しない。ただし sweep に終了したタスクがあれば、未起動と確認できた場合を除いて加算する | pull に失敗した Pod は実行されていないが、sweep の他のタスクは実行済みの場合がある |
+| 滞留ガードで QUEUED に差し戻された | しない | 実行されていない |
+| DISPATCHED のまま K8s Job が消失して FAILED になった | しない（原則の例外） | 実行の有無を確認できないが、発生がまれである（[watcher.md](watcher.md) §3 ステップ 8） |
+
+未起動の判定条件は [watcher.md](watcher.md) §3 ステップ 2 の「未起動の判定」を参照。エラーの種類ではなくコンテナが起動したかどうかで判定するのは、種類を列挙すると想定外の起動失敗が漏れるためである。
+
 Watcher がジョブを RUNNING に遷移させる際に、`started_at` の記録と同じトランザクション内で当日分の消費量を加算する。
 
 加算量の計算: `time_limit_seconds × リソース量`（方式 C: 予約のみ、返却なし）。sweep ジョブの場合は `time_limit_seconds × リソース量 × parallelism`（同時に使用するリソースの最大量を反映）。ジョブが `time_limit_seconds` より早く完了しても返却しない。これにより、ユーザーが `time_limit_seconds` を適切に見積もるインセンティブが生まれ、隙間充填（gap filling）の推定精度も向上する。
 
 CANCELLED に対する特別処理は不要。RUNNING 前のキャンセルは加算されておらず、RUNNING 中のキャンセルは既に加算済みで返却しない。
 
-RUNNING を観測しないまま終了したジョブのうち、実行されたものには、終了状態への遷移時に同じ計算で加算する（[watcher.md](watcher.md) §3 ステップ 2 の完了フォールバック、およびステップ 11 参照）。
+RUNNING を観測しないまま終了したジョブには、終了状態への遷移時に、上記の原則に従って同じ計算で加算する（[watcher.md](watcher.md) §3 ステップ 2 の完了フォールバック、およびステップ 11 参照）。
 
 ```sql
 INSERT INTO namespace_daily_usage (namespace, usage_date, flavor, cpu_millicores_seconds, memory_mib_seconds, gpu_seconds)

@@ -1,8 +1,10 @@
+import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
 from kubernetes.client import (
+    ApiClient,
     CoreV1Api,
     V1ContainerState,
     V1ContainerStateWaiting,
@@ -2305,6 +2307,155 @@ class TestImagePullFailure:
         self._pods(core_v1_api, _make_pod("cjob-alice-1", "InvalidImageName"))
 
         assert self._run(db_session, image_pull_timeout_sec=0).status == "FAILED"
+
+
+# ── Jobs that failed without starting ──
+
+# Pod statuses observed on a real cluster (kubelet with containerd), reduced to
+# the fields that matter.
+REJECTED = {
+    "phase": "Failed",
+    "reason": "OutOfcpu",
+    "message": "Pod was rejected: Node didn't have enough resource: cpu",
+}
+
+
+def _failed_with(container_state):
+    return {
+        "phase": "Failed",
+        "containerStatuses": [{
+            "name": "worker", "image": "test:1.0", "imageID": "", "ready": False,
+            "restartCount": 0, "state": container_state,
+        }],
+    }
+
+
+def _exited(started_at, reason="Error", exit_code=1):
+    return _failed_with({"terminated": {
+        "exitCode": exit_code, "reason": reason, "startedAt": started_at,
+    }})
+
+
+START_ERROR = _exited("1970-01-01T00:00:00Z", "StartError", 128)
+RAN = _exited("2026-12-26T11:04:25Z")
+STATUS_UNKNOWN = _exited(None, "ContainerStatusUnknown", 137)
+# The control plane can fail the Pod of a lost node, leaving a stale status.
+STALE_WAITING = _failed_with({"waiting": {"reason": "ContainerCreating"}})
+
+
+def _pod_from_status(status, *, terminating=False):
+    """Build a Pod through the client's own JSON parsing."""
+    metadata = {"labels": {"job-name": "cjob-alice-1"}}
+    if terminating:
+        metadata["deletionTimestamp"] = "2026-12-26T11:05:00Z"
+    pod = {
+        "metadata": metadata,
+        "spec": {"nodeName": "node-1", "containers": []},
+        "status": status,
+    }
+    return ApiClient().deserialize(MagicMock(data=json.dumps(pod)), "V1Pod")
+
+
+@patch("cjob.watcher.reconciler._delete_k8s_job", return_value=True)
+class TestUnstartedJobUsage:
+    """A job confirmed to have never started is not charged (watcher.md §3 Step 2)."""
+
+    @staticmethod
+    def _charged(session, core_v1_api, pods, **counts):
+        """Run a cycle in which the job fails; return whether usage was added."""
+        _insert_job(session, 1, completions=3, parallelism=2)
+        core_v1_api.list_namespaced_pod.return_value.items = pods
+        k8s_job = _make_sweep_k8s_job(
+            NS, 1, "cjob-alice-1",
+            conditions=[V1JobCondition(type="Failed", status="True")],
+            **counts,
+        )
+        reconcile_cycle(session, [k8s_job])
+        session.expire_all()
+        assert session.get(Job, (NS, 1)).status == "FAILED"
+        return session.query(NamespaceDailyUsage).count() > 0
+
+    @pytest.mark.parametrize("status, charged", [
+        (REJECTED, False),
+        (START_ERROR, False),
+        (RAN, True),
+        (STATUS_UNKNOWN, True),
+        (STALE_WAITING, True),
+    ], ids=["rejected", "start_error", "ran", "status_unknown", "stale_waiting"])
+    def test_single_pod(self, mock_delete, core_v1_api, db_session, status, charged):
+        pods = [_pod_from_status(status)]
+
+        assert self._charged(db_session, core_v1_api, pods, failed=1) == charged
+        assert core_v1_api.list_namespaced_pod.call_count == 1
+
+    def test_charged_without_pods(self, mock_delete, core_v1_api, db_session):
+        assert self._charged(db_session, core_v1_api, [], failed=1)
+
+    @pytest.mark.parametrize("error", POD_FETCH_ERRORS)
+    def test_charged_when_pod_fetch_fails(
+        self, mock_delete, core_v1_api, db_session, error
+    ):
+        core_v1_api.list_namespaced_pod.side_effect = error
+
+        assert self._charged(db_session, core_v1_api, [], failed=1)
+
+    def test_terminating_pod_is_not_evidence(self, mock_delete, core_v1_api, db_session):
+        """It may belong to the previous attempt."""
+        pods = [_pod_from_status(REJECTED, terminating=True)]
+
+        assert self._charged(db_session, core_v1_api, pods, failed=1)
+
+    @pytest.mark.parametrize("statuses, counts, charged", [
+        ([REJECTED, START_ERROR, REJECTED], {"failed": 3}, False),
+        ([REJECTED, START_ERROR, RAN], {"failed": 3}, True),
+        # One of the failed Pods is gone.
+        ([REJECTED, START_ERROR], {"failed": 3}, True),
+        # The Pod of the succeeded task is gone.
+        ([REJECTED, START_ERROR], {"failed": 2, "succeeded": 1}, True),
+    ], ids=["none_started", "one_ran", "pod_missing", "one_succeeded"])
+    def test_sweep(
+        self, mock_delete, core_v1_api, db_session, statuses, counts, charged
+    ):
+        pods = [_pod_from_status(status) for status in statuses]
+
+        assert self._charged(db_session, core_v1_api, pods, **counts) == charged
+
+    def test_image_pull_failure(self, mock_delete, core_v1_api, db_session):
+        """Step 11 applies the same check to the tasks that have finished."""
+        _insert_job(db_session, 1, completions=3, parallelism=2,
+                    dispatched_at=datetime.now(timezone.utc))
+        core_v1_api.list_namespaced_pod.return_value.items = [
+            _pod_from_status(REJECTED),
+            _make_pod("cjob-alice-1", "InvalidImageName"),
+        ]
+        k8s_job = _make_sweep_k8s_job(NS, 1, "cjob-alice-1", active=1, ready=0, failed=1)
+
+        reconcile_cycle(db_session, [k8s_job])
+
+        db_session.expire_all()
+        assert db_session.get(Job, (NS, 1)).last_error.startswith("image pull failed")
+        assert db_session.query(NamespaceDailyUsage).count() == 0
+
+    @pytest.mark.parametrize("finished", [RAN, {"phase": "Succeeded"}],
+                             ids=["failed", "succeeded"])
+    def test_image_pull_failure_with_pod_rejected_after_job_list(
+        self, mock_delete, core_v1_api, db_session, finished
+    ):
+        """The rejected Pod must not stand in for the one that ran."""
+        _insert_job(db_session, 1, completions=3, parallelism=3,
+                    dispatched_at=datetime.now(timezone.utc))
+        core_v1_api.list_namespaced_pod.return_value.items = [
+            _pod_from_status(finished),
+            _pod_from_status(REJECTED),
+            _make_pod("cjob-alice-1", "InvalidImageName"),
+        ]
+        k8s_job = _make_sweep_k8s_job(NS, 1, "cjob-alice-1", active=2, ready=0, failed=1)
+
+        reconcile_cycle(db_session, [k8s_job])
+
+        db_session.expire_all()
+        assert db_session.get(Job, (NS, 1)).last_error.startswith("image pull failed")
+        assert db_session.query(NamespaceDailyUsage).count() == 1
 
 
 @pytest.fixture

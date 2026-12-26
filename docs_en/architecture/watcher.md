@@ -75,7 +75,28 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
 
    **Handling Pending Pods:** A K8s Job's `status.active` is the count of "pending and running pods which are not terminating", so a Job whose Pod stays Pending due to insufficient node resources still reports `active > 0`. To avoid misclassifying a Pending Pod as RUNNING, combine the check with `status.ready` (Pods whose `Ready` condition is True, provided by the `JobReadyPods` feature that reached GA in K8s 1.26) to confirm that at least one Pod actually has its containers running. cjob jobs do not define readiness probes, so the kubelet's default behavior sets Pod Ready to True once all containers are Running; thus `ready > 0` is equivalent to "at least one Pod's containers are Running". `status.ready` is already included in the `list_job_for_all_namespaces()` response, so no additional K8s API / etcd load is incurred (for the minimum K8s version requirement, see [prerequisites.md](prerequisites.md) §1).
 
-   **Completion fallback (usage recording):** Jobs that complete within one scan cycle cannot be observed in RUNNING state by the Watcher, and transition directly from DISPATCHED to SUCCEEDED / FAILED. In this case `started_at` remains NULL, so on completion transition, if `started_at` is NULL, `_record_resource_usage` is called to add usage to `namespace_daily_usage`. `started_at` is kept NULL (since RUNNING was never actually observed). The same fallback applies to sweep jobs.
+   **Completion fallback (usage recording):** Jobs that complete within one scan cycle cannot be observed in RUNNING state by the Watcher, and transition directly from DISPATCHED to SUCCEEDED / FAILED. In this case `started_at` remains NULL, so on completion transition, if `started_at` is NULL, `_record_resource_usage` is called to add usage to `namespace_daily_usage`. `started_at` is kept NULL (since RUNNING was never actually observed). The same fallback applies to sweep jobs. However, usage is not added when a job transitioning to `FAILED` meets the "never-started check" below.
+
+   **Never-started check:** A job that meets all of the following conditions is treated as confirmed to have never started any container. This covers cases where the node rejected the Pod (`UnexpectedAdmissionError` / `OutOfcpu`, etc.) and where the image has no `/bin/bash` (`StartError`).
+
+   - `status.succeeded` of the K8s Job is 0 (including unset) and `status.failed` is 1 or more
+   - The number of Pods confirmed as never started is at least `status.failed`. If Pods have been deleted and the number falls short, the job is treated as unconfirmed
+   - No finished Pod (`status.phase` is `Succeeded` or `Failed`, excluding Pods being deleted) is without confirmation that it never started. Pods are fetched after the K8s Job list, so they may include never-started Pods not yet counted in `status.failed`. Comparing the numbers alone could misjudge a sweep whose tasks have run as never started
+
+   A Pod confirmed as never started is one that is not being deleted, has `status.phase` of `Failed`, and matches either of the following.
+
+   | `status.containerStatuses` of the Pod | Situation |
+   |---|---|
+   | Empty (including unset) | The node rejected the Pod. The kubelet sets only `phase` / `reason` / `message` |
+   | Every container is in `state.terminated` with `startedAt` at or before the Unix epoch (`1970-01-01T00:00:00Z`) | The container was created but failed to start. containerd does not record a start time, so it becomes the epoch |
+
+   When no Pod exists, when fetching Pods fails, or when `startedAt` is unset, the check cannot confirm anything, so usage is added. `startedAt` is unset when the kubelet could not obtain the container's state (`ContainerStatusUnknown`), which can also happen after the container has run. The Pod information comes from the cache in §5.4.
+
+   Expected constraints:
+
+   - When a node fails before startup, the Pod is deleted or becomes `ContainerStatusUnknown`, so usage may be added even though the job never ran
+   - If the kubelet restarts right after startup and then rejects the Pod, `containerStatuses` can become empty even though the job ran. Usage is not added only if this happens before `RUNNING` is observed
+   - When the container runtime is cri-dockerd, `startedAt` of a container that failed to start is set to its creation time, so startup failures cannot be detected and usage is added
 
 3. Identify the corresponding `job_id` from the `cjob.io/job-id` and `cjob.io/namespace` labels (matching by `k8s_job_name` is not used).
 4. Update the DB state. However, jobs with DB status `CANCELLED` or `DELETING` are not overwritten (the intentional DB state is preserved even if the K8s side has completed / failed). Note that `HELD` jobs are not targeted by this step because their K8s Job has not been created. Changes made in the middle of a cycle, such as a cancel, are not overwritten either, according to the rules in "Conflicts between job updates and cancels" (at the end of this section).
@@ -208,7 +229,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
     - Append `FAILED` to `job_events`
     - Increment `cjob_jobs_completed_total{status="failed"}`
 
-    **Usage:** usage (`namespace_daily_usage`) is not added because the job never ran. However, for a sweep that has completed or failed tasks (`status.succeeded > 0` or `status.failed > 0` on the K8s Job), usage is added via the same calculation as the completion fallback (Step 2). Short tasks can complete before the Watcher observes `RUNNING`, so tasks may already have run even though the job is `DISPATCHED`. Without this, a sweep in which only some Pods fail to pull the image could be used to run tasks without recording usage.
+    **Usage:** usage (`namespace_daily_usage`) is not added because the job never ran. However, for a sweep that has completed or failed tasks (`status.succeeded > 0` or `status.failed > 0` on the K8s Job), usage is added via the same calculation as the completion fallback, unless the job meets the "never-started check" in Step 2. Short tasks can complete before the Watcher observes `RUNNING`, so tasks may already have run even though the job is `DISPATCHED`. Without this, a sweep in which only some Pods fail to pull the image could be used to run tasks without recording usage.
 
     **Relationship with the stall guard:** this step measures from the `PodScheduled` time, while the stall guard measures from `dispatched_at`. If the wait for Kueue admission and for a free node is long, the stall guard would therefore fire before this step's threshold is reached, and the elapsed time would restart from zero on every re-dispatch. To prevent this, the following jobs are excluded from the stall guard.
 
@@ -341,7 +362,7 @@ An append-only recording approach is adopted, so once recorded, node names are n
 
 ### 4.4 Resource Usage Addition
 
-On RUNNING transition, add `time_limit_seconds × resource_amount × parallelism`. This reflects the maximum concurrent resource usage, ensuring sweep jobs are appropriately weighted in DRF fairness calculations. When RUNNING is not observed and completion occurs directly, the completion fallback in §3 adds usage via the same calculation. When a job becomes FAILED due to an image pull failure without RUNNING being observed, usage is also added via the same calculation if any task has completed or failed (see §3 Step 11).
+On RUNNING transition, add `time_limit_seconds × resource_amount × parallelism`. This reflects the maximum concurrent resource usage, ensuring sweep jobs are appropriately weighted in DRF fairness calculations. When RUNNING is not observed and completion occurs directly, the completion fallback in §3 adds usage via the same calculation. When a job becomes FAILED due to an image pull failure without RUNNING being observed, usage is also added via the same calculation if any task has completed or failed (see §3 Step 11). In either case, usage is not added if the job meets the "never-started check" in §3 Step 2. If only some of the tasks never started, the full amount is added without reduction.
 
 ### 4.5 Handling on CANCELLED
 
@@ -388,9 +409,9 @@ DB reads during the reconcile cycle suppress resident memory by the following st
 
 ### 5.4 Per-Namespace Batching of Pod Fetches
 
-`node_name` recording during reconcile and image pull failure detection (§3 Step 11) use Pod information fetched with `CoreV1Api.list_namespaced_pod()`. Calling it per Job with `label_selector=job-name=...` would result in N+1 API calls with respect to the number of Jobs, so the calls are consolidated into a per-namespace cache.
+`node_name` recording during reconcile, the never-started check (§3 Step 2), and image pull failure detection (§3 Step 11) use Pod information fetched with `CoreV1Api.list_namespaced_pod()`. Calling it per Job with `label_selector=job-name=...` would result in N+1 API calls with respect to the number of Jobs, so the calls are consolidated into a per-namespace cache.
 
-- The first time a Pod is needed for a namespace within the reconcile cycle, `list_namespaced_pod(namespace, label_selector="job-name")` is called once and a map from the `job-name` label to a record holding the list of node names, the list of image pull failures (reason, image name, and `PodScheduled` time), and whether there is a `Ready` Pod is constructed. The raw Pod objects are discarded after construction.
+- The first time a Pod is needed for a namespace within the reconcile cycle, `list_namespaced_pod(namespace, label_selector="job-name")` is called once and a map from the `job-name` label to a record holding the list of node names, the list of image pull failures (reason, image name, and `PodScheduled` time), whether there is a `Ready` Pod, and the numbers of finished Pods confirmed as never started and of other finished Pods is constructed. The raw Pod objects are discarded after construction.
 - Subsequent Jobs in the same namespace are resolved from the cache.
 - The cache is discarded at the end of the cycle.
 
@@ -398,7 +419,7 @@ As a result, the number of API calls scales only with the number of namespaces, 
 
 When a connection error occurs, Pods of namespaces not yet fetched in that cycle are not fetched either, and are treated as failed fetches. The client retries up to 3 times, so a single fetch takes about 12 seconds when the API server is unreachable, and repeating this for each namespace could exceed the liveness probe threshold. API errors (such as 403) return immediately and may be specific to one namespace, so fetching continues for the other namespaces. As a result, if fetching for a particular namespace causes a connection error every time, `node_name` recording and image pull failure detection do not progress for the namespaces after it (the same constraint as connection errors when deleting K8s Jobs, see §3 Step 9).
 
-When a fetch fails, `node_name` recording treats the affected Job's node name as empty and fetches it again from the next cycle onward (see §4.3.1). Image pull failure detection distinguishes this from "no Pod exists", and the stall guard defers the requeue (see §3 Step 10).
+When a fetch fails, `node_name` recording treats the affected Job's node name as empty and fetches it again from the next cycle onward (see §4.3.1). The never-started check treats the job as unconfirmed, and usage is added. Image pull failure detection distinguishes this from "no Pod exists", and the stall guard defers the requeue (see §3 Step 10).
 
 ### 5.5 Configuration
 

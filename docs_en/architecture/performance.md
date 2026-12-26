@@ -87,7 +87,7 @@ The following countermeasures control the Watcher's resident memory (see [watche
 | K8s Job pagination + lightweight dataclass conversion | `list_job_for_all_namespaces()` | Reduces memory per object to about 1/10, also suppresses parse-time peak |
 | DaemonSet Pod per-page aggregation | `list_pod_for_all_namespaces()` (node_sync) | Avoids retaining Pod lists larger than the page size in memory at once |
 | Narrowed DB query scope | DB reads in Step 2 / Step 8 | Read only Jobs corresponding to K8s Jobs, or only columns required for existence checks |
-| Per-namespace batching of `list_namespaced_pod()` | `node_name` recording and image pull failure detection during reconcile | API calls scale with namespace count, not Job count. At most one `V1PodList` held at a time |
+| Per-namespace batching of `list_namespaced_pod()` | `node_name` recording, the never-started check, and image pull failure detection during reconcile | API calls scale with namespace count, not Job count. At most one `V1PodList` held at a time |
 
 With these countermeasures, the Watcher's peak memory usage is expected to stay below 256Mi up to about 5,000 concurrently existing Jobs (in actual operation, the memory limit is set to 1Gi as an additional safety margin).
 
@@ -343,7 +343,7 @@ The `jobs` table has only a few thousand to tens of thousands of rows, and the `
 
 | Table | Estimated rows | Update frequency |
 |---|---|---|
-| `namespace_daily_usage` | users × flavors × window days (e.g., 200 × 2 × 7 = 2,800 rows) | At Job RUNNING transition. For short jobs that complete without being observed as RUNNING, recorded as fallback at SUCCEEDED/FAILED transitions |
+| `namespace_daily_usage` | users × flavors × window days (e.g., 200 × 2 × 7 = 2,800 rows) | At Job RUNNING transition. For short jobs that complete without being observed as RUNNING, recorded as fallback at SUCCEEDED/FAILED transitions (except when confirmed as never started) |
 | `node_resources` | Compute nodes (10-50 rows) | Every 300 seconds |
 | `flavor_quotas` | flavors (2-5 rows) | Every 300 seconds |
 | `namespace_resource_quotas` | User namespaces (20-200 rows) | Every 10 seconds |

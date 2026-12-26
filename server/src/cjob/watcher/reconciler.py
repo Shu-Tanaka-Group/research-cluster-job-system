@@ -249,6 +249,10 @@ class JobPods:
     node_names: list[str] = field(default_factory=list)
     image_pull_failures: list[ImagePullFailure] = field(default_factory=list)
     has_ready_pod: bool = False
+    # Finished Pods, split by whether they are confirmed to have never started a
+    # container.
+    unstarted_pod_count: int = 0
+    other_finished_pod_count: int = 0
 
 
 def _image_pull_failures(pod: k8s_client.V1Pod) -> list[ImagePullFailure]:
@@ -275,15 +279,33 @@ def _image_pull_failures(pod: k8s_client.V1Pod) -> list[ImagePullFailure]:
     return failures
 
 
+def _never_started(pod: k8s_client.V1Pod) -> bool:
+    """Whether the Pod is confirmed to have failed before any container started.
+
+    A Pod rejected by its node has no container statuses. A container that
+    failed to start has the Unix epoch as its start time. A missing start time
+    proves nothing: kubelet lost track of the container, which may have run
+    (watcher.md §3 Step 2).
+    """
+    if pod.status.phase != "Failed":
+        return False
+    for container in pod.status.container_statuses or []:
+        terminated = container.state.terminated if container.state else None
+        started_at = terminated.started_at if terminated else None
+        if started_at is None or started_at.timestamp() > 0:
+            return False
+    return True
+
+
 class NamespacePodNodeResolver:
     """Resolve Pod information for K8s Jobs with a per-namespace cache.
 
     reconcile_cycle may need node names (RUNNING transition, sweep count
-    changes, jobs whose node name is missing) and image pull failures for many
-    Jobs in the same namespace. Rather than calling ``list_namespaced_pod()``
-    once per Job (N+1), this class caches what it needs from all Pods in a
-    namespace on the first lookup and serves subsequent lookups from memory.
-    See watcher.md §5.4.
+    changes, jobs whose node name is missing), image pull failures and the
+    number of Pods that never started for many Jobs in the same namespace.
+    Rather than calling ``list_namespaced_pod()`` once per Job (N+1), this class
+    caches what it needs from all Pods in a namespace on the first lookup and
+    serves subsequent lookups from memory. See watcher.md §5.4.
     """
 
     def __init__(self) -> None:
@@ -340,6 +362,10 @@ class NamespacePodNodeResolver:
             if meta.deletion_timestamp is not None or pod.status is None:
                 continue
             job_pods.image_pull_failures.extend(_image_pull_failures(pod))
+            if _never_started(pod):
+                job_pods.unstarted_pod_count += 1
+            elif pod.status.phase in ("Succeeded", "Failed"):
+                job_pods.other_finished_pod_count += 1
             if any(
                 cond.type == "Ready" and cond.status == "True"
                 for cond in pod.status.conditions or []
@@ -358,6 +384,25 @@ def _merge_node_names(existing: str | None, new_names: list[str]) -> str | None:
     if not current:
         return None
     return ",".join(sorted(current))
+
+
+def _confirmed_unstarted(kj: LightK8sJob, pods: JobPods | None) -> bool:
+    """Whether none of the Job's finished tasks ever started a container.
+
+    False if this cannot be confirmed, e.g. because the Pod fetch failed
+    (``pods`` is None) or some failed Pods are gone, so that a job that has run
+    never escapes usage accounting (watcher.md §3 Step 2).
+
+    The Pods are listed after the Job, so they may include unstarted Pods that
+    ``kj.failed`` does not count yet. Comparing the numbers is therefore not
+    enough: no other Pod may have finished either.
+    """
+    if pods is None or kj.succeeded or not kj.failed:
+        return False
+    return (
+        pods.unstarted_pod_count >= kj.failed
+        and pods.other_finished_pod_count == 0
+    )
 
 
 def _record_resource_usage(session: Session, job: Row):
@@ -612,7 +657,11 @@ def _fail_image_pull_errors(
         # Short sweep tasks may have finished without RUNNING being observed.
         # Without this, a sweep in which only some Pods fail to pull would run
         # tasks that are never accounted for.
-        ran_tasks = job.started_at is None and (kj.succeeded or kj.failed)
+        ran_tasks = (
+            job.started_at is None
+            and (kj.succeeded or kj.failed)
+            and not _confirmed_unstarted(kj, pods)
+        )
         last_error = f"image pull failed: {fatal.reason} (image: {fatal.image})"
         if _fail_job(
             session, ns, jid, "DISPATCHED", last_error,
@@ -907,8 +956,10 @@ def _run_steps(
             continue
 
         # Usage is recorded on RUNNING, or on completion if RUNNING was never
-        # observed.
+        # observed, unless the job is confirmed to have failed without starting.
         record_usage = new_status is not None and db_job.started_at is None
+        if record_usage and new_status == "FAILED":
+            record_usage = not _confirmed_unstarted(kj, pod_resolver.get(ns, kj_name))
         updated = _update_job(
             session, ns, jid, old_status, values,
             event_type=new_status,
