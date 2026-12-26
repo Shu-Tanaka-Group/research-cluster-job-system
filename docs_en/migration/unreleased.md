@@ -58,3 +58,17 @@ cjobctl config show | grep -E 'RESOURCE_QUOTA_SYNC_INTERVAL_SEC|FAIR_SHARE_WINDO
 ```
 
 Dispatcher and Submit API are restarted automatically when Step 4 is applied, because their Deployments change.
+
+## Apply the Shortened Watcher Liveness Probe
+
+> Related: issue #223
+
+The livenessProbe in the Watcher Deployment has been changed to `periodSeconds: 10` / `failureThreshold: 3`. The change that secures the grace time right after startup is in the Watcher image, so re-apply the Watcher Deployment with `?ref=` and `newTag` set to the same version, as described in Step 4 of the [standard migration procedures](../migration.md). Combining the new Deployment with the old image shortens the time allowed for the first cycle to about 50 seconds, and the Watcher may restart repeatedly.
+
+After applying, confirm that the Watcher is not restarting repeatedly (`RESTARTS` does not keep increasing).
+
+```bash
+kubectl get pod -n cjob-system -l app=watcher
+```
+
+If you have set `TTL_SECONDS_AFTER_FINISHED` shorter than the default (300), jobs that complete while the Watcher is stopped are more likely to be recorded as FAILED. Check whether the relationship in [watcher.md](../architecture/watcher.md) §3 is satisfied.

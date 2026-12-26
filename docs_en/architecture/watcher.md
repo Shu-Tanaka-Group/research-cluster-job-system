@@ -17,7 +17,7 @@ The Watcher / Reconciler reflects the execution state on the Kubernetes side int
 - Correcting discrepancies between DB and Kubernetes
 - Providing Prometheus counter metrics (`cjob_jobs_completed_total` / `cjob_jobs_unschedulable_requeued_total`) via the `/metrics` endpoint on `WATCHER_METRICS_PORT`
 
-The Watcher's main loop touches the `/tmp/liveness` file upon completion of each scan cycle. Kubernetes' Liveness probe checks the last modification time of this file to detect loop stoppage and trigger a restart (see [deployment.md](../deployment.md) §13.5).
+The Watcher touches the `/tmp/liveness` file before the main loop starts and upon completion of each scan cycle. It is also touched before the loop starts because the first cycle takes longer when recovering with work that accumulated during downtime. With only the touch upon cycle completion, the file would not exist until the first cycle finishes, so the probe would keep failing and the Watcher could restart repeatedly. Kubernetes' Liveness probe checks the last modification time of this file to detect loop stoppage and trigger a restart (see [deployment.md](../deployment.md) §13.5).
 
 The Watcher retrieves the namespace directly from the `cjob.io/namespace` label on K8s Jobs, so it does not depend on namespace naming conventions (the Watcher only reads existing labels and does not construct namespace names).
 
@@ -170,9 +170,30 @@ When this step requeues a stalled job to `QUEUED`, the job drops out of the Disp
 
 `WATCHER_DISPATCH_GRACE_SEC` must be set to at least twice the Watcher's scan cycle interval (`DISPATCH_BUDGET_CHECK_INTERVAL_SEC`). This ensures that a K8s Job created by the Dispatcher mid-cycle is guaranteed to appear in the next cycle's K8s Job list. The current settings (grace 30 seconds vs cycle interval 10 seconds) provide a 3x safety margin.
 
-**Relationship between `ttlSecondsAfterFinished` and scan cycle interval:**
+**Relationship between `ttlSecondsAfterFinished` and Watcher downtime:**
 
-`ttlSecondsAfterFinished` must be set sufficiently longer than the Watcher's scan cycle interval (currently sharing `DISPATCH_BUDGET_CHECK_INTERVAL_SEC`). If the TTL is too short, K8s Jobs that complete during a temporary Watcher stoppage (restart, failure, etc.) may be deleted by the TTL, causing Step 8 to record successfully completed jobs as FAILED. The current settings (TTL 300 seconds vs cycle interval 10 seconds) provide sufficient headroom even for Watcher restarts (typically 1–2 minutes). When changing the TTL or cycle interval, maintain this relationship.
+If a K8s Job that completed while the Watcher was stopped is deleted by the TTL before the first list retrieval after recovery, Step 8 records the successfully completed job as FAILED. To avoid this, the following relationship must be maintained.
+
+```
+TTL > maximum liveness detection time + Pod restart time + processing time of one cycle
+
+maximum liveness detection time = threshold + periodSeconds × failureThreshold
+```
+
+The values under the current settings are as follows (see [deployment.md](../deployment.md) §13.5 for the probe parameters).
+
+| Item | Value |
+|---|---|
+| TTL (`TTL_SECONDS_AFTER_FINISHED`) | 300 seconds |
+| Maximum liveness detection time | 120 + 10 × 3 = 150 seconds |
+| Pod restart time (estimate, including the 30-second termination grace period) | 60–120 seconds |
+| Headroom (before subtracting the processing time of one cycle) | 300 − 150 − 60–120 = 30–90 seconds |
+
+The processing time of one cycle (excluding the wait between cycles) is included because jobs that complete after the last cycle before the stoppage retrieved its list, but before it touched the file, are also not detected until after recovery.
+
+When changing the TTL, the probe parameters, or `DISPATCH_BUDGET_CHECK_INTERVAL_SEC`, maintain this relationship.
+
+**Residual risk:** If the time from the Watcher stopping until its recovery exceeds the TTL, jobs that completed in the meantime may be recorded as FAILED even though they completed successfully. This can happen when a restart takes longer than expected (node failure, slow image pull, crash loop, etc.). Extending the TTL would increase the headroom, but completed K8s Jobs would also remain longer, so the TTL is kept at 300 seconds to reduce cluster resource usage, and this risk is accepted
 
 **Terminal state regression guard:**
 

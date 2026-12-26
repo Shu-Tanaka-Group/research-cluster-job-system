@@ -185,7 +185,9 @@ The Dispatcher scans PostgreSQL to select QUEUED jobs and creates Kubernetes Job
 - Updates DB state on success or failure
 - Resets DISPATCHING state on startup
 
-The Dispatcher's main loop touches the `/tmp/liveness` file upon completion of each scan cycle. Kubernetes' Liveness probe checks the last modification time of this file to detect loop stalls and trigger a restart (see [deployment.md](../deployment.md) §13.4).
+The Dispatcher's main loop touches the `/tmp/liveness` file after dispatching each job and upon completion of each scan cycle. Kubernetes' Liveness probe checks the last modification time of this file to detect loop stoppage and trigger a restart (see [deployment.md](../deployment.md) §13.4).
+
+Because the file is touched per job, the number of jobs dispatched in one cycle (`DISPATCH_BATCH_SIZE`) does not affect the probe threshold. The longest interval between touches runs from the completion of a cycle until the first job of the next cycle has been dispatched (the `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` wait + fetching and filtering candidates + one dispatch). `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` must therefore be set sufficiently shorter than the probe threshold (120 seconds).
 
 ```text
 dispatch_budget(namespace, flavor) = dispatch_limit - active_jobs_in_db(namespace, flavor)
@@ -279,6 +281,8 @@ class Dispatcher:
             candidates = candidates[:self.batch_size]
             for job in candidates:
                 self.dispatch(job)
+                touch("/tmp/liveness")   # See §2.1
+            touch("/tmp/liveness")
             time.sleep(self.check_interval)
 
     def dispatch(self, job):

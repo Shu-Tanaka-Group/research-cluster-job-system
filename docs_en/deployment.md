@@ -466,7 +466,7 @@ Source: [`dispatcher/deployment.yaml`](../k8s/base/dispatcher/deployment.yaml)
 
 Key design points:
 - Replica fixed at 1 (multiple replicas would cause duplicate dispatching)
-- Liveness probe uses file timestamp method: the main loop touches `/tmp/liveness` every `DISPATCH_BUDGET_CHECK_INTERVAL_SEC`, and if the last update was more than 120 seconds ago, the loop is considered stopped and a restart is triggered
+- Liveness probe uses file timestamp method: the main loop touches `/tmp/liveness` after dispatching each job and upon completion of each cycle, and if neither makes progress for 120 seconds or more, the loop is considered stopped and a restart is triggered. Increasing `DISPATCH_BATCH_SIZE` does not require changing the threshold (see [dispatcher.md](architecture/dispatcher.md) §2.1)
 - Uses `dispatcher-sa` (shared with Watcher, see §9)
 
 ### 13.5 Watcher Deployment
@@ -475,7 +475,8 @@ Source: [`watcher/deployment.yaml`](../k8s/base/watcher/deployment.yaml)
 
 Key design points:
 - Replica fixed at 1 (multiple replicas would cause duplicate DB updates)
-- Liveness probe uses file timestamp method: the main loop periodically touches `/tmp/liveness`, and if the last update was more than 120 seconds ago, the loop is considered stopped and a restart is triggered
+- Liveness probe uses file timestamp method: `/tmp/liveness` is touched before the main loop starts and upon completion of each cycle, and if the last update remains 120 seconds or more in the past, the loop is considered stopped and a restart is triggered
+- The Liveness probe uses `periodSeconds: 10` / `failureThreshold: 3`. This keeps the detection of a stoppage within 150 seconds (120 + 10 × 3) so that the Watcher can recover before the K8s Job TTL (300 seconds) expires (see "Relationship between `ttlSecondsAfterFinished` and Watcher downtime" in [watcher.md](architecture/watcher.md) §3). On the other hand, if one cycle including the wait takes longer than about 140 seconds, the Watcher is restarted even though it is working normally
 - Specifies `serviceAccountName: dispatcher-sa` to share the ServiceAccount with Dispatcher (see §9)
 - Resource settings: `requests.memory: 128Mi` / `limits.memory: 1Gi`. Pagination and lightweight dataclass conversion of K8s Job fetches (see [watcher.md](architecture/watcher.md) §5) keep steady-state memory usage under 256Mi, but the limit is set to 1Gi as a safety margin for bursts with thousands of concurrent Jobs
 
