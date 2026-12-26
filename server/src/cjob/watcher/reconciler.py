@@ -48,6 +48,7 @@ JOB_COLUMNS = (
     Job.k8s_job_name,
     Job.dispatched_at,
     Job.started_at,
+    Job.finished_at,
     Job.node_name,
     Job.unschedulable_count,
     Job.completions,
@@ -437,8 +438,23 @@ def _confirmed_unstarted(kj: LightK8sJob, pods: JobPods | None) -> bool:
     )
 
 
+def _has_run(kj: LightK8sJob, pods: JobPods | None) -> bool:
+    """Whether any task of a job that was never observed as RUNNING has run.
+
+    Decides whether to charge a job whose K8s Job is about to be deleted. The
+    Pods reveal containers that the Job's counts do not reflect yet. If the Pod
+    fetch failed (``pods`` is None), only the counts are used, so that a job that
+    was merely waiting for a node is not charged (watcher.md §3 Step 2).
+    """
+    if kj.ready or kj.succeeded:
+        return True
+    if pods is not None and pods.has_possibly_run_pod:
+        return True
+    return bool(kj.failed) and not _confirmed_unstarted(kj, pods)
+
+
 def _record_resource_usage(session: Session, job: Row):
-    """Add resource usage to namespace_daily_usage on RUNNING transition."""
+    """Add the job's resource usage to namespace_daily_usage."""
     parallelism = job.parallelism if job.completions is not None else 1
     delta_cpu = job.time_limit_seconds * job.cpu_millicores * parallelism
     delta_mem = job.time_limit_seconds * job.memory_mib * parallelism
@@ -558,6 +574,38 @@ def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _delete_unwanted_k8s_job(
+    session: Session,
+    job: Row,
+    kj: LightK8sJob,
+    pod_resolver: NamespacePodNodeResolver,
+):
+    """Delete the K8s Job of a CANCELLED or DELETING job (watcher.md §3 Steps 5, 6).
+
+    A job can be cancelled after it started but before the Watcher observed
+    RUNNING, so its usage may still have to be recorded. ``started_at`` is set in
+    the same transaction to keep a retried deletion from recording it again. A job
+    with ``finished_at`` was already settled when it finished.
+    """
+    if (
+        job.started_at is None
+        and job.finished_at is None
+        and _has_run(kj, pod_resolver.get(job.namespace, kj.uid))
+    ):
+        if not _update_job(
+            session, job.namespace, job.job_id, job.status,
+            {"started_at": func.now()},
+            usage_job=job,
+        ):
+            # Keep the K8s Job: the next cycle needs it to decide again.
+            return
+        logger.info(
+            "Recorded usage of %s/%d: it ran before RUNNING was observed",
+            job.namespace, job.job_id,
+        )
+    _delete_k8s_job(job.namespace, kj.name)
 
 
 def _enforce_time_limits(
@@ -689,11 +737,7 @@ def _fail_image_pull_errors(
         # Short sweep tasks may have finished without RUNNING being observed.
         # Without this, a sweep in which only some Pods fail to pull would run
         # tasks that are never accounted for.
-        ran_tasks = (
-            job.started_at is None
-            and (kj.succeeded or kj.failed)
-            and not _confirmed_unstarted(kj, pods)
-        )
+        ran_tasks = _has_run(kj, pods)
         last_error = f"image pull failed: {fatal.reason} (image: {fatal.image})"
         if _fail_job(
             session, ns, jid, "DISPATCHED", last_error,
@@ -708,6 +752,7 @@ def _requeue_stalled_dispatched(
     session: Session,
     k8s_map: dict[tuple[str, int], LightK8sJob],
     db_jobs: dict[tuple[str, int], Row],
+    pod_resolver: NamespacePodNodeResolver,
     *,
     timeout_sec: int,
     backoff_max_sec: int,
@@ -726,13 +771,18 @@ def _requeue_stalled_dispatched(
     DISPATCHED job with no K8s Job belongs to Step 8 (FAILED transition), and
     requeueing it here would disable that self-healing path.
 
-    The detection is purely time based; Pod conditions are not inspected (see
-    watcher.md §3 Step 10 for the rationale). Two results of Step 11 modify it:
+    The detection is purely time based; why a Pod is not placed is not inspected
+    (see watcher.md §3 Step 10 for the rationale). Jobs whose Pods show that they
+    started after the K8s Jobs were listed are left to the next cycle, which
+    observes them as RUNNING or finished. Two results of Step 11 also modify it:
     jobs in ``guard_exempt`` are skipped, and jobs in ``pods_unknown`` get
     ``pods_unknown_extra_sec`` more, because a failed Pod fetch hides whether
     Step 11 is still waiting for them. The K8s Job is deleted first and
     the DB is only updated once the deletion succeeded, so a delete failure
     can never leave a surviving Job running behind a QUEUED DB row.
+
+    Some tasks of a sweep may have run without RUNNING being observed. They are
+    charged here and again when the requeued job reruns them.
 
     ``db_jobs`` is the map reconcile_cycle already loaded for the observed
     K8s Jobs, so this step needs no DB query of its own (watcher.md §5.3).
@@ -764,6 +814,14 @@ def _requeue_stalled_dispatched(
             )
             continue
 
+        pods = pod_resolver.get(ns, kj.uid)
+        ran_tasks = _has_run(kj, pods)
+        if pods is not None and pods.has_ready_pod:
+            continue
+        # A sweep may have finished some tasks and still be stalled on the rest.
+        if ran_tasks and job.completions is None:
+            continue
+
         if not _delete_k8s_job(ns, k8s_job_name):
             # Retry on the next cycle; the job stays DISPATCHED until the
             # K8s Job is confirmed gone.
@@ -793,6 +851,7 @@ def _requeue_stalled_dispatched(
                 "attempt": attempt,
                 "backoff_sec": backoff,
             },
+            usage_job=job if ran_tasks else None,
         ):
             JOBS_UNSCHEDULABLE_REQUEUED_TOTAL.inc()
             logger.info(
@@ -901,23 +960,18 @@ def _run_steps(
 
     # Process each K8s Job
     for (ns, jid), kj in k8s_map.items():
-        kj_name = kj.name
         db_job = db_jobs.get((ns, jid))
 
         if db_job is None:
             # Orphan K8s Job: no DB record
-            logger.warning("Orphan K8s Job detected: %s/%s (job_id=%d)", ns, kj_name, jid)
-            _delete_k8s_job(ns, kj_name)
+            logger.warning("Orphan K8s Job detected: %s/%s (job_id=%d)", ns, kj.name, jid)
+            _delete_k8s_job(ns, kj.name)
             continue
 
-        # Handle CANCELLED jobs: delete K8s Job, keep DB status
-        if db_job.status == "CANCELLED":
-            _delete_k8s_job(ns, kj_name)
-            continue
-
-        # Handle DELETING jobs: Phase 1 - delete K8s Job
-        if db_job.status == "DELETING":
-            _delete_k8s_job(ns, kj_name)
+        # Handle CANCELLED and DELETING (Phase 1) jobs: delete the K8s Job, keep
+        # the DB status
+        if db_job.status in ("CANCELLED", "DELETING"):
+            _delete_unwanted_k8s_job(session, db_job, kj, pod_resolver)
             continue
 
         old_status = db_job.status
@@ -1028,6 +1082,7 @@ def _run_steps(
         session,
         k8s_map,
         db_jobs,
+        pod_resolver,
         timeout_sec=dispatch_timeout_sec,
         backoff_max_sec=dispatch_backoff_max_sec,
         guard_exempt=guard_exempt,

@@ -390,7 +390,7 @@ Cancel a job.
 | `SUCCEEDED` / `FAILED` / `CANCELLED` | No change needed. Returned as `skipped` |
 | `DELETING` | Reset in progress, no change needed. Returned as `skipped` |
 
-After deleting the K8s Job, the Watcher confirms that the DB status is `CANCELLED` and maintains that state (does not transition to `FAILED`).
+After deleting the K8s Job, the Watcher confirms that the DB status is `CANCELLED` and maintains that state (does not transition to `FAILED`). Even if the job is cancelled before the Watcher observes `RUNNING`, usage is added if its tasks have run (see [watcher.md](watcher.md) §3 Step 5).
 
 ### Conflicts with Other State Changes
 

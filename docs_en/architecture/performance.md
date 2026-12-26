@@ -72,6 +72,8 @@ In addition to the above periodic sync, the Watcher calls `list_namespaced_pod()
 
 Image pull failure detection ([watcher.md](watcher.md) §3 Step 11) also uses `list_namespaced_pod()`. It is called only for namespaces that have DISPATCHED jobs whose Pods have not started yet (`status.active > 0` and `status.ready == 0`), at most once per namespace per cycle. It shares its cache with the `node_name` retrieval above, so needing both in the same namespace does not add calls. Jobs waiting for Kueue to admit them have `active` 0, so calls hardly increase even when congestion leaves more jobs waiting for admission. On the other hand, while there are admitted jobs waiting for a free node or pulling their image, a call is made every cycle. The maximum is one call per user namespace every 10 seconds.
 
+In addition, `list_namespaced_pod()` is used when deleting the K8s Job of a job that was cancelled, reset, or requeued before `RUNNING` was observed, to judge whether the job ran (see [watcher.md](watcher.md) §3 Step 2). The impact is small because the cache is shared and no call is made in the next cycle once the K8s Job has been deleted.
+
 DB writes are all UPSERTs (row count = number of nodes, namespaces, or flavors), and load is negligible since only a few dozen rows are involved.
 
 The likelihood of these sync processes becoming a bottleneck is extremely low not only at the current scale (about 10 users) but also at the hundreds-of-users scale.
@@ -343,7 +345,7 @@ The `jobs` table has only a few thousand to tens of thousands of rows, and the `
 
 | Table | Estimated rows | Update frequency |
 |---|---|---|
-| `namespace_daily_usage` | users × flavors × window days (e.g., 200 × 2 × 7 = 2,800 rows) | At Job RUNNING transition. For short jobs that complete without being observed as RUNNING, recorded as fallback at SUCCEEDED/FAILED transitions (except when confirmed as never started) |
+| `namespace_daily_usage` | users × flavors × window days (e.g., 200 × 2 × 7 = 2,800 rows) | Once per run of a job (see [database.md](database.md) §5.2 for the conditions) |
 | `node_resources` | Compute nodes (10-50 rows) | Every 300 seconds |
 | `flavor_quotas` | flavors (2-5 rows) | Every 300 seconds |
 | `namespace_resource_quotas` | User namespaces (20-200 rows) | Every 10 seconds |

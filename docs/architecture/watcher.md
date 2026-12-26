@@ -101,13 +101,32 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
    - ステップ 11 で、実行済みのタスクの Pod がすでに削除されており、かつ K8s Job 一覧の取得後に別の Pod が起動に失敗すると、その Pod の数で `status.failed` が満たされ、実行済みの sweep でも加算されない。イメージ pull 失敗とも重なる必要があり、まれであるため許容する
    - コンテナランタイムが cri-dockerd の場合、起動に失敗したコンテナの `startedAt` に作成時刻が入るため、起動失敗を検出できず加算される
 
+   **実行の判定:** status が `DISPATCHED` であっても、タスクが実行済みの場合がある。実行の開始から Watcher が観測するまでに時間差があり、短時間のタスクは `RUNNING` を観測する前に終わりうるためである。そこで、`RUNNING` を観測していないジョブの K8s Job を削除するとき（ステップ 5・6・10・11）は、次の条件で実行の有無を判定する。いずれかを満たせば実行されたものとして扱い、完了フォールバックと同じ計算で使用量を加算する。
+
+   - K8s Job の `status.ready` または `status.succeeded` が 1 以上である
+   - 実行された可能性のある Pod がある（「未起動の判定」の 3 つ目の条件と同じ基準）
+   - `status.failed` が 1 以上で、「未起動の判定」に該当しない
+
+   K8s Job の値だけでなく Pod も見るのは、値に反映される前の起動や終了を拾うためである。Pod の取得に失敗した場合は、K8s Job の値だけで判定する。すべて 0 であれば実行されていないとみなす。「確認できない場合も加算する」という原則（[database.md](database.md) §5.2）の例外とするのは、配置や pull を待っていただけのジョブに、制限時間分の全量を加算しないためである。
+
+   想定される制約: Pod の取得から K8s Job の削除までの間に始まったタスクは検知できない。実行できる時間はごく短いため許容する。
+
 3. `cjob.io/job-id` ラベルと `cjob.io/namespace` ラベルから対応する `job_id` を特定する（`k8s_job_name` による照合は使用しない）
 4. DB 状態を更新する。ただし DB の status が `CANCELLED` または `DELETING` のジョブは上書きしない（K8s 側が完了・失敗していても DB の意図的な状態を維持する）。なお `HELD` ジョブは K8s Job が未作成のためこのステップの対象にならない。サイクルの途中で行われたキャンセルなども、「ジョブの更新とキャンセルの競合」（本節の末尾）の規則により上書きしない
 5. DB の status が `CANCELLED` のジョブに対応する K8s Job が存在する場合は削除する（K8s Job 削除後も DB の status は `CANCELLED` のまま維持する）
+
+   **削除前の使用量の記録:** `RUNNING` を観測する前にキャンセルされたジョブが加算を免れないよう、`started_at` と `finished_at` がどちらも NULL で、ステップ 2 の「実行の判定」に該当するジョブには、K8s Job を削除する前に使用量を加算する。ステップ 6 のフェーズ 1 でも同じ処理を行う。
+
+   - **`started_at` の記録**: 加算と同じトランザクションで `started_at` に現在時刻を設定し、加算済みの印とする。K8s Job の削除に失敗して次のサイクルで再び処理しても、二重に加算しない。値は実際の開始より遅れることがある
+   - **`finished_at` を見る理由**: `RUNNING` を観測せずに終了したジョブは、`started_at` が NULL のまま、終了時に加算の要否を判定済みである。`cjob reset` で `DELETING` になったときに再び加算しないよう、`finished_at` で区別する。`CANCELLED` への遷移では `finished_at` を設定しない
+   - **処理順序**: ステップ 9 と違い、DB の更新を削除より先に行う。削除を先にすると、commit の前に Watcher がクラッシュした場合に、判定に使う K8s Job が失われて加算できなくなる。status は変更しないため、削除に失敗して K8s Job が残っても、ステップ 9 のような不整合は起きない
+   - **更新件数が 0 の場合**: 読み込んだ後に status が変わっている（`CANCELLED` → `DELETING` など）。K8s Job を削除せず、次サイクルで判定し直す
+
+   想定される制約: `cjob cancel` の直後に `cjob delete` でジョブを削除すると、DB の行がなくなるため、K8s Job はステップ 7 で orphan Job として削除され、使用量は加算されない。加算を免れる計算は 1 回あたり 1 スキャンサイクル（約 10 秒）× 並列数に限られ、毎回 dispatch と Pod の起動を待つ必要があるため、故意に繰り返せることを含めて許容する。
 6. DB の status が `DELETING` のジョブを二フェーズで処理する
 
    **フェーズ 1（削除要求）：**
-   対応する K8s Job が存在する場合は削除する（`propagation_policy="Background"` で Pod も連動削除）
+   対応する K8s Job が存在する場合は、ステップ 5 と同じく必要なら使用量を加算したうえで削除する（`propagation_policy="Background"` で Pod も連動削除）
 
    **フェーズ 2（完了確認とクリーンアップ）：**
    次以降のスキャンサイクルで、namespace 内の全 `DELETING` ジョブについて対応する K8s Job が K8s 上に存在しないことを確認する。全件の K8s Job が消滅していた場合、以下を**単一トランザクション**で実行する。
@@ -119,7 +138,7 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
 
    （`propagation_policy="Background"` の削除は非同期で完結するため、フェーズ 1 と同一サイクルでフェーズ 2 を実行してはならない）
 
-7. `cjob.io/job-id` ラベルに対応する DB レコードが存在しない K8s Job（orphan Job）は削除する
+7. `cjob.io/job-id` ラベルに対応する DB レコードが存在しない K8s Job（orphan Job）は削除する。加算に必要な情報が DB にないため、使用量は加算しない（ステップ 5 の制約を参照）
 8. DB 上で DISPATCHED / RUNNING だが、対応する K8s Job が K8s 上に存在しないジョブを FAILED に遷移させる（`last_error` に `"K8s Job not found (TTL expired or manually deleted)"` を設定し、`finished_at` を現在時刻に設定する）。これにより `ttlSecondsAfterFinished` による K8s Job の自動削除や、手動削除によって DB と K8s の状態が乖離した場合に自動修復される
 
    **Dispatcher grace period:** DISPATCHED ジョブのうち `dispatched_at` が「サイクルの開始時刻 − `WATCHER_DISPATCH_GRACE_SEC`」より新しいものは対象外とする。本ステップの実行時刻ではなくサイクルの開始時刻（K8s Job 一覧の取得直後）を基準にするのは、途中の API 呼び出しに時間がかかっても猶予期間が短くならないようにするためである。Dispatcher がジョブを投入した直後に Watcher が reconcile サイクルを回すと、そのサイクルの先頭で取得した K8s Job 一覧には新しく作成された Job がまだ含まれない race が発生し、この保護が無いと新規ジョブが即座に FAILED として誤記録される。RUNNING ジョブには grace period を適用しない（1 度でも K8s Job を観測できていれば次サイクルでも観測できるため、消失は実際の削除を意味する）
@@ -168,13 +187,26 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
     - `dispatched_at IS NOT NULL` かつ `dispatched_at + WATCHER_DISPATCH_TIMEOUT_SEC < NOW()`
     - 当該サイクルで取得した K8s Job 一覧に対応する K8s Job が存在する
     - イメージ pull 失敗の検知（ステップ 11）が除外したジョブではない
+    - 実行を開始したジョブではない（後述の「実行を開始したジョブの除外」を参照）
 
     K8s Job が存在するものに限定するのは、K8s Job が消失しているジョブはステップ 8 の管轄（`FAILED` 遷移）であり、本ステップが差し戻してしまうとステップ 8 の自動修復が働かなくなるためである。
 
-    **配置不能の判定は経過時間のみで行う。** Pod の `status.conditions`（`PodScheduled=False` / reason `Unschedulable`）は参照しない。Pod の状態を使うのは、イメージ pull に失敗しているジョブを除外するときだけであり、その情報はステップ 11 から受け取る（本ステップでは Pod を取得しない）。経過時間のみで判定する理由は次のとおり。
+    **配置不能の判定は経過時間のみで行う。** Pod の `status.conditions`（`PodScheduled=False` / reason `Unschedulable`）は参照しない。Pod の状態を使うのは、イメージ pull に失敗しているジョブを除外するとき（その情報はステップ 11 から受け取る）と、実行の有無を確認するとき（実行を開始したジョブの除外と、使用量の判定）だけである。経過時間のみで判定する理由は次のとおり。
 
     - Kueue が admit していない（Pod がまだ存在しない）滞留も同じ経路で救済できる。最終防衛線としては原因を問わず拾えるほうが堅い
     - 差し戻しはジョブを失わない無害な操作であり、判定精度への要求が低い。閾値を十分に長く取ることで、時間のかかるイメージ pull や PVC の attach 待ちのような正常な起動遅延を巻き込まないようにする
+
+    **実行を開始したジョブの除外:** Watcher が K8s Job の一覧を取得した後にジョブが始まると、DB の status は `DISPATCHED` のままである。これを差し戻すと、実行中または終了直後のジョブを削除して最初から実行し直し、使用量も 2 回加算してしまう。そこで、削除の前に Pod を確認し、次のいずれかに該当するジョブは当該サイクルでは差し戻さない。次サイクル以降に、`RUNNING` または終了として DB に反映される。
+
+    - Ready の Pod がある
+    - 通常ジョブで、ステップ 2 の「実行の判定」に該当する
+
+    sweep を 2 つ目の条件の対象にしないのは、一部のタスクだけが終わり、残りの Pod が配置されない場合に差し戻すためである。
+
+    想定される制約:
+
+    - 停止したノードに実行済みの Pod が残っている通常ジョブは、Pod が削除されるまで `DISPATCHED` にとどまる場合がある。`cjob cancel` でキャンセルできる
+    - sweep の最後のタスクが終わり、終了が K8s Job に反映される前に本ステップが処理すると、差し戻して再実行する。該当する時間はごく短いため許容する
 
     **Pod の取得に失敗したサイクルでの見送り:** ステップ 11 で Pod を取得できなかったジョブは、イメージ pull に失敗しているのか、配置できていないのかが分からない。一時的な API エラーで前者を差し戻さないよう、`dispatched_at` からの経過時間が `WATCHER_DISPATCH_TIMEOUT_SEC + WATCHER_IMAGE_PULL_TIMEOUT_SEC`（デフォルト 40 分）に達するまで差し戻しを見送る。`WATCHER_DISPATCH_TIMEOUT_SEC` 以内に配置されたジョブは、遅くともこの時刻までにステップ 11 の閾値に達する。上限を設けるのは、取得の失敗が続く場合（RBAC の設定ミスによる 403 など）にも本ステップが機能するようにするためである。`status.active` が 0 のジョブは Pod がないと分かるため、見送りの対象にならない。
 
@@ -188,7 +220,9 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
     - `job_events` に `UNSCHEDULABLE` を追加する（`payload_json` に待機秒数と差し戻し回数を記録する、[database.md](database.md) §3.1 参照）
     - `cjob_jobs_unschedulable_requeued_total` をインクリメントする
 
-    `retry_count` は増やさない。滞留はジョブ自身の失敗ではなくクラスタ側の空き不足に起因するため、`DISPATCH_MAX_RETRIES` の retry budget を消費すべきではない（ResourceQuota race の `DEFERRED` と同じ思想、[dispatcher.md](dispatcher.md) §2.5 参照）。`k8s_job_name` / `dispatched_at` はそのまま残す（再 dispatch 時に Dispatcher が上書きする）。使用量（`namespace_daily_usage`）はジョブが実行されていないため加算しない。
+    `retry_count` は増やさない。滞留はジョブ自身の失敗ではなくクラスタ側の空き不足に起因するため、`DISPATCH_MAX_RETRIES` の retry budget を消費すべきではない（ResourceQuota race の `DEFERRED` と同じ思想、[dispatcher.md](dispatcher.md) §2.5 参照）。`k8s_job_name` / `dispatched_at` はそのまま残す（再 dispatch 時に Dispatcher が上書きする）。
+
+    **使用量:** ジョブが実行されていなければ、使用量（`namespace_daily_usage`）は加算しない。ただし、一部のタスクが終わり、残りの Pod が配置されない sweep のように、ステップ 2 の「実行の判定」に該当するジョブには加算する。差し戻したジョブは完了済みのタスクも含めて最初から実行し直すため、再実行時にも改めて加算する。加算が複数回になるのは、実際に複数回実行されたことに対応する。
 
     **無限ループの抑制:** 差し戻したジョブは次サイクルで Dispatcher の候補取得クエリの対象になるが、`retry_after` によりバックオフ期間中は候補から除外される（[dispatcher.md](dispatcher.md) §1.2）。per-node bin-packing プレチェックが「空いている」と誤判定し続ける構造的なケース（cjob 以外の Pod による占有、PVC の node affinity、max-pods 等）では dispatch → タイムアウト → 差し戻し のループになるが、バックオフが指数的に伸びるためサイクルとリソースの浪費は減衰し、事実上「クラスタが空くまで待つ」挙動になる。ジョブは `QUEUED` として生き続けるため、放置されて失われることはない。
 
@@ -233,7 +267,7 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
     - `job_events` に `FAILED` を追加する
     - `cjob_jobs_completed_total{status="failed"}` をインクリメントする
 
-    **使用量:** ジョブが実行されていないため、使用量（`namespace_daily_usage`）は加算しない。ただし、完了または失敗したタスクがある sweep（K8s Job の `status.succeeded > 0` または `status.failed > 0`）には、ステップ 2 の「未起動の判定」に該当する場合を除いて、完了フォールバックと同じ計算で加算する。短時間のタスクは Watcher が `RUNNING` を観測する前に完了しうるため、`DISPATCHED` であってもタスクが実行済みの場合がある。加算しないと、一部の Pod だけがイメージ pull に失敗する sweep を使って、使用量を記録せずにタスクを実行できてしまう。
+    **使用量:** ジョブが実行されていなければ、使用量（`namespace_daily_usage`）は加算しない。ただし、ステップ 2 の「実行の判定」に該当する sweep には加算する。加算しないと、一部の Pod だけがイメージ pull に失敗する sweep を使って、使用量を記録せずにタスクを実行できてしまう。
 
     **滞留ガードとの関係:** 本ステップは `PodScheduled` の時刻、滞留ガードは `dispatched_at` を起点とする。このため Kueue の admit 待ちとノードの空き待ちが長いと、本ステップの閾値に達する前に滞留ガードが発動し、再 dispatch のたびに経過時間が最初から数え直しになる。これを防ぐため、次のジョブを滞留ガードの対象から除外する。
 
@@ -289,7 +323,7 @@ TTL、probe のパラメータ、または `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` 
 
 **ジョブの更新とキャンセルの競合:**
 
-Watcher がジョブの行を読み込んでから更新するまでの間に、Submit API や `cjobctl` がジョブを `CANCELLED` や `DELETING` にしたり、行を削除したりする場合がある。Watcher がこれを上書きすると、キャンセルしたジョブが動き続けたり、再実行されたりする。これを防ぐため、ステップ 4・8〜11 と sweep の進捗（§4.1）の更新は、すべて次の規則に従う。
+Watcher がジョブの行を読み込んでから更新するまでの間に、Submit API や `cjobctl` がジョブを `CANCELLED` や `DELETING` にしたり、行を削除したりする場合がある。Watcher がこれを上書きすると、キャンセルしたジョブが動き続けたり、再実行されたりする。これを防ぐため、ステップ 4〜6・8〜11 と sweep の進捗（§4.1）の更新は、すべて次の規則に従う。
 
 - **条件付き更新**: `UPDATE jobs ... WHERE namespace = ... AND job_id = ... AND status = <読み込んだ status>` とし、読み込んだ後に状態が変わったジョブを更新しない
 - **付随する記録**: 使用量（`namespace_daily_usage`）と `job_events` は、更新が成立した場合だけ、同じトランザクションで記録する。Prometheus カウンターは commit の後にインクリメントする
@@ -301,8 +335,9 @@ Watcher がジョブの行を読み込んでから更新するまでの間に、
 | 中止したステップ | その後の処理 |
 |---|---|
 | ステップ 4 | 次サイクルのステップ 5・6 が K8s Job を削除する。行が削除されていれば、ステップ 7 が orphan Job として削除する |
+| ステップ 5・6 | K8s Job を削除せずに残す。次サイクルのステップ 5・6 が判定し直して削除する。行が削除されていれば、ステップ 7 が orphan Job として削除する |
 | ステップ 8 | K8s Job はすでに存在しない |
-| ステップ 9・10・11 | K8s Job は削除済みである。対象の `RUNNING` / `DISPATCHED` を Watcher 以外が変更するのは、キャンセルと `cjobctl system stop` だけであり、どちらも K8s Job を削除する操作なので、結果は変わらない |
+| ステップ 9・10・11 | K8s Job は削除済みである。対象の `RUNNING` / `DISPATCHED` を Watcher 以外が変更するのは、キャンセルと `cjobctl system stop` だけであり、どちらも K8s Job を削除する操作なので、状態は変わらない。ただし、ステップ 10・11 で実行済みと判定したジョブの使用量は加算されない。K8s Job の削除から更新までの短い間に限られるため許容する |
 
 ステップ 4 は `DISPATCHING` のジョブも対象にするため、Dispatcher が `DISPATCHED` に更新した場合にも中止する。このときは次サイクルのステップ 4 が改めて同期する。
 
@@ -366,11 +401,11 @@ K8s Job の `status.conditions` に従う（通常ジョブと同じロジック
 
 ### 4.4 リソース使用量の加算
 
-RUNNING 遷移時に `time_limit_seconds × リソース量 × parallelism` を加算する。同時に使用するリソースの最大量を反映し、DRF の公平性計算で sweep ジョブが適切に重く評価される。RUNNING を観測せず直接完了した場合は §3 の完了フォールバックにより同じ計算で使用量が加算される。RUNNING を観測しないままイメージ pull 失敗で FAILED になった場合も、完了または失敗したタスクがあれば同じ計算で加算する（§3 ステップ 11 参照）。どちらの場合も、§3 ステップ 2 の「未起動の判定」に該当すれば加算しない。一部のタスクだけが未起動の場合は、減額せず全量を加算する。
+RUNNING 遷移時に `time_limit_seconds × リソース量 × parallelism` を加算する。同時に使用するリソースの最大量を反映し、DRF の公平性計算で sweep ジョブが適切に重く評価される。RUNNING を観測しなかった場合の加算の条件は [database.md](database.md) §5.2 を参照。計算は同じである。一部のタスクだけが未起動の場合は、減額せず全量を加算する。
 
 ### 4.5 CANCELLED 時の処理
 
-通常ジョブと同じ流れで処理する。部分的に完了したタスクの `completed_indexes` / `failed_indexes` は、直前のポーリングサイクルで更新済みの値が DB に残る。
+通常ジョブと同じ流れで処理する。部分的に完了したタスクの `completed_indexes` / `failed_indexes` は、直前のポーリングサイクルで更新済みの値が DB に残る。使用量の扱いも通常ジョブと同じである（§3 ステップ 5 参照）。
 
 ## 5. メモリ使用量の制御
 
@@ -413,7 +448,7 @@ reconcile サイクルの DB 読み込みは以下の方針でメモリ常駐量
 
 ### 5.4 Pod 取得の namespace 単位バッチング
 
-reconcile 中の `node_name` 記録、未起動の判定（§3 ステップ 2）、イメージ pull 失敗の検知（§3 ステップ 11）は、`CoreV1Api.list_namespaced_pod()` で取得した Pod の情報を使用する。Job 単位で `label_selector=job-name=...` を指定して呼び出すと Job 数 × API 呼び出しの N+1 になるため、namespace 単位のキャッシュに統合する。
+reconcile 中の `node_name` 記録、未起動の判定と実行の判定（§3 ステップ 2）、イメージ pull 失敗の検知（§3 ステップ 11）は、`CoreV1Api.list_namespaced_pod()` で取得した Pod の情報を使用する。Job 単位で `label_selector=job-name=...` を指定して呼び出すと Job 数 × API 呼び出しの N+1 になるため、namespace 単位のキャッシュに統合する。
 
 - reconcile サイクル内で初めてその namespace の Pod が必要になった時点で `list_namespaced_pod(namespace, label_selector="job-name")` を 1 回だけ呼び出し、K8s Job の UID から、ノード名のリスト、イメージ pull 失敗の情報（reason・イメージ名・`PodScheduled` の時刻）のリスト、`Ready` の Pod の有無、未起動と確認できた Pod の数、実行された可能性のある Pod の有無をまとめた情報へのマップを構築する。生の Pod オブジェクトは構築後に破棄する
 - Pod と K8s Job は、名前ではなく UID で対応付ける。Pod の `metadata.ownerReferences` のうち `controller: true` のものの `uid` を、K8s Job の `metadata.uid` と照合する。K8s Job 名は、滞留ガードによる再 dispatch や、`cjob reset` でジョブ番号が 1 に戻った後の投入で再利用される。以前の K8s Job の Pod は終了猶予の間残るため、名前で対応付けると、以前の Pod のノード名や状態を新しいジョブのものとして扱ってしまう
@@ -424,7 +459,7 @@ reconcile 中の `node_name` 記録、未起動の判定（§3 ステップ 2）
 
 接続エラーが起きた場合は、そのサイクルではまだ取得していない namespace の Pod も取得せず、取得に失敗したものとして扱う。クライアントは最大 3 回再試行するため、API サーバーに接続できないときは 1 回の取得に約 12 秒かかる。namespace ごとに繰り返すと、liveness probe のしきい値を超えうるためである。API エラー（403 など）はすぐに返り、特定の namespace に固有の場合もあるため、他の namespace の取得を続ける。この扱いにより、特定の namespace の取得が毎回接続エラーになると、それより後の namespace では `node_name` の記録とイメージ pull 失敗の検知が進まない（K8s Job の削除の接続エラーと同じ制約、§3 ステップ 9 参照）。
 
-取得に失敗した場合、`node_name` の記録では該当 Job のノード名を空として扱い、次サイクル以降に再取得する（§4.3.1 参照）。未起動の判定では確認できないものとして扱い、使用量を加算する。イメージ pull 失敗の検知では「Pod が存在しない」と区別し、滞留ガードの差し戻しを見送る（§3 ステップ 10 参照）。
+取得に失敗した場合、`node_name` の記録では該当 Job のノード名を空として扱い、次サイクル以降に再取得する（§4.3.1 参照）。未起動の判定では確認できないものとして扱い、使用量を加算する。実行の判定では K8s Job の値だけで判定する。イメージ pull 失敗の検知では「Pod が存在しない」と区別し、滞留ガードの差し戻しを見送る（§3 ステップ 10 参照）。
 
 ### 5.5 設定
 
