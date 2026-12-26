@@ -137,10 +137,12 @@ scripts/verify-local-cluster.sh all
 | 1 | 全コンポーネントが Ready になり、再起動しない | Deployment の rollout が完了し、`STABLE_SECONDS` の経過後も Pod が入れ替わらず、再起動回数が 0 である。Dispatcher / Watcher は、livenessProbe のコマンドが成功し、メインループが直近 45 秒以内に 1 サイクルを完了している（livenessProbe による停止の検知には最大 210 秒かかるため、`/tmp/liveness` の更新時刻を直接確認する） |
 | 2 | ジョブが完了する | ユーザー namespace の Pod から Submit API にジョブを投入し、`SUCCEEDED` になる。標準出力が PVC 上のログに書かれている |
 | 3 | ログに異常がない | 全コンポーネントのログに `WARNING` 以上の行と traceback がない。`Config keys not set in ConfigMap` の警告、DB 接続エラー、RBAC の拒否（403）はいずれもこれに含まれる |
-| 4 | 任意キーがなくても起動する | ConfigMap を `RESOURCE_FLAVORS` のみにして再起動し、全コンポーネントが警告を出して Ready になる |
+| 4 | 任意キーがなくても起動する | ConfigMap を `RESOURCE_FLAVORS` のみにして再起動し、全コンポーネントが `Config keys not set in ConfigMap` の警告を出して Ready になる。その後の 20 秒間（メインループの約 2 サイクル）に再起動せず、ログにこの警告以外の `WARNING` 以上の行と traceback がない |
 | 5 | `RESOURCE_FLAVORS` がなければ起動しない | ConfigMap から `RESOURCE_FLAVORS` を削除して再起動し、全コンポーネントが `CreateContainerConfigError` になる |
 
 項目 2 は、項目 1 と 3 だけでは検出できない不具合を対象とする。Submit API の `/healthz` は DB と K8s API のどちらにも接続せず、Dispatcher はジョブを dispatch するまで K8s API を呼ばない。このため、Ready であることやログにエラーがないことは、DB 接続や RBAC が正しいことを意味しない。
+
+cjob の適用時には、PostgreSQL の再起動回数が 0 であることも確認する。スキーマの適用が途中で失敗すると、PostgreSQL は再起動して残りの適用を省略し、不完全なスキーマのまま起動するためである。
 
 ### 構成
 

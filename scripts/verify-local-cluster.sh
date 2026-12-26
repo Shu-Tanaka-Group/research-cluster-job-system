@@ -33,11 +33,14 @@ STABLE_SECONDS="${STABLE_SECONDS:-60}"
 # detected, and well above DISPATCH_BUDGET_CHECK_INTERVAL_SEC (checked by
 # server/tests/test_deployment_config.py).
 MAX_LOOP_AGE=45
+# About two cycles
+OPTIONAL_KEYS_SECONDS=20
 
 NS="cjob-system"
 USER_NS="verify-user"
 COMPONENTS="submit-api dispatcher watcher"
 IMAGE_TAG="local-verify"
+MISSING_KEYS_WARNING="Config keys not set in ConfigMap"
 
 log() { printf '\n==> %s\n' "$*"; }
 ok() { printf '  ok: %s\n' "$*"; }
@@ -77,17 +80,26 @@ check_tools() {
     fi
 }
 
-# Abort unless the dedicated kubeconfig points to the local verification cluster.
-assert_verify_cluster() {
-    local server nodes
+assert_local_server() {
+    local server
     [ -s "$VERIFY_KUBECONFIG" ] || die "$VERIFY_KUBECONFIG not found. Run '$0 down' and then '$0 up'"
     server="$(k config view --minify -o jsonpath='{.clusters[0].cluster.server}')"
     case "$server" in
         https://127.0.0.1:*) ;;
         *) die "refusing to continue: API server is '$server', not 127.0.0.1" ;;
     esac
-    # No stdin, because kubectl prompts for credentials when it has none
-    nodes="$(k get nodes --request-timeout=10s -o jsonpath='{.items[*].metadata.name}' </dev/null)" ||
+}
+
+# No stdin, because kubectl prompts for credentials when it has none
+node_names() { k get nodes --request-timeout=10s -o jsonpath='{.items[*].metadata.name}' </dev/null; }
+
+has_node() { [ -n "$(node_names)" ]; }
+
+# Abort unless the dedicated kubeconfig points to the local verification cluster.
+assert_verify_cluster() {
+    local nodes
+    assert_local_server
+    nodes="$(node_names)" ||
         die "cannot reach the verification cluster. Run '$0 up'"
     [ "$nodes" = "$CONTEXT" ] || die "refusing to continue: nodes are '$nodes', expected '$CONTEXT'"
 }
@@ -104,6 +116,9 @@ start_cluster() {
         --kubernetes --kubernetes-version "$K3S_VERSION" \
         --runtime docker --cpus 4 --memory 8 --disk 40 \
         --mount none --activate=false --ssh-config=false --template=false
+    # The node may not be registered yet when colima returns
+    assert_local_server
+    retry 30 2 has_node || die "the node was not registered"
     assert_verify_cluster
     k wait --for=condition=Ready "node/$CONTEXT" --timeout=180s
     k label node "$CONTEXT" cjob.io/flavor=cpu --overwrite
@@ -202,11 +217,20 @@ has_schema() {
         >/dev/null 2>&1
 }
 
+# After a failed schema script, PostgreSQL restarts and skips the rest of it.
+assert_postgres_not_restarted() {
+    local restarts
+    restarts="$(k -n "$NS" get pod postgres-0 -o jsonpath='{.status.containerStatuses[0].restartCount}')"
+    [ "$restarts" = 0 ] ||
+        die "PostgreSQL has restarted ($restarts times), so the schema may be incomplete. Check its previous log, then run '$0 down' and '$0 up'"
+}
+
 deploy_cjob() {
     log "Applying the overlay"
     apply_overlay
     k -n "$NS" rollout status statefulset/postgres --timeout=300s
     retry 60 2 has_schema || die "PostgreSQL did not become ready"
+    assert_postgres_not_restarted
     # Components started before PostgreSQL was ready may have crashed. Restart
     # them so that logs and restart counts start from a clean state.
     restart_components
@@ -227,12 +251,10 @@ check_job() {
     ok "the job succeeded"
 }
 
-# The time spent on the job counts toward STABLE_SECONDS.
-check_stable() {
-    local before="$1" started="$2" after remaining
-    log "[1] Checking that no component restarts for ${STABLE_SECONDS}s"
-    remaining=$((STABLE_SECONDS - (SECONDS - started)))
-    [ "$remaining" -le 0 ] || sleep "$remaining"
+# Abort if the Pods differ from <before>, the earlier output of pod_restarts, or
+# have ever restarted.
+assert_no_restarts() {
+    local before="$1" after
     after="$(pod_restarts)"
     [ "$before" = "$after" ] || die "Pods changed or restarted. before:
 $before
@@ -242,6 +264,15 @@ $after"
         die "Pods have restarted:
 $after"
     fi
+}
+
+# The time spent on the job counts toward STABLE_SECONDS.
+check_stable() {
+    local before="$1" started="$2" remaining
+    log "[1] Checking that no component restarts for ${STABLE_SECONDS}s"
+    remaining=$((STABLE_SECONDS - (SECONDS - started)))
+    [ "$remaining" -le 0 ] || sleep "$remaining"
+    assert_no_restarts "$before"
     wait_components
     ok "all components are Ready without restarts"
 }
@@ -279,19 +310,28 @@ $bad"
 }
 
 check_optional_keys() {
-    local c flavors logs
+    local c flavors before logs bad
     log "[4] Starting without the optional ConfigMap keys"
     flavors="$(k -n "$NS" get configmap cjob-config -o jsonpath='{.data.RESOURCE_FLAVORS}')"
     k -n "$NS" create configmap cjob-config --from-literal=RESOURCE_FLAVORS="$flavors" \
         --save-config --dry-run=client -o yaml | k replace -f -
     restart_components
     wait_components
+    # The dispatcher and watcher have no readinessProbe, so they are Ready even if
+    # they fail right after logging the warning
+    before="$(pod_restarts)"
+    sleep "$OPTIONAL_KEYS_SECONDS"
+    assert_no_restarts "$before"
     for c in $COMPONENTS; do
         logs="$(component_logs "$c")"
         case "$logs" in
-            *"Config keys not set in ConfigMap"*) ok "$c started with a warning" ;;
+            *"$MISSING_KEYS_WARNING"*) ;;
             *) die "$c did not warn about the missing keys" ;;
         esac
+        bad="$(printf '%s\n' "$logs" | { grep -vF "$MISSING_KEYS_WARNING" || true; } | log_problems)"
+        [ -z "$bad" ] || die "$c logged problems:
+$bad"
+        ok "$c started with only the expected warning"
     done
 }
 

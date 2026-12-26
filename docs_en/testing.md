@@ -139,10 +139,12 @@ The following environment variables change the defaults.
 | 1 | All components become Ready and do not restart | The rollout of each Deployment completes, and after `STABLE_SECONDS` the Pods have not been replaced and their restart counts are 0. For the Dispatcher / Watcher, the livenessProbe command succeeds and the main loop has completed a cycle within the last 45 seconds (the livenessProbe takes up to 210 seconds to detect a stopped loop, so the modification time of `/tmp/liveness` is checked directly) |
 | 2 | A job completes | A job submitted to the Submit API from a Pod in a user namespace reaches `SUCCEEDED`, and its standard output is written to the log on the PVC |
 | 3 | The logs show no problems | The logs of all components contain no lines at `WARNING` or higher and no tracebacks. This includes the `Config keys not set in ConfigMap` warning, DB connection errors, and RBAC denials (403) |
-| 4 | Components start without the optional keys | After reducing the ConfigMap to `RESOURCE_FLAVORS` only and restarting, all components log the warning and become Ready |
+| 4 | Components start without the optional keys | After reducing the ConfigMap to `RESOURCE_FLAVORS` only and restarting, all components log the `Config keys not set in ConfigMap` warning and become Ready. For the following 20 seconds (about 2 cycles of the main loop) they do not restart, and the logs contain no lines at `WARNING` or higher other than this warning and no tracebacks |
 | 5 | Components do not start without `RESOURCE_FLAVORS` | After removing `RESOURCE_FLAVORS` from the ConfigMap and restarting, all components end up in `CreateContainerConfigError` |
 
 Item 2 targets defects that items 1 and 3 alone cannot detect. `/healthz` of the Submit API connects to neither the DB nor the K8s API, and the Dispatcher does not call the K8s API until it dispatches a job. Being Ready and having no errors in the logs therefore does not mean that the DB connection and RBAC are correct.
+
+When applying cjob, the script also checks that the restart count of PostgreSQL is 0. If applying the schema fails partway, PostgreSQL restarts, skips the rest, and runs with an incomplete schema.
 
 ### Configuration
 
