@@ -94,7 +94,85 @@ If the error message is `Operation not permitted`, Docker is not stopped; the ex
 - Each test isolates data via transaction rollback (no need to restart the container). `tests/test_integration_status_races.py`, which commits from several connections, deletes the rows of all tables after each test instead of rolling back
 - The container is automatically destroyed at the end of the test session
 
-## 3. Test Coverage
+## 3. Startup Check on a Local Cluster
+
+Apply locally built images and a verification overlay to a disposable local cluster, and check that each component starts and that one job completes. Run this before a release ([versioning.md](versioning.md) Step 7).
+
+The tests in §1 do not cover the processing after `load_incluster_config()` in the Dispatcher / Watcher, the startup of the images, the resolution of env by kubelet, RBAC, probes, or the Kustomize composition. This procedure covers them.
+
+### Prerequisites
+
+- The following commands must be available on macOS: `colima` (0.10.3 or later) / `docker` / `kubectl` / `curl`
+- GitHub, Docker Hub, PyPI, and the image registry of Kueue (`registry.k8s.io`) must be reachable
+- 4 CPU cores and 8 GiB of memory must be available for a dedicated virtual machine
+
+The default profile of Colima does not need to be running.
+
+### How to Run
+
+```bash
+scripts/verify-local-cluster.sh all
+```
+
+`all` runs `up` → `check` → `down` in order. If a step fails, the script exits and leaves the cluster running for investigation. It takes about 3 to 7 minutes, depending on how long creating the virtual machine takes.
+
+| Subcommand | Description |
+|---|---|
+| `up` | Creates the cluster, builds the images, and applies Kueue and the verification resources |
+| `check` | Applies cjob and verifies the check items. Can be run repeatedly while the cluster is kept |
+| `kubectl <args>` | Runs `kubectl` against the verification cluster (for investigating failures) |
+| `down` | Deletes the cluster and the container data |
+
+After changing the code, start again from `up`. The DB schema (`configmap-postgres-schema.yaml`) is applied only on the first startup of PostgreSQL, so if the schema was changed, run `down` before `up`.
+
+The following environment variables change the defaults.
+
+| Environment variable | Default | Description |
+|---|---|---|
+| `K3S_VERSION` | `v1.36.4+k3s1` | Kubernetes version of the cluster, given as a [k3s release tag](https://github.com/k3s-io/k3s/releases). It does not affect an existing cluster, so run `down` first when changing it |
+| `STABLE_SECONDS` | `60` | How long to check that nothing restarts, in seconds. Must be 46 or more (to detect a stopped main loop) |
+
+### Check Items
+
+| # | Item | Criteria |
+|---|---|---|
+| 1 | All components become Ready and do not restart | The rollout of each Deployment completes, and after `STABLE_SECONDS` the Pods have not been replaced and their restart counts are 0. For the Dispatcher / Watcher, the livenessProbe command succeeds and the main loop has completed a cycle within the last 45 seconds (the livenessProbe takes up to 210 seconds to detect a stopped loop, so the modification time of `/tmp/liveness` is checked directly) |
+| 2 | A job completes | A job submitted to the Submit API from a Pod in a user namespace reaches `SUCCEEDED`, and its standard output is written to the log on the PVC |
+| 3 | The logs show no problems | The logs of all components contain no lines at `WARNING` or higher and no tracebacks. This includes the `Config keys not set in ConfigMap` warning, DB connection errors, and RBAC denials (403) |
+| 4 | Components start without the optional keys | After reducing the ConfigMap to `RESOURCE_FLAVORS` only and restarting, all components log the `Config keys not set in ConfigMap` warning and become Ready. For the following 20 seconds (about 2 cycles of the main loop) they do not restart, and the logs contain no lines at `WARNING` or higher other than this warning and no tracebacks |
+| 5 | Components do not start without `RESOURCE_FLAVORS` | After removing `RESOURCE_FLAVORS` from the ConfigMap and restarting, all components end up in `CreateContainerConfigError` |
+
+Item 2 targets defects that items 1 and 3 alone cannot detect. `/healthz` of the Submit API connects to neither the DB nor the K8s API, and the Dispatcher does not call the K8s API until it dispatches a job. Being Ready and having no errors in the logs therefore does not mean that the DB connection and RBAC are correct.
+
+When applying cjob, the script also checks that the restart count of PostgreSQL is 0. If applying the schema fails partway, PostgreSQL restarts, skips the rest, and runs with an incomplete schema.
+
+### Configuration
+
+| Item | Description |
+|---|---|
+| Cluster | k3s (1 node) started with the dedicated Colima profile `cjob-verify`. It is a separate virtual machine from the default profile used by the integration tests (§2) |
+| Images | Built with Docker inside the profile. k3s uses the same Docker, so pushing to a registry is not needed |
+| Overlay | [`k8s/overlay-local-verify/`](../k8s/overlay-local-verify/kustomization.yaml). Changes the StorageClass to `local-path`, the k3s default, and the accessMode of the `cli-binary` PVC to `ReadWriteOnce` (`local-path` does not support `ReadWriteMany`). `JOB_NODE_TAINT` is empty because the only node is shared with the system components |
+| Kueue | Uses the same version and `integrations` settings as [deployment.md](deployment.md) §15 |
+| Verification resources | ResourceFlavor / ClusterQueue, and the user namespace `verify-user` (LocalQueue / ResourceQuota / PVC / submitting Pod). Defined in [`cluster-resources.yaml`](../k8s/overlay-local-verify/cluster-resources.yaml) |
+
+### Preventing Accidental Changes to a Live Cluster
+
+- Only `.local-verify/kubeconfig` (not tracked by Git) is used as the kubeconfig. `~/.kube/config` is neither read nor written
+- Before calling `kubectl`, the script checks that the API server is at `127.0.0.1` and that `colima-cjob-verify` is the only node, and aborts otherwise
+- The current contexts of Docker and Kubernetes are not changed
+
+**Do not run `colima delete --profile cjob-verify` directly.** Without the dedicated `KUBECONFIG`, Colima modifies `~/.kube/config`. Always use `down` for deletion.
+
+### What This Does Not Check
+
+- The contents of the production overlay, and the network, StorageClass, GPU nodes, and Kyverno policies of the production environment
+- amd64 images. On an Apple Silicon Mac, arm64 images are built, so dependency problems specific to amd64 cannot be detected
+- The behavior of `cjob` / `cjobctl`. The job is submitted by calling the Submit API directly
+- RBAC for deleting K8s Jobs (`cjob cancel`, etc.)
+- Schema migration of an existing DB
+
+## 4. Test Coverage
 
 ### Tested
 
@@ -117,7 +195,7 @@ If the error message is `Operation not permitted`, Docker is not stopped; the ex
 | `tests/test_resource_quota_sync.py` | `watcher/resource_quota_sync.py::sync_resource_quotas` | 16 | ResourceQuota sync. Insert into user namespace / value update / row deletion when user namespace is removed / row deletion when no ResourceQuota / data preservation on namespace list API error / data preservation on ResourceQuota list API error / delete all when no user namespaces / CPU & memory parsing / GPU resource name retrieval / field_selector setting / USER_NAMESPACE_LABEL setting / exclusion of non-user namespaces / tracking of namespaces with no jobs / count/jobs.batch sync (with value / NULL when no value / update on re-sync) |
 | `tests/test_cli_endpoints.py` | CLI distribution endpoints in `api/routes.py` | 17 | Validation of `/v1/cli/version` / `/v1/cli/versions` / `/v1/cli/download` happy paths / 404 / no authentication required / version sorting / version-specified download / exclusion of invalid directories / rejection of invalid version strings (path traversal prevention) |
 | `tests/test_config.py` | `config.py::FlavorDefinition` / `Settings.flavors` | 10 | Flavor definition schema. Required fields only / with GPU / with `image` / `image` defaulting to None / `image` given as null / rejection of unknown fields (`extra="forbid"`) / missing required field / JSON parsing of `RESOURCE_FLAVORS` and `get_flavor_definition` / failure when accessing `flavors` with an unknown field / validity of the default value |
-| `tests/test_deployment_config.py` | Key lists and `warn_missing_config_keys` in `config.py` / manifests in `k8s/base` / startup of each component | 29 | Per-component checks (key list matches the `configMapKeyRef` entries of the Deployment / env name equals the ConfigMap key name / only `RESOURCE_FLAVORS` lacks `optional` / `secretKeyRef` entries are required / injected keys exist in the base ConfigMap) / code defaults match the base ConfigMap values / warning for keys that were not injected (logs key name and default, does not report keys out of scope, no warning when all keys are set) / startup of each component with env built from the manifests (no warning with the base ConfigMap / starts with defaults and logs a warning even when all optional keys are missing). Dispatcher / Watcher are covered up to the point of connecting to K8s (`load_incluster_config()`) / livenessProbe of Dispatcher and Watcher (the file it checks matches `LIVENESS_PATH` / the cycle interval is at most half the threshold) / the sum of the Watcher's maximum liveness detection time and Pod restart time is shorter than the K8s Job TTL |
+| `tests/test_deployment_config.py` | Key lists and `warn_missing_config_keys` in `config.py` / manifests in `k8s/base` / startup of each component / constants of `scripts/verify-local-cluster.sh` | 31 | Per-component checks (key list matches the `configMapKeyRef` entries of the Deployment / env name equals the ConfigMap key name / only `RESOURCE_FLAVORS` lacks `optional` / `secretKeyRef` entries are required / injected keys exist in the base ConfigMap) / code defaults match the base ConfigMap values / warning for keys that were not injected (logs key name and default, does not report keys out of scope, no warning when all keys are set) / startup of each component with env built from the manifests (no warning with the base ConfigMap / starts with defaults and logs a warning even when all optional keys are missing). Dispatcher / Watcher are covered up to the point of connecting to K8s (`load_incluster_config()`) / livenessProbe of Dispatcher and Watcher (the file it checks matches `LIVENESS_PATH` / the cycle interval is at most half the threshold) / the sum of the Watcher's maximum liveness detection time and Pod restart time is shorter than the K8s Job TTL / constants of the startup check script (§3) (the Kueue version matches the specification / the cycle interval is at most half of `MAX_LOOP_AGE`) |
 | `tests/test_cluster_totals.py` | `dispatcher/scheduler.py::_fetch_flavor_caps` | 6 | Per-flavor capacity retrieval for DRF normalization. Empty table / single node / multiple nodes summed / capacity cap by nominalQuota (weight not multiplied into capacity, passed as separate field) / individual capacity per flavor / default weight when no quota |
 | `tests/test_integration_scheduler.py` | 6 functions in `dispatcher/scheduler.py` (integration tests) | 33 | Integration tests using a PostgreSQL container. `_cleanup_old_usage` (deletion outside retention period / boundary date) / `increment_retry` (retry_after setting / retry_count increment / no-op for non-DISPATCHING) / `defer_to_queue` (DISPATCHING → QUEUED transition / retry_after in future / retry_count preserved / no-op for non-DISPATCHING / CANCELLED preserved / DEFERRED JobEvent recorded / no event when no update) / `fetch_stalled_jobs` (detection exceeding threshold / exclusion of recent dispatches / exclusion of non-DISPATCHED / detection of QUEUED jobs requeued by the stall guard and waiting out their backoff / exclusion of backoffs with unschedulable_count 0 / exclusion once the backoff has elapsed / exclusion of QUEUED jobs without retry_after) / `estimate_shortest_remaining` (shortest remaining time / no RUNNING / namespace/flavor scope) / `fetch_dispatchable_jobs` (fallback namespace order / budget exceeded / DRF usage priority / round-robin / weight amplification / flavor budget / weight=0 excluded / in-flight score reflected / in-flight BIGINT overflow avoidance / retry_after exclusion / automatic deletion of old usage) |
 | `tests/test_integration_status_races.py` | `watcher/reconciler.py::reconcile_cycle` / cancel, hold, and release in `api/services.py` (integration tests) | 41 | Conflicts where another connection changes the state between the read and the update. For each of the Watcher's Steps 4 (transitions to RUNNING / SUCCEEDED, sweep progress, fetching `node_name` again), 8, 9, 10, and 11: `CANCELLED` / `DELETING` is not overwritten and no event, usage, or counter is recorded / the cycle continues even if the row was deleted / each job is committed separately when there is no conflict / the K8s Job is deleted in the next cycle / no row lock remains during later K8s API calls (after an update took effect, and after an update waited for a lock and did not take effect) / cancel, hold, and release do not overwrite a change made first / cancel still takes effect after `QUEUED` → `DISPATCHING` / `hold --all` does not report a job that was dispatched first as held |
@@ -133,19 +211,19 @@ If the error message is `Operation not permitted`, Docker is not stopped; the ex
 | `src/cmd/cli_set_latest.rs` | `run` (validation) | 2 | Rejection of pre-release versions (beta / rc) |
 | `src/cmd/config/set.rs` | `validate_resource_flavors` / `validate_against_configmap` / `CONFIG_KEYS` | 44 | Structural validation of `RESOURCE_FLAVORS`. Success cases (names returned in definition order / `gpu_resource_name` omitted or null / `image` specified, omitted, or null / multi-line ConfigMap value) / invalid JSON / non-array / empty array / non-object element / required field missing, empty, or non-string / empty `gpu_resource_name` / empty or non-string `image` / unknown field / duplicate `name` / `label_selector` form (no `=`, two `=`, one side empty) / all violations reported together. Consistency with `DEFAULT_FLAVOR` (when setting `RESOURCE_FLAVORS`: match, mismatch, warning when unset, surrounding whitespace ignored; when setting `DEFAULT_FLAVOR`: match, mismatch, warning and skip when `RESOURCE_FLAVORS` is unset or broken) / verification that `USAGE_RETENTION_DAYS` and `FAIR_SHARE_WINDOW_DAYS` are 1 or higher (rejected regardless of the state of the counterpart key, lower bound of 1 accepted, recovery from a state where both keys are 0 or less) / verification of `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` (accepted (including equality) and rejected when setting each key, comparison with the code default when the counterpart key is unset, warning and skip when it is unparseable, surrounding whitespace ignored, no value range indicated when the retention days are 0 or less, match between the cjobctl-side defaults and the base ConfigMap) / unrelated keys pass through / consistency between `CONFIG_KEYS` and `k8s/base` (every key in the base ConfigMap is registered / the Deployments of the restart targets actually inject the key) |
 
-**Total: Python 606 + Python integration 74 + Rust (cli) 72 + Rust (cjobctl) 74 = 826 tests**
+**Total: Python 608 + Python integration 74 + Rust (cli) 72 + Rust (cjobctl) 74 = 828 tests**
 
 ### Not Tested
 
 | Target | Reason |
 |---|---|
 | `api/routes.py` | Testable with FastAPI TestClient, but business logic is already covered by services.py tests. HTTP status codes, authentication, and JSON serialization are not validated. |
-| `dispatcher/main.py::run` (except liveness touches) | Main loop. Depends on K8s `load_incluster_config()` and signal handling, making unit testing difficult. |
+| `dispatcher/main.py::run` (except liveness touches) | Main loop. Depends on K8s `load_incluster_config()` and signal handling, making unit testing difficult. Startup and the processing of one job are checked in §3. |
 | `watcher/main.py` (except liveness touches) | Same as above. |
 | `cli/src/client.rs` | HTTP client. Testing requires adding a mock library such as httpmock. |
 | `ctl/src/cmd/usage.rs::quota` | Only displays DB SELECT + K8s namespace list cross-referenced results. No pure functions suitable for testing. |
 
-## 3. Technical Constraints of the Test Infrastructure
+## 5. Technical Constraints of the Test Infrastructure
 
 ### Use of SQLite In-Memory DB
 

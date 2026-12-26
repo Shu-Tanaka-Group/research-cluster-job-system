@@ -1,0 +1,113 @@
+# ローカルクラスタでの起動確認に使う Kueue リソースとユーザー namespace
+# （docs/testing.md §3）
+#
+# Kueue の導入後に適用する必要があるため、kustomization.yaml には含めない。
+# 構成は docs/architecture/kueue.md と docs/deployment.md §11 に合わせる。
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata:
+  name: cpu
+spec:
+  nodeLabels:
+    cjob.io/flavor: "cpu"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cjob-cluster-queue
+spec:
+  namespaceSelector: {}
+  resourceGroups:
+    - coveredResources: ["cpu", "memory"]
+      flavors:
+        - name: cpu
+          resources:
+            - name: cpu
+              nominalQuota: "2"
+            - name: memory
+              nominalQuota: "2Gi"
+  queueingStrategy: BestEffortFIFO
+  preemption:
+    withinClusterQueue: Never
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: verify-user
+  labels:
+    type: user
+    cjob.io/user-namespace: "true"
+  annotations:
+    cjob.io/username: verify
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: computing-user
+  namespace: verify-user
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: default
+  namespace: verify-user
+spec:
+  clusterQueue: cjob-cluster-queue
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: computing-quota
+  namespace: verify-user
+spec:
+  hard:
+    count/jobs.batch: "50"
+    requests.cpu: "2"
+    requests.memory: "2Gi"
+    limits.cpu: "2"
+    limits.memory: "2Gi"
+---
+# PVC 名はユーザー名（cjob.io/username）と一致させる
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: verify
+  namespace: verify-user
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+# User Pod の代わりに、Submit API の呼び出しとログの確認に使う
+apiVersion: v1
+kind: Pod
+metadata:
+  name: submit-client
+  namespace: verify-user
+spec:
+  serviceAccountName: computing-user
+  terminationGracePeriodSeconds: 0
+  containers:
+    - name: client
+      image: cjob-submit-api:local-verify
+      command: ["sleep", "infinity"]
+      env:
+        # Job Pod のイメージ（docs/deployment.md §12）
+        - name: CJOB_IMAGE
+          value: cjob-submit-api:local-verify
+      resources:
+        requests:
+          cpu: "100m"
+          memory: "128Mi"
+        limits:
+          cpu: "500m"
+          memory: "256Mi"
+      volumeMounts:
+        - name: workspace
+          mountPath: /home/jovyan
+  volumes:
+    - name: workspace
+      persistentVolumeClaim:
+        claimName: verify

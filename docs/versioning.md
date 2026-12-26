@@ -146,11 +146,17 @@ git checkout -b release/vX.Y.Z
 git push -u origin release/vX.Y.Z
 ```
 
+PR を作成する前に、リリースブランチの内容でローカルクラスタでの起動確認を行う（[testing.md](testing.md) §3）。タグの push は取り消しが難しく、稼働中のクラスタも頻繁に更新できないため、起動しない不具合はこの時点で検出する。
+
+```bash
+scripts/verify-local-cluster.sh all
+```
+
 PR は `/create-pr` skill で作成する。タイトルは `Bump version to X.Y.Z`、本文には以下を含める。
 
 - `## Summary` — 前バージョン以降の主な変更（issue 番号を添える）
 - `## Post-apply actions` — `docs/migration/vX.Y.Z.md` の内容を要約し、詳細はそのファイルへリンクする
-- `## Test plan` — `sync-version.sh` の冪等性、各ファイルのバージョン一致、ロックファイルの更新、移行手順書のリネームとリンク追加、`unreleased.md` のテンプレート復帰
+- `## Test plan` — `sync-version.sh` の冪等性、各ファイルのバージョン一致、ロックファイルの更新、移行手順書のリネームとリンク追加、`unreleased.md` のテンプレート復帰、ローカルクラスタでの起動確認の結果
 
 マージ後、`main` を最新化してマージコミットにタグを付けて push する。**タグ名は `v` 接頭辞なし**（ブランチ名は `v` あり、タグ名は `v` なし）。
 

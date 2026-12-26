@@ -92,7 +92,85 @@ uv run --directory server --extra integration --extra api --with httpx python -m
 - 各テストはトランザクションの rollback でデータを隔離（コンテナの再起動は不要）。複数の接続から commit する `tests/test_integration_status_races.py` は、rollback の代わりにテスト後に全テーブルの行を削除する
 - テストセッション終了時にコンテナが自動破棄される
 
-## 3. テストカバレッジ
+## 3. ローカルクラスタでの起動確認
+
+使い捨てのローカルクラスタに、ローカルでビルドしたイメージと検証用 overlay を適用し、各コンポーネントの起動とジョブ 1 件の完了を確認する。リリース前に実行する（[versioning.md](versioning.md) Step 7）。
+
+§1 のテストは、Dispatcher / Watcher の `load_incluster_config()` より後の処理、イメージの起動、kubelet による env の解決、RBAC、probe、Kustomize の合成を対象に含まない。本手順はこれらを補う。
+
+### 前提条件
+
+- macOS に次のコマンドがあること: `colima`（0.10.3 以上）/ `docker` / `kubectl` / `curl`
+- GitHub・Docker Hub・PyPI・Kueue のイメージレジストリ（`registry.k8s.io`）に接続できること
+- 専用の仮想マシンに CPU 4 コア・メモリ 8 GiB を割り当てられること
+
+Colima の default プロファイルが起動している必要はない。
+
+### 実行方法
+
+```bash
+scripts/verify-local-cluster.sh all
+```
+
+`all` は `up` → `check` → `down` を順に実行する。途中で失敗した場合は、調査できるようにクラスタを残して終了する。所要時間は 3〜7 分程度で、仮想マシンの作成にかかる時間によって変わる。
+
+| サブコマンド | 内容 |
+|---|---|
+| `up` | クラスタの作成、イメージのビルド、Kueue と検証用リソースの適用 |
+| `check` | cjob の適用と確認項目の検証。クラスタを残したまま繰り返し実行できる |
+| `kubectl <引数>` | 検証用クラスタに対して `kubectl` を実行する（失敗時の調査用） |
+| `down` | クラスタとコンテナデータの削除 |
+
+コードを変更した後は `up` からやり直す。DB スキーマ（`configmap-postgres-schema.yaml`）は PostgreSQL の初回起動時にのみ適用されるため、スキーマを変更した場合は `down` を実行してから `up` を実行する。
+
+次の環境変数で既定値を変更できる。
+
+| 環境変数 | 既定値 | 内容 |
+|---|---|---|
+| `K3S_VERSION` | `v1.36.4+k3s1` | クラスタの Kubernetes のバージョン。[k3s のリリースタグ](https://github.com/k3s-io/k3s/releases)で指定する。既存のクラスタには反映されないため、変更する場合は `down` を先に実行する |
+| `STABLE_SECONDS` | `60` | 再起動しないことを確認する時間（秒）。46 以上を指定する（メインループの停止を検出するため） |
+
+### 確認項目
+
+| # | 項目 | 判定方法 |
+|---|---|---|
+| 1 | 全コンポーネントが Ready になり、再起動しない | Deployment の rollout が完了し、`STABLE_SECONDS` の経過後も Pod が入れ替わらず、再起動回数が 0 である。Dispatcher / Watcher は、livenessProbe のコマンドが成功し、メインループが直近 45 秒以内に 1 サイクルを完了している（livenessProbe による停止の検知には最大 210 秒かかるため、`/tmp/liveness` の更新時刻を直接確認する） |
+| 2 | ジョブが完了する | ユーザー namespace の Pod から Submit API にジョブを投入し、`SUCCEEDED` になる。標準出力が PVC 上のログに書かれている |
+| 3 | ログに異常がない | 全コンポーネントのログに `WARNING` 以上の行と traceback がない。`Config keys not set in ConfigMap` の警告、DB 接続エラー、RBAC の拒否（403）はいずれもこれに含まれる |
+| 4 | 任意キーがなくても起動する | ConfigMap を `RESOURCE_FLAVORS` のみにして再起動し、全コンポーネントが `Config keys not set in ConfigMap` の警告を出して Ready になる。その後の 20 秒間（メインループの約 2 サイクル）に再起動せず、ログにこの警告以外の `WARNING` 以上の行と traceback がない |
+| 5 | `RESOURCE_FLAVORS` がなければ起動しない | ConfigMap から `RESOURCE_FLAVORS` を削除して再起動し、全コンポーネントが `CreateContainerConfigError` になる |
+
+項目 2 は、項目 1 と 3 だけでは検出できない不具合を対象とする。Submit API の `/healthz` は DB と K8s API のどちらにも接続せず、Dispatcher はジョブを dispatch するまで K8s API を呼ばない。このため、Ready であることやログにエラーがないことは、DB 接続や RBAC が正しいことを意味しない。
+
+cjob の適用時には、PostgreSQL の再起動回数が 0 であることも確認する。スキーマの適用が途中で失敗すると、PostgreSQL は再起動して残りの適用を省略し、不完全なスキーマのまま起動するためである。
+
+### 構成
+
+| 項目 | 内容 |
+|---|---|
+| クラスタ | Colima の専用プロファイル `cjob-verify` で起動する k3s（1 ノード）。統合テスト（§2）が使う default プロファイルとは別の仮想マシンである |
+| イメージ | プロファイル内の Docker でビルドする。k3s が同じ Docker を使うため、レジストリへの push は不要である |
+| overlay | [`k8s/overlay-local-verify/`](../k8s/overlay-local-verify/kustomization.yaml)。StorageClass を k3s 標準の `local-path` に、`cli-binary` PVC の accessMode を `ReadWriteOnce` に変更する（`local-path` は `ReadWriteMany` に対応しない）。ノードが 1 台でシステムコンポーネントと共用するため、`JOB_NODE_TAINT` は空にする |
+| Kueue | [deployment.md](deployment.md) §15 と同じバージョンと `integrations` の設定を使う |
+| 検証用リソース | ResourceFlavor / ClusterQueue と、ユーザー namespace `verify-user`（LocalQueue / ResourceQuota / PVC / 投入用 Pod）。[`cluster-resources.yaml`](../k8s/overlay-local-verify/cluster-resources.yaml) で定義する |
+
+### 稼働中のクラスタへの誤適用の防止
+
+- kubeconfig は `.local-verify/kubeconfig`（Git の管理対象外）のみを使う。`~/.kube/config` は読み書きしない
+- `kubectl` を呼ぶ前に、接続先が `127.0.0.1` であり、ノードが `colima-cjob-verify` の 1 台だけであることを確認し、異なる場合は中断する
+- Docker と Kubernetes の現在の context は変更しない
+
+**`colima delete --profile cjob-verify` を直接実行しない。** 専用の `KUBECONFIG` を指定せずに実行すると、Colima が `~/.kube/config` を変更対象にする。削除には必ず `down` を使う。
+
+### 確認できないこと
+
+- 実環境の overlay の内容、ネットワーク、StorageClass、GPU ノード、Kyverno のポリシー
+- amd64 のイメージ。Apple Silicon の Mac では arm64 のイメージをビルドするため、amd64 に固有の依存パッケージの問題は検出できない
+- `cjob` / `cjobctl` の動作。ジョブの投入には Submit API を直接呼ぶ
+- K8s Job の削除（`cjob cancel` など）の RBAC
+- 既存の DB に対するスキーマの移行
+
+## 4. テストカバレッジ
 
 ### テスト済み
 
@@ -115,7 +193,7 @@ uv run --directory server --extra integration --extra api --with httpx python -m
 | `tests/test_resource_quota_sync.py` | `watcher/resource_quota_sync.py::sync_resource_quotas` | 16 | ResourceQuota 同期。ユーザー namespace への挿入 / 値更新 / ユーザー namespace 除去時の行削除 / ResourceQuota なし時の行削除 / namespace 一覧 API エラー時のデータ保持 / ResourceQuota 一覧 API エラー時のデータ保持 / ユーザー namespace なしの全削除 / CPU・メモリパース / GPU リソース名取得 / field_selector 設定 / USER_NAMESPACE_LABEL 設定 / 非ユーザー namespace の除外 / ジョブなし namespace の追跡 / count/jobs.batch 同期（値あり・値なし NULL・再同期時更新） |
 | `tests/test_cli_endpoints.py` | `api/routes.py` CLI 配布エンドポイント | 17 | `/v1/cli/version`・`/v1/cli/versions`・`/v1/cli/download` の正常系 / 404 / 認証不要 / バージョンソート / バージョン指定ダウンロード / 無効ディレクトリ除外 / 不正バージョン文字列の拒否（パストラバーサル防止）の検証 |
 | `tests/test_config.py` | `config.py::FlavorDefinition` / `Settings.flavors` | 10 | flavor 定義スキーマ。必須のみ / GPU 付き / `image` 付き / `image` のデフォルト None / `image` の null 指定 / 未知フィールドの拒否（`extra="forbid"`）/ 必須フィールド欠落 / `RESOURCE_FLAVORS` の JSON パースと `get_flavor_definition` / 未知フィールド時の `flavors` アクセス失敗 / デフォルト値の妥当性 |
-| `tests/test_deployment_config.py` | `config.py` のキー一覧・`warn_missing_config_keys` / `k8s/base` のマニフェスト / 各コンポーネントの起動処理 | 29 | コンポーネントごとの検証（キー一覧と Deployment の `configMapKeyRef` の一致・env 名と ConfigMap キー名の一致・`optional` なしが `RESOURCE_FLAVORS` のみであること・`secretKeyRef` が必須であること・注入キーが base ConfigMap に存在すること）/ コード既定値と base ConfigMap の値の一致 / 未注入キーの警告（キー名と既定値の出力・対象外キーの非報告・全キー設定時は警告なし）/ マニフェストから組み立てた env による各コンポーネントの起動（base ConfigMap で警告なし・任意キーが全て欠けても既定値で起動し警告を出力）。Dispatcher / Watcher は K8s への接続処理（`load_incluster_config()`）に到達するまでを対象とする / Dispatcher・Watcher の livenessProbe（参照するファイルが `LIVENESS_PATH` と一致すること・サイクル間隔がしきい値の半分以下であること）/ Watcher の liveness 検知最大時間と Pod 再起動時間の合計が K8s Job の TTL より短いこと |
+| `tests/test_deployment_config.py` | `config.py` のキー一覧・`warn_missing_config_keys` / `k8s/base` のマニフェスト / 各コンポーネントの起動処理 / `scripts/verify-local-cluster.sh` の定数 | 31 | コンポーネントごとの検証（キー一覧と Deployment の `configMapKeyRef` の一致・env 名と ConfigMap キー名の一致・`optional` なしが `RESOURCE_FLAVORS` のみであること・`secretKeyRef` が必須であること・注入キーが base ConfigMap に存在すること）/ コード既定値と base ConfigMap の値の一致 / 未注入キーの警告（キー名と既定値の出力・対象外キーの非報告・全キー設定時は警告なし）/ マニフェストから組み立てた env による各コンポーネントの起動（base ConfigMap で警告なし・任意キーが全て欠けても既定値で起動し警告を出力）。Dispatcher / Watcher は K8s への接続処理（`load_incluster_config()`）に到達するまでを対象とする / Dispatcher・Watcher の livenessProbe（参照するファイルが `LIVENESS_PATH` と一致すること・サイクル間隔がしきい値の半分以下であること）/ Watcher の liveness 検知最大時間と Pod 再起動時間の合計が K8s Job の TTL より短いこと / 起動確認スクリプト（§3）の定数（Kueue のバージョンが設計書と一致すること・サイクル間隔が `MAX_LOOP_AGE` の半分以下であること） |
 | `tests/test_cluster_totals.py` | `dispatcher/scheduler.py::_fetch_flavor_caps` | 6 | DRF 正規化用 per-flavor 容量取得。空テーブル / 単一ノード / 複数ノード合計 / nominalQuota による容量キャップ（weight は容量に乗じず別フィールド）/ 複数 flavor の個別容量 / quota なし時のデフォルト weight |
 | `tests/test_integration_scheduler.py` | `dispatcher/scheduler.py` 6関数（統合テスト） | 33 | PostgreSQL コンテナを使用した統合テスト。`_cleanup_old_usage`（保持期間外削除・境界日付）/ `increment_retry`（retry_after 設定・retry_count 増分・非 DISPATCHING 無操作）/ `defer_to_queue`（DISPATCHING → QUEUED 遷移・retry_after 未来時刻・retry_count 保持・非 DISPATCHING 無操作・CANCELLED 保持・DEFERRED JobEvent 記録・更新なし時のイベント非発行）/ `fetch_stalled_jobs`（閾値超過検出・最近の dispatch 除外・非 DISPATCHED 除外・滞留ガードで差し戻されバックオフ待機中の QUEUED 検出・unschedulable_count が 0 の backoff 除外・バックオフ経過後の除外・retry_after なし QUEUED の除外）/ `estimate_shortest_remaining`（最短残り時間・RUNNING なし・namespace/flavor スコープ）/ `fetch_dispatchable_jobs`（フォールバック namespace 順・budget 超過・DRF 消費量優先・ラウンドロビン・weight 増幅・flavor budget・weight=0 除外・in-flight スコア反映・in-flight BIGINT オーバーフロー回避・retry_after 除外・古い usage 自動削除） |
 | `tests/test_integration_status_races.py` | `watcher/reconciler.py::reconcile_cycle` / `api/services.py` の cancel・hold・release（統合テスト） | 41 | 読み込みと更新の間に別の接続が状態を変更した場合の競合。Watcher のステップ 4（RUNNING / SUCCEEDED への遷移・sweep の進捗・`node_name` の再取得）・8・9・10・11 のそれぞれで、`CANCELLED` / `DELETING` を上書きせず、イベント・使用量・カウンターを記録しないこと / 行が削除されてもサイクルを継続すること / 競合がなければ 1 ジョブごとに commit すること / 次サイクルで K8s Job を削除すること / 後続の K8s API 呼び出し中に行ロックが残らないこと（更新の成立時・ロック待ち後の不成立時）/ cancel・hold・release が先に行われた変更を上書きしないこと / cancel が `QUEUED` → `DISPATCHING` の変化後も成立すること / `hold --all` が先に dispatch されたジョブを保留済みと報告しないこと |
@@ -131,19 +209,19 @@ uv run --directory server --extra integration --extra api --with httpx python -m
 | `src/cmd/cli_set_latest.rs` | `run`（バリデーション） | 2 | プレリリース版の拒否（beta / rc） |
 | `src/cmd/config/set.rs` | `validate_resource_flavors` / `validate_against_configmap` / `CONFIG_KEYS` | 44 | `RESOURCE_FLAVORS` の構造バリデーション。正常系（名前順の返却・`gpu_resource_name` 省略/null・`image` 指定/省略/null・ConfigMap の複数行値）/ 不正 JSON / 非配列 / 空配列 / 非オブジェクト要素 / 必須フィールド欠落・空文字・非文字列 / `gpu_resource_name` 空文字 / `image` 空文字・非文字列 / 未知フィールド / `name` 重複 / `label_selector` 形式（`=` なし・`=` 2 個・片辺が空）/ 全違反のまとめ報告。`DEFAULT_FLAVOR` との整合（`RESOURCE_FLAVORS` 設定時の一致・不一致・未設定時の警告・前後空白の無視、`DEFAULT_FLAVOR` 設定時の一致・不一致・`RESOURCE_FLAVORS` 未設定/破損時の警告スキップ）/ `USAGE_RETENTION_DAYS` と `FAIR_SHARE_WINDOW_DAYS` が 1 以上であることの検証（相手キーの状態によらない拒否・下限値 1 の許可・両キーとも 0 以下の状態からの修復）/ `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` の検証（両キーそれぞれの設定時の許可（等号含む）・拒否、相手キー未設定時のコード既定値との比較・パース不能時の警告スキップ・前後空白の無視・保持日数が 0 以下のときに値の範囲を案内しないこと、cjobctl 側の既定値と base ConfigMap の一致）/ 対象外キーの素通り / `CONFIG_KEYS` と `k8s/base` の整合（base ConfigMap の全キーが登録済みであること・再起動対象の Deployment が実際にそのキーを注入していること） |
 
-**合計: Python 606 + Python 統合 74 + Rust (cli) 72 + Rust (cjobctl) 74 = 826 テスト**
+**合計: Python 608 + Python 統合 74 + Rust (cli) 72 + Rust (cjobctl) 74 = 828 テスト**
 
 ### 未テスト
 
 | 対象 | 理由 |
 |---|---|
 | `api/routes.py` | FastAPI TestClient で テスト可能だが、services.py のテストでビジネスロジックはカバー済み。HTTP ステータスコード・認証・JSON シリアライズの検証が未実施 |
-| `dispatcher/main.py::run`（liveness のタッチ以外） | メインループ。K8s `load_incluster_config()` やシグナルハンドリングに依存し、ユニットテストが困難 |
+| `dispatcher/main.py::run`（liveness のタッチ以外） | メインループ。K8s `load_incluster_config()` やシグナルハンドリングに依存し、ユニットテストが困難。起動とジョブ 1 件の処理は §3 で確認する |
 | `watcher/main.py`（liveness のタッチ以外） | 同上 |
 | `cli/src/client.rs` | HTTP クライアント。テストには httpmock 等のモックライブラリ追加が必要 |
 | `ctl/src/cmd/usage.rs::quota` | DB SELECT + K8s namespace 一覧の突き合わせ表示のみ。テスト可能な純粋関数なし |
 
-## 3. テスト基盤の技術的制約
+## 5. テスト基盤の技術的制約
 
 ### SQLite インメモリ DB の使用
 
