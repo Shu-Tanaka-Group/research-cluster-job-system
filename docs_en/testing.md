@@ -96,7 +96,7 @@ If the error message is `Operation not permitted`, Docker is not stopped; the ex
 
 ## 3. Startup Check on a Local Cluster
 
-Apply locally built images and a verification overlay to a disposable local cluster, and check that each component starts and that one job completes.
+Apply locally built images and a verification overlay to a disposable local cluster, and check that each component starts and that the results of jobs and their resource usage are recorded.
 
 The tests in §1 do not cover the processing after `load_incluster_config()` in the Dispatcher / Watcher, the startup of the images, the resolution of env by kubelet, RBAC, probes, or the Kustomize composition. This procedure covers them.
 
@@ -113,11 +113,16 @@ For a PR, decide only by the paths of the changed files. Even in changes unrelat
 
 ### Prerequisites
 
-- The following commands must be available on macOS: `colima` (0.10.3 or later) / `docker` / `kubectl` / `curl`
+- The following commands must be available on macOS: `colima` (0.10.3 or later) / `kubectl` / `curl`
 - GitHub, Docker Hub, PyPI, and the image registry of Kueue (`registry.k8s.io`) must be reachable
 - 4 CPU cores and 8 GiB of memory must be available for a dedicated virtual machine
 
 The default profile of Colima does not need to be running.
+
+Colima uses `~/.config/containerd/config.toml` and `~/.config/buildkit/buildkitd.toml` on the host as the configuration of containerd and BuildKit.
+
+- If the files do not exist, Colima creates them with its defaults. They remain after `down`, so delete them manually if you do not need them
+- If they already exist, their contents also apply to the verification cluster. If starting the cluster or building the images fails, check their contents
 
 ### How to Run
 
@@ -148,10 +153,23 @@ The following environment variables change the defaults.
 | # | Item | Criteria |
 |---|---|---|
 | 1 | All components become Ready and do not restart | The rollout of each Deployment completes, and after `STABLE_SECONDS` the Pods have not been replaced and their restart counts are 0. For the Dispatcher / Watcher, the livenessProbe command succeeds and the main loop has completed a cycle within the last 45 seconds (the livenessProbe takes up to 210 seconds to detect a stopped loop, so the modification time of `/tmp/liveness` is checked directly) |
-| 2 | A job completes | A job submitted to the Submit API from a Pod in a user namespace reaches `SUCCEEDED`, and its standard output is written to the log on the PVC |
+| 2 | The results and usage of jobs are recorded correctly | The jobs in the table below are submitted to the Submit API one at a time from a Pod in a user namespace, and the final status and the usage added by each job are as expected |
 | 3 | The logs show no problems | The logs of all components contain no lines at `WARNING` or higher and no tracebacks. This includes the `Config keys not set in ConfigMap` warning, DB connection errors, and RBAC denials (403) |
 | 4 | Components start without the optional keys | After reducing the ConfigMap to `RESOURCE_FLAVORS` only and restarting, all components log the `Config keys not set in ConfigMap` warning and become Ready. For the following 20 seconds (about 2 cycles of the main loop) they do not restart, and the logs contain no lines at `WARNING` or higher other than this warning and no tracebacks |
 | 5 | Components do not start without `RESOURCE_FLAVORS` | After removing `RESOURCE_FLAVORS` from the ConfigMap and restarting, all components end up in `CreateContainerConfigError` |
+
+Item 2 submits the following jobs ([`smoke_job.py`](../k8s/overlay-local-verify/smoke_job.py)).
+
+| Job | Final status | Usage added | Additional checks |
+|---|---|---|---|
+| Job that succeeds (`echo`) | `SUCCEEDED` | 1 Pod | Its standard output is written to the log on the PVC |
+| Job that fails (`exit 1`) | `FAILED` | 1 Pod | The usage is added by the completion fallback (`started_at` is null) |
+| Job that cannot start (`busybox` image, which has no `/bin/bash`) | `FAILED` | None | — |
+| Sweep in which some tasks fail (`completions` 3, `parallelism` 2, only index 0 fails) | `FAILED` | 2 Pods (`parallelism`) | `succeeded_count` is 2, `failed_count` is 1, and `failed_indexes` is `0` |
+
+- The usage of 1 Pod is `time_limit_seconds × resource amount`. See [watcher.md](architecture/watcher.md) §3 Step 2 for the rules on adding usage
+- The usage is judged by the difference between the totals (CPU and memory) of `GET /v1/usage` before the submission and after the job finishes. `check` can be run repeatedly on the same cluster, so the totals include earlier runs. The Watcher records the usage no later than in the same transaction as the final status, so there is no need to wait after observing the final status
+- If a scan of the Watcher overlaps with the execution of the job that fails, the usage is added on the transition to `RUNNING`, and the never-started check based on the Pod state is not performed on completion. In that case the job is submitted up to 3 times, and the check fails if the never-started check is not performed in any of them
 
 Item 2 targets defects that items 1 and 3 alone cannot detect. `/healthz` of the Submit API connects to neither the DB nor the K8s API, and the Dispatcher does not call the K8s API until it dispatches a job. Being Ready and having no errors in the logs therefore does not mean that the DB connection and RBAC are correct.
 
@@ -162,7 +180,8 @@ When applying cjob, the script also checks that the restart count of PostgreSQL 
 | Item | Description |
 |---|---|
 | Cluster | k3s (1 node) started with the dedicated Colima profile `cjob-verify`. It is a separate virtual machine from the default profile used by the integration tests (§2) |
-| Images | Built with Docker inside the profile. k3s uses the same Docker, so pushing to a registry is not needed |
+| Container runtime | containerd. With the docker runtime (cri-dockerd), `startedAt` of a container that failed to start is set to its creation time, and the Watcher cannot tell that it failed to start ([watcher.md](architecture/watcher.md) §3 Step 2) |
+| Images | The files in `server/` that the build needs are copied to the virtual machine and built with `nerdctl` inside it. The copy is needed because no host directory is mounted in the virtual machine. The images are created directly in the containerd namespace that k3s uses (`k8s.io`), so pushing to a registry is not needed |
 | Overlay | [`k8s/overlay-local-verify/`](../k8s/overlay-local-verify/kustomization.yaml). Changes the StorageClass to `local-path`, the k3s default, and the accessMode of the `cli-binary` PVC to `ReadWriteOnce` (`local-path` does not support `ReadWriteMany`). `JOB_NODE_TAINT` is empty because the only node is shared with the system components |
 | Kueue | Uses the same version and `integrations` settings as [deployment.md](deployment.md) §15 |
 | Verification resources | ResourceFlavor / ClusterQueue, and the user namespace `verify-user` (LocalQueue / ResourceQuota / PVC / submitting Pod). Defined in [`cluster-resources.yaml`](../k8s/overlay-local-verify/cluster-resources.yaml) |
@@ -179,8 +198,10 @@ When applying cjob, the script also checks that the restart count of PostgreSQL 
 
 - The contents of the production overlay, and the network, StorageClass, GPU nodes, and Kyverno policies of the production environment
 - amd64 images. On an Apple Silicon Mac, arm64 images are built, so dependency problems specific to amd64 cannot be detected
-- The behavior of `cjob` / `cjobctl`. The job is submitted by calling the Submit API directly
+- The behavior of `cjob` / `cjobctl`. Jobs are submitted by calling the Submit API directly
 - RBAC for deleting K8s Jobs (`cjob cancel`, etc.)
+- The usage when a node rejects a Pod. This requires specifying a node without going through the scheduler, which cannot be reproduced from the Submit API
+- The distinction from earlier Pods when a K8s Job with the same name is created after `cjob reset`. This requires a new job to fail while the earlier Pod is still terminating, which cannot be reproduced reliably
 - Schema migration of an existing DB
 
 ## 4. Test Coverage
