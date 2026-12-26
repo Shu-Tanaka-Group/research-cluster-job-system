@@ -42,6 +42,15 @@ cargo test
 
 追加の依存インストールは不要。
 
+### Rust（cjobctl）
+
+```bash
+cd ctl
+cargo test
+```
+
+追加の依存インストールは不要。
+
 ## 2. 統合テスト（PostgreSQL）
 
 ### 前提条件

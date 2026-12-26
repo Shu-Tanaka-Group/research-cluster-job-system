@@ -44,6 +44,15 @@ cargo test
 
 No additional dependency installation is required.
 
+### Rust (cjobctl)
+
+```bash
+cd ctl
+cargo test
+```
+
+No additional dependency installation is required.
+
 ## 2. Integration Tests (PostgreSQL)
 
 ### Prerequisites
