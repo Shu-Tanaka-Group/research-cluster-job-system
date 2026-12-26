@@ -90,3 +90,24 @@ The following key is added to `cjob-config`.
 If your overlay redefines the whole `cjob-config`, add this key. The Watcher runs with the default even if you do not add it, but it outputs a WARNING at startup.
 
 To change this key with `cjobctl config set`, you need to update `cjobctl` to the new version.
+
+## Confirm That the Consumption Retention Days Cover the DRF Window
+
+> Related: issue #220
+
+`USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` is now a required constraint, verified by `cjobctl config set` (see [resources.md](../architecture/resources.md) §2). The check runs only when `config set` is executed and does not detect settings that already violate the constraint, so check the current values.
+
+```bash
+cjobctl config show | grep -E 'USAGE_RETENTION_DAYS|FAIR_SHARE_WINDOW_DAYS'
+```
+
+Treat a key that is not displayed as the code default of 7. If `USAGE_RETENTION_DAYS` is `FAIR_SHARE_WINDOW_DAYS` or higher, no work is required.
+
+If it is lower, change `USAGE_RETENTION_DAYS` to `FAIR_SHARE_WINDOW_DAYS` or higher and restart the Dispatcher. Reflect the same value in `cjob-config` in your overlay as well, adding `USAGE_RETENTION_DAYS` if it is not defined there. Otherwise, the next `kubectl apply -k` resets it to the base value (7).
+
+```bash
+cjobctl config set USAGE_RETENTION_DAYS <value of FAIR_SHARE_WINDOW_DAYS or higher>
+cjobctl system restart dispatcher
+```
+
+Consumption that has already been deleted is not restored. The DRF scores and the values shown by `cjob usage` remain lower than the actual consumption until `FAIR_SHARE_WINDOW_DAYS` days of consumption have accumulated after the change.

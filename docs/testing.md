@@ -128,9 +128,9 @@ uv run --directory server --extra integration --extra api --with httpx python -m
 | `src/cmd/cli_deploy.rs` | `run`（バリデーション） | 4 | --release + プレリリースのエラー / 安定版・プレリリース × release フラグのバリデーション順序 |
 | `src/cmd/cli_list.rs` | `parse_versions` / `sort_versions` | 9 | ls 出力パース（latest 除外 / 空入力 / パース不能エントリ）/ ソート（降順 / プレリリース優先 / 設計書出力例の再現） |
 | `src/cmd/cli_set_latest.rs` | `run`（バリデーション） | 2 | プレリリース版の拒否（beta / rc） |
-| `src/cmd/config/set.rs` | `validate_resource_flavors` / `validate_against_configmap` / `CONFIG_KEYS` | 32 | `RESOURCE_FLAVORS` の構造バリデーション。正常系（名前順の返却・`gpu_resource_name` 省略/null・`image` 指定/省略/null・ConfigMap の複数行値）/ 不正 JSON / 非配列 / 空配列 / 非オブジェクト要素 / 必須フィールド欠落・空文字・非文字列 / `gpu_resource_name` 空文字 / `image` 空文字・非文字列 / 未知フィールド / `name` 重複 / `label_selector` 形式（`=` なし・`=` 2 個・片辺が空）/ 全違反のまとめ報告。`DEFAULT_FLAVOR` との整合（`RESOURCE_FLAVORS` 設定時の一致・不一致・未設定時の警告・前後空白の無視、`DEFAULT_FLAVOR` 設定時の一致・不一致・`RESOURCE_FLAVORS` 未設定/破損時の警告スキップ）/ 対象外キーの素通り / `CONFIG_KEYS` と `k8s/base` の整合（base ConfigMap の全キーが登録済みであること・再起動対象の Deployment が実際にそのキーを注入していること） |
+| `src/cmd/config/set.rs` | `validate_resource_flavors` / `validate_against_configmap` / `CONFIG_KEYS` | 40 | `RESOURCE_FLAVORS` の構造バリデーション。正常系（名前順の返却・`gpu_resource_name` 省略/null・`image` 指定/省略/null・ConfigMap の複数行値）/ 不正 JSON / 非配列 / 空配列 / 非オブジェクト要素 / 必須フィールド欠落・空文字・非文字列 / `gpu_resource_name` 空文字 / `image` 空文字・非文字列 / 未知フィールド / `name` 重複 / `label_selector` 形式（`=` なし・`=` 2 個・片辺が空）/ 全違反のまとめ報告。`DEFAULT_FLAVOR` との整合（`RESOURCE_FLAVORS` 設定時の一致・不一致・未設定時の警告・前後空白の無視、`DEFAULT_FLAVOR` 設定時の一致・不一致・`RESOURCE_FLAVORS` 未設定/破損時の警告スキップ）/ `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` の検証（両キーそれぞれの設定時の許可（等号含む）・拒否、相手キー未設定時のコード既定値との比較・パース不能時の警告スキップ・前後空白の無視、cjobctl 側の既定値と base ConfigMap の一致）/ 対象外キーの素通り / `CONFIG_KEYS` と `k8s/base` の整合（base ConfigMap の全キーが登録済みであること・再起動対象の Deployment が実際にそのキーを注入していること） |
 
-**合計: Python 550 + Python 統合 33 + Rust (cli) 72 + Rust (cjobctl) 62 = 717 テスト**
+**合計: Python 550 + Python 統合 33 + Rust (cli) 72 + Rust (cjobctl) 70 = 725 テスト**
 
 ### 未テスト
 

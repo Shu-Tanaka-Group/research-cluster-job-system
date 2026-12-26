@@ -473,6 +473,25 @@ $ cjobctl config set RESOURCE_FLAVORS --from-file flavors.json
 Warning: 'DEFAULT_FLAVOR' is not set in the ConfigMap; skipping the consistency check.
 ```
 
+**Consistency between `USAGE_RETENTION_DAYS` and `FAIR_SHARE_WINDOW_DAYS`:**
+
+[resources.md](resources.md) §2 requires `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS`. This constraint is verified against the post-update combination in **both** `config set USAGE_RETENTION_DAYS` and `config set FAIR_SHARE_WINDOW_DAYS`, and an update that results in `USAGE_RETENTION_DAYS < FAIR_SHARE_WINDOW_DAYS` is rejected.
+
+The handling depends on the state of the counterpart key:
+
+- **Not set**: Verified by assuming the code default (7 for both keys). Components run with the code default even when a key is not set (see [deployment.md](../deployment.md) §6.2), so skipping the check would miss an inconsistency
+- **Not parseable as an integer**: A warning is printed to standard error and the check is skipped; the update itself proceeds
+
+When changing both values, change `USAGE_RETENTION_DAYS` first to extend the period, and `FAIR_SHARE_WINDOW_DAYS` first to shorten it. The error message indicates the range of accepted values and which key to change first. Even when the ConfigMap already violates the constraint, an update to a value within the indicated range is accepted.
+
+```bash
+$ cjobctl config set FAIR_SHARE_WINDOW_DAYS 30
+Error: 'FAIR_SHARE_WINDOW_DAYS' value 30 exceeds 'USAGE_RETENTION_DAYS' (current: 7); use 7 or less, or raise 'USAGE_RETENTION_DAYS' first
+
+$ cjobctl config set USAGE_RETENTION_DAYS 3
+Error: 'USAGE_RETENTION_DAYS' value 3 is less than 'FAIR_SHARE_WINDOW_DAYS' (not set, default: 7); use 7 or more, or lower 'FAIR_SHARE_WINDOW_DAYS' first
+```
+
 **Exclusivity of `value` and `--from-file`:**
 
 `value` (positional argument) and `--from-file` cannot be specified simultaneously. When `--from-file` is specified, `value` is omitted. If neither is specified, it is an error.
@@ -519,7 +538,6 @@ After update, the restart commands for the affected components are displayed. Th
 | `JOB_NODE_TAINT` | string | dispatcher |
 | `WATCHER_METRICS_PORT` | int | watcher |
 | `DISPATCHER_METRICS_PORT` | int | dispatcher |
-| `LOG_LEVEL` | string | dispatcher, watcher, submit-api |
 
 **Non-updatable keys:**
 

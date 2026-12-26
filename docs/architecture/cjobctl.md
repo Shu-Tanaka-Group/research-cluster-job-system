@@ -471,6 +471,25 @@ $ cjobctl config set RESOURCE_FLAVORS --from-file flavors.json
 Warning: 'DEFAULT_FLAVOR' is not set in the ConfigMap; skipping the consistency check.
 ```
 
+**`USAGE_RETENTION_DAYS` と `FAIR_SHARE_WINDOW_DAYS` の整合:**
+
+[resources.md](resources.md) §2 は `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` を要求する。この制約は `config set USAGE_RETENTION_DAYS` と `config set FAIR_SHARE_WINDOW_DAYS` の**両方**で、更新後の組み合わせに対して検証し、`USAGE_RETENTION_DAYS < FAIR_SHARE_WINDOW_DAYS` となる更新を拒否する。
+
+突き合わせ相手のキーの状態による扱いは次の通り:
+
+- **未設定**: コード既定値（いずれも 7）とみなして検証する。未設定のキーがあってもコンポーネントはコード既定値で動作するため（[deployment.md](../deployment.md) §6.2 参照）、検証をスキップすると不整合を見逃す
+- **整数としてパース不能**: 警告を標準エラー出力に表示したうえで検証をスキップし、更新自体は続行する
+
+両方の値を変更する場合は、期間を延ばすときは `USAGE_RETENTION_DAYS` を、縮めるときは `FAIR_SHARE_WINDOW_DAYS` を先に変更する。エラーメッセージには、受け付けられる値の範囲と、先に変更すべきキーを示す。ConfigMap がすでに制約を破っている状態でも、示された範囲の値であれば更新できる。
+
+```bash
+$ cjobctl config set FAIR_SHARE_WINDOW_DAYS 30
+Error: 'FAIR_SHARE_WINDOW_DAYS' value 30 exceeds 'USAGE_RETENTION_DAYS' (current: 7); use 7 or less, or raise 'USAGE_RETENTION_DAYS' first
+
+$ cjobctl config set USAGE_RETENTION_DAYS 3
+Error: 'USAGE_RETENTION_DAYS' value 3 is less than 'FAIR_SHARE_WINDOW_DAYS' (not set, default: 7); use 7 or more, or lower 'FAIR_SHARE_WINDOW_DAYS' first
+```
+
 **`value` と `--from-file` の排他:**
 
 `value`（位置引数）と `--from-file` は同時に指定できない。`--from-file` 指定時は `value` を省略する。どちらも指定されない場合はエラー。
@@ -517,7 +536,6 @@ Warning: 'DEFAULT_FLAVOR' is not set in the ConfigMap; skipping the consistency 
 | `JOB_NODE_TAINT` | string | dispatcher |
 | `WATCHER_METRICS_PORT` | int | watcher |
 | `DISPATCHER_METRICS_PORT` | int | dispatcher |
-| `LOG_LEVEL` | string | dispatcher, watcher, submit-api |
 
 **更新不可キー:**
 
