@@ -264,10 +264,10 @@ pod_restarts() {
 
 component_logs() { k -n "$NS" logs -l "app=$1" --tail=-1; }
 
-check_job() {
-    log "[2] Running a job"
+check_jobs() {
+    log "[2] Running jobs"
     k -n "$USER_NS" exec -i submit-client -- python - <"$OVERLAY/smoke_job.py"
-    ok "the job succeeded"
+    ok "the jobs finished and added usage as expected"
 }
 
 # Abort if the Pods differ from <before>, the earlier output of pod_restarts, or
@@ -285,7 +285,7 @@ $after"
     fi
 }
 
-# The time spent on the job counts toward STABLE_SECONDS.
+# The time spent on the jobs counts toward STABLE_SECONDS.
 check_stable() {
     local before="$1" started="$2" remaining
     log "[1] Checking that no component restarts for ${STABLE_SECONDS}s"
@@ -399,7 +399,7 @@ cmd_check() {
     deploy_cjob
     before="$(pod_restarts)"
     started=$SECONDS
-    check_job
+    check_jobs
     check_stable "$before" "$started"
     check_main_loops
     check_logs
