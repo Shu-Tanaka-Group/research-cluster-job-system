@@ -111,11 +111,16 @@ PR で実行するかどうかは、変更したファイルのパスだけで�
 
 ### 前提条件
 
-- macOS に次のコマンドがあること: `colima`（0.10.3 以上）/ `docker` / `kubectl` / `curl`
+- macOS に次のコマンドがあること: `colima`（0.10.3 以上）/ `kubectl` / `curl`
 - GitHub・Docker Hub・PyPI・Kueue のイメージレジストリ（`registry.k8s.io`）に接続できること
 - 専用の仮想マシンに CPU 4 コア・メモリ 8 GiB を割り当てられること
 
 Colima の default プロファイルが起動している必要はない。
+
+Colima は、containerd と BuildKit の設定としてホストの `~/.config/containerd/config.toml` と `~/.config/buildkit/buildkitd.toml` を使う。
+
+- ファイルがなければ Colima が既定の内容で作成する。`down` の後も残るため、不要であれば手動で削除する
+- すでにある場合は、その内容が検証用クラスタにも適用される。クラスタの起動やイメージのビルドに失敗する場合は、内容を確認する
 
 ### 実行方法
 
@@ -160,7 +165,8 @@ cjob の適用時には、PostgreSQL の再起動回数が 0 であることも�
 | 項目 | 内容 |
 |---|---|
 | クラスタ | Colima の専用プロファイル `cjob-verify` で起動する k3s（1 ノード）。統合テスト（§2）が使う default プロファイルとは別の仮想マシンである |
-| イメージ | プロファイル内の Docker でビルドする。k3s が同じ Docker を使うため、レジストリへの push は不要である |
+| コンテナランタイム | containerd。docker ランタイム（cri-dockerd）では、起動に失敗したコンテナの `startedAt` に作成時刻が入り、Watcher が起動失敗を判定できないためである（[watcher.md](architecture/watcher.md) §3 ステップ 2） |
+| イメージ | `server/` のうちビルドに必要なファイルを仮想マシンにコピーし、仮想マシン内の `nerdctl` でビルドする。仮想マシンにはホストのディレクトリをマウントしないため、コピーが必要である。k3s が使う containerd の namespace（`k8s.io`）に直接作成するため、レジストリへの push は不要である |
 | overlay | [`k8s/overlay-local-verify/`](../k8s/overlay-local-verify/kustomization.yaml)。StorageClass を k3s 標準の `local-path` に、`cli-binary` PVC の accessMode を `ReadWriteOnce` に変更する（`local-path` は `ReadWriteMany` に対応しない）。ノードが 1 台でシステムコンポーネントと共用するため、`JOB_NODE_TAINT` は空にする |
 | Kueue | [deployment.md](deployment.md) §15 と同じバージョンと `integrations` の設定を使う |
 | 検証用リソース | ResourceFlavor / ClusterQueue と、ユーザー namespace `verify-user`（LocalQueue / ResourceQuota / PVC / 投入用 Pod）。[`cluster-resources.yaml`](../k8s/overlay-local-verify/cluster-resources.yaml) で定義する |
