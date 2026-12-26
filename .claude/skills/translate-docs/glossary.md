@@ -34,6 +34,8 @@
 | 滞留する（ジョブが DISPATCHED から進まない） | stall | **`stagnate` は使わない** |
 | 滞留ジョブ | stalled job | |
 | 滞留ガード | stall guard | |
+| イメージ pull 失敗の検知 | image pull failure detection | |
+| 見送る（差し戻しを） | defer | |
 | 猶予期間 | grace period | |
 | 制限時間 | time limit | 修飾語は `time-limit` |
 | 実行時間 | execution time | |
