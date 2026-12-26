@@ -17,3 +17,6 @@ build/
 # Environment variables
 .env
 .env.*
+
+# State of scripts/verify-local-cluster.sh (kubeconfig etc.)
+.local-verify/

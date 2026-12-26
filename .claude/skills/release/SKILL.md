@@ -150,6 +150,12 @@ git push -u origin release/vX.Y.Z
 
 **push の前にユーザーの承認を取る。**
 
+PR を作成する前に、ローカルクラスタでの起動確認をユーザーに依頼する（[testing.md](../../../docs/testing.md) §3）。失敗した場合は PR を作成せず、原因を報告する。
+
+```bash
+scripts/verify-local-cluster.sh all
+```
+
 PR は `/create-pr` skill で作成する。タイトルは `Bump version to X.Y.Z`。本文の構成は versioning.md Step 7 を参照する（Summary / Post-apply actions / Test plan）。`## Post-apply actions` は `docs/migration/vX.Y.Z.md` の内容を要約し、詳細はそのファイルへリンクする。
 
 ## Step 8: タグ（この skill では実行しない）

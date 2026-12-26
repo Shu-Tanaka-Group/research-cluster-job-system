@@ -1,0 +1,59 @@
+# ローカルクラスタでの起動確認用 overlay（docs/testing.md §3）
+#
+# scripts/verify-local-cluster.sh から使う。実環境には適用しないこと。
+# 実環境の overlay は k8s/overlay-example/ をコピーして作成する。
+
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../base
+
+images:
+  - name: cjob-submit-api
+    newTag: local-verify
+  - name: cjob-dispatcher
+    newTag: local-verify
+  - name: cjob-watcher
+    newTag: local-verify
+
+# 使い捨てのクラスタでのみ使う値。実環境では Secret を手動で作成する
+# （docs/deployment.md §5.1）
+secretGenerator:
+  - name: postgres-secret
+    namespace: cjob-system
+    literals:
+      - POSTGRES_USER=cjob
+      - POSTGRES_PASSWORD=local-verify
+      - POSTGRES_DB=cjob
+generatorOptions:
+  disableNameSuffixHash: true
+
+patches:
+  # local-path は ReadWriteMany に対応しない。ノードが 1 台のため、
+  # ReadWriteOnce でも複数の Pod からマウントできる
+  - patch: |
+      - op: replace
+        path: /spec/storageClassName
+        value: local-path
+      - op: replace
+        path: /spec/accessModes
+        value: ["ReadWriteOnce"]
+    target:
+      kind: PersistentVolumeClaim
+      name: cli-binary
+  - patch: |
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/storageClassName
+        value: local-path
+    target:
+      kind: StatefulSet
+      name: postgres
+  # ノードをシステムコンポーネントと共用するため、Taint を使わない
+  - patch: |
+      - op: replace
+        path: /data/JOB_NODE_TAINT
+        value: ""
+    target:
+      kind: ConfigMap
+      name: cjob-config

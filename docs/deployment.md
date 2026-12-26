@@ -11,8 +11,9 @@ K8s マニフェストは Kustomize の base / overlay 構成で管理する。
 ```
 リポジトリ内:
   k8s/
-    base/              # 環境非依存のマニフェスト（デフォルト値を含む）
-    overlay-example/   # overlay のサンプル（コピーして使用する）
+    base/                  # 環境非依存のマニフェスト（デフォルト値を含む）
+    overlay-example/       # overlay のサンプル（コピーして使用する）
+    overlay-local-verify/  # ローカルクラスタでの起動確認用（testing.md §3）。実環境には適用しない
 
 リポジトリ外（管理者が作成）:
   my-overlay/

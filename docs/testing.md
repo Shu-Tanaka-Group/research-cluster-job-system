@@ -92,7 +92,83 @@ uv run --directory server --extra integration --extra api --with httpx python -m
 - 各テストはトランザクションの rollback でデータを隔離（コンテナの再起動は不要）。複数の接続から commit する `tests/test_integration_status_races.py` は、rollback の代わりにテスト後に全テーブルの行を削除する
 - テストセッション終了時にコンテナが自動破棄される
 
-## 3. テストカバレッジ
+## 3. ローカルクラスタでの起動確認
+
+使い捨てのローカルクラスタに、ローカルでビルドしたイメージと検証用 overlay を適用し、各コンポーネントの起動とジョブ 1 件の完了を確認する。リリース前に実行する（[versioning.md](versioning.md) Step 7）。
+
+§1 のテストは、Dispatcher / Watcher の `load_incluster_config()` より後の処理、イメージの起動、kubelet による env の解決、RBAC、probe、Kustomize の合成を対象に含まない。本手順はこれらを補う。
+
+### 前提条件
+
+- macOS に次のコマンドがあること: `colima`（0.10.3 以上）/ `docker` / `kubectl` / `curl`
+- GitHub・Docker Hub・PyPI・Kueue のイメージレジストリ（`registry.k8s.io`）に接続できること
+- 専用の仮想マシンに CPU 4 コア・メモリ 8 GiB を割り当てられること
+
+Colima の default プロファイルが起動している必要はない。
+
+### 実行方法
+
+```bash
+scripts/verify-local-cluster.sh all
+```
+
+`all` は `up` → `check` → `down` を順に実行する。途中で失敗した場合は、調査できるようにクラスタを残して終了する。所要時間は 7 分程度で、その半分以上は仮想マシンの作成にかかる。
+
+| サブコマンド | 内容 |
+|---|---|
+| `up` | クラスタの作成、イメージのビルド、Kueue と検証用リソースの適用 |
+| `check` | cjob の適用と確認項目の検証。クラスタを残したまま繰り返し実行できる |
+| `kubectl <引数>` | 検証用クラスタに対して `kubectl` を実行する（失敗時の調査用） |
+| `down` | クラスタとコンテナデータの削除 |
+
+コードを変更した後は `up` からやり直す。DB スキーマ（`configmap-postgres-schema.yaml`）は PostgreSQL の初回起動時にのみ適用されるため、スキーマを変更した場合は `down` を実行してから `up` を実行する。
+
+次の環境変数で既定値を変更できる。
+
+| 環境変数 | 既定値 | 内容 |
+|---|---|---|
+| `K3S_VERSION` | `v1.36.4+k3s1` | クラスタの Kubernetes のバージョン。[k3s のリリースタグ](https://github.com/k3s-io/k3s/releases)で指定する。既存のクラスタには反映されないため、変更する場合は `down` を先に実行する |
+| `STABLE_SECONDS` | `60` | 再起動しないことを確認する時間（秒）。46 以上を指定する（メインループの停止を検出するため） |
+
+### 確認項目
+
+| # | 項目 | 判定方法 |
+|---|---|---|
+| 1 | 全コンポーネントが Ready になり、再起動しない | Deployment の rollout が完了し、`STABLE_SECONDS` の経過後も Pod が入れ替わらず、再起動回数が 0 である。Dispatcher / Watcher は、livenessProbe のコマンドが成功し、メインループが直近 45 秒以内に 1 サイクルを完了している（livenessProbe による停止の検知には最大 210 秒かかるため、`/tmp/liveness` の更新時刻を直接確認する） |
+| 2 | ジョブが完了する | ユーザー namespace の Pod から Submit API にジョブを投入し、`SUCCEEDED` になる。標準出力が PVC 上のログに書かれている |
+| 3 | ログに異常がない | 全コンポーネントのログに `WARNING` 以上の行と traceback がない。`Config keys not set in ConfigMap` の警告、DB 接続エラー、RBAC の拒否（403）はいずれもこれに含まれる |
+| 4 | 任意キーがなくても起動する | ConfigMap を `RESOURCE_FLAVORS` のみにして再起動し、全コンポーネントが警告を出して Ready になる |
+| 5 | `RESOURCE_FLAVORS` がなければ起動しない | ConfigMap から `RESOURCE_FLAVORS` を削除して再起動し、全コンポーネントが `CreateContainerConfigError` になる |
+
+項目 2 は、項目 1 と 3 だけでは検出できない不具合を対象とする。Submit API の `/healthz` は DB と K8s API のどちらにも接続せず、Dispatcher はジョブを dispatch するまで K8s API を呼ばない。このため、Ready であることやログにエラーがないことは、DB 接続や RBAC が正しいことを意味しない。
+
+### 構成
+
+| 項目 | 内容 |
+|---|---|
+| クラスタ | Colima の専用プロファイル `cjob-verify` で起動する k3s（1 ノード）。統合テスト（§2）が使う default プロファイルとは別の仮想マシンである |
+| イメージ | プロファイル内の Docker でビルドする。k3s が同じ Docker を使うため、レジストリへの push は不要である |
+| overlay | [`k8s/overlay-local-verify/`](../k8s/overlay-local-verify/kustomization.yaml)。StorageClass を k3s 標準の `local-path` に、`cli-binary` PVC の accessMode を `ReadWriteOnce` に変更する（`local-path` は `ReadWriteMany` に対応しない）。ノードが 1 台でシステムコンポーネントと共用するため、`JOB_NODE_TAINT` は空にする |
+| Kueue | [deployment.md](deployment.md) §15 と同じバージョンと `integrations` の設定を使う |
+| 検証用リソース | ResourceFlavor / ClusterQueue と、ユーザー namespace `verify-user`（LocalQueue / ResourceQuota / PVC / 投入用 Pod）。[`cluster-resources.yaml`](../k8s/overlay-local-verify/cluster-resources.yaml) で定義する |
+
+### 稼働中のクラスタへの誤適用の防止
+
+- kubeconfig は `.local-verify/kubeconfig`（Git の管理対象外）のみを使う。`~/.kube/config` は読み書きしない
+- `kubectl` を呼ぶ前に、接続先が `127.0.0.1` であり、ノードが `colima-cjob-verify` の 1 台だけであることを確認し、異なる場合は中断する
+- Docker と Kubernetes の現在の context は変更しない
+
+**`colima delete --profile cjob-verify` を直接実行しない。** 専用の `KUBECONFIG` を指定せずに実行すると、Colima が `~/.kube/config` を変更対象にする。削除には必ず `down` を使う。
+
+### 確認できないこと
+
+- 実環境の overlay の内容、ネットワーク、StorageClass、GPU ノード、Kyverno のポリシー
+- amd64 のイメージ。Apple Silicon の Mac では arm64 のイメージをビルドするため、amd64 に固有の依存パッケージの問題は検出できない
+- `cjob` / `cjobctl` の動作。ジョブの投入には Submit API を直接呼ぶ
+- K8s Job の削除（`cjob cancel` など）の RBAC
+- 既存の DB に対するスキーマの移行
+
+## 4. テストカバレッジ
 
 ### テスト済み
 
@@ -138,12 +214,12 @@ uv run --directory server --extra integration --extra api --with httpx python -m
 | 対象 | 理由 |
 |---|---|
 | `api/routes.py` | FastAPI TestClient で テスト可能だが、services.py のテストでビジネスロジックはカバー済み。HTTP ステータスコード・認証・JSON シリアライズの検証が未実施 |
-| `dispatcher/main.py::run`（liveness のタッチ以外） | メインループ。K8s `load_incluster_config()` やシグナルハンドリングに依存し、ユニットテストが困難 |
+| `dispatcher/main.py::run`（liveness のタッチ以外） | メインループ。K8s `load_incluster_config()` やシグナルハンドリングに依存し、ユニットテストが困難。起動とジョブ 1 件の処理は §3 で確認する |
 | `watcher/main.py`（liveness のタッチ以外） | 同上 |
 | `cli/src/client.rs` | HTTP クライアント。テストには httpmock 等のモックライブラリ追加が必要 |
 | `ctl/src/cmd/usage.rs::quota` | DB SELECT + K8s namespace 一覧の突き合わせ表示のみ。テスト可能な純粋関数なし |
 
-## 3. テスト基盤の技術的制約
+## 5. テスト基盤の技術的制約
 
 ### SQLite インメモリ DB の使用
 
