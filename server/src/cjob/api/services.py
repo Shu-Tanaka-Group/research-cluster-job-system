@@ -584,10 +584,9 @@ def _change_statuses(
 
 
 def _describe_unchanged(session: Session, namespace: str, job_id: int) -> dict:
-    """Describe a job that a conditional UPDATE did not match.
+    """Describe a job that a conditional UPDATE or locking read did not match.
 
-    Only the status is read again, because the row may have been deleted since
-    the job was loaded (docs/architecture/api.md sections 5 and 11).
+    The row may have been deleted (docs/architecture/api.md sections 5 and 11).
     """
     status = session.scalar(
         select(Job.status).where(Job.namespace == namespace, Job.job_id == job_id)
@@ -716,12 +715,22 @@ def set_single(
     cpu: str | None, memory: str | None, gpu: int | None,
     flavor: str | None, image: str | None, time_limit_seconds: int | None,
 ) -> dict:
-    job = session.get(Job, (namespace, job_id))
+    # Lock the row until the commit. Otherwise a concurrent set could commit
+    # between the read and the update, and the fields that are not given would be
+    # written back with their old values (docs/architecture/api.md section 11).
+    # populate_existing refreshes the job if the session has already loaded it.
+    job = session.scalar(
+        select(Job)
+        .where(
+            Job.namespace == namespace,
+            Job.job_id == job_id,
+            Job.status.in_(SETTABLE_STATUSES),
+        )
+        .with_for_update(key_share=True)  # FOR NO KEY UPDATE
+        .execution_options(populate_existing=True)
+    )
     if job is None:
-        return {"not_found": True}
-
-    if job.status not in SETTABLE_STATUSES:
-        return {"job_id": job_id, "status": job.status, "skipped": True}
+        return _describe_unchanged(session, namespace, job_id)
 
     # Merge: use new value if provided, else keep existing
     new_cpu = cpu if cpu is not None else job.cpu
@@ -734,57 +743,30 @@ def set_single(
     # Validate the merged resource set
     _validate_resources(session, new_flavor, new_cpu, new_memory, new_gpu, new_time_limit)
 
-    # Compute derived fields
-    new_cpu_millicores = parse_cpu_millicores(new_cpu)
-    new_memory_mib = parse_memory_mib(new_memory)
+    new_values = {
+        "cpu": new_cpu, "memory": new_memory, "gpu": new_gpu,
+        "flavor": new_flavor, "image": new_image, "time_limit_seconds": new_time_limit,
+    }
+    changes = {
+        field: {"old": getattr(job, field), "new": value}
+        for field, value in new_values.items()
+        if value != getattr(job, field)
+    }
 
-    # CAS update: only update if status is still QUEUED or HELD
-    result = session.execute(
-        text(
-            "UPDATE jobs SET cpu = :cpu, memory = :memory, gpu = :gpu, "
-            "flavor = :flavor, image = :image, time_limit_seconds = :tl, "
-            "cpu_millicores = :cpu_m, memory_mib = :mem_m "
-            "WHERE namespace = :ns AND job_id = :jid "
-            "AND status IN ('QUEUED', 'HELD')"
-        ),
-        {
-            "cpu": new_cpu, "memory": new_memory, "gpu": new_gpu,
-            "flavor": new_flavor, "image": new_image, "tl": new_time_limit,
-            "cpu_m": new_cpu_millicores, "mem_m": new_memory_mib,
-            "ns": namespace, "jid": job_id,
-        },
-    )
-
-    if result.rowcount == 0:
-        # The status changed or the job was deleted between read and write
-        return _describe_unchanged(session, namespace, job_id)
-
-    # Record event with changed fields
-    changes = {}
-    if cpu is not None and cpu != job.cpu:
-        changes["cpu"] = {"old": job.cpu, "new": new_cpu}
-    if memory is not None and memory != job.memory:
-        changes["memory"] = {"old": job.memory, "new": new_memory}
-    if gpu is not None and gpu != job.gpu:
-        changes["gpu"] = {"old": job.gpu, "new": new_gpu}
-    if flavor is not None and flavor != job.flavor:
-        changes["flavor"] = {"old": job.flavor, "new": new_flavor}
-    image_changed = new_image != job.image
-    if image_changed:
-        changes["image"] = {"old": job.image, "new": new_image}
-    if time_limit_seconds is not None and new_time_limit != job.time_limit_seconds:
-        changes["time_limit_seconds"] = {"old": job.time_limit_seconds, "new": new_time_limit}
+    for field, value in new_values.items():
+        setattr(job, field, value)
+    job.cpu_millicores = parse_cpu_millicores(new_cpu)
+    job.memory_mib = parse_memory_mib(new_memory)
 
     session.add(
         JobEvent(namespace=namespace, job_id=job_id, event_type="SET", payload_json=changes)
     )
     session.flush()
 
-    # Return current status (job ORM object is stale after raw SQL, but status was not changed)
     return {
         "job_id": job_id,
         "status": job.status,
-        "image": new_image if image_changed else None,
+        "image": new_image if "image" in changes else None,
     }
 
 

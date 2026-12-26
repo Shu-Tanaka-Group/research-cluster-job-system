@@ -650,9 +650,20 @@ image が変更された場合、`SET` イベントの `payload_json` にも `im
 
 ### Race condition 対策
 
-Dispatcher の CAS（`UPDATE ... WHERE status = 'QUEUED'`）との競合を防ぐため、パラメータ更新は `WHERE status IN ('QUEUED', 'HELD')` 条件付きの UPDATE で行う。更新件数が 0 の場合は、cancel / hold / release と同じ規則（§5「他の状態変更との競合」参照）で `not_found` または `skipped` を返す。
+set は、ジョブの現在値を読み込み、指定された値とマージしてから更新する。読み込みと更新の間に別の set が commit されると、未指定のフィールドを古い値に書き戻してしまう。これを防ぐため、次の条件で行をロックして読み込み、マージ・バリデーション・更新・イベントの記録が commit されるまでロックを保持する。
 
-行がなくなるのは、読み込みと更新の間に cancel と delete の両方が commit された場合である。一括変更（§12）では、該当するジョブだけを `not_found` とし、同じリクエストの他のジョブの変更は維持する。
+```sql
+SELECT ... FROM jobs
+WHERE namespace = :namespace AND job_id = :job_id
+  AND status IN ('QUEUED', 'HELD')
+FOR NO KEY UPDATE;
+```
+
+- **ロック待ちの後の再評価**: `READ COMMITTED`（PostgreSQL の既定）では、ロックを待った場合、相手が commit した最新の行に対して条件を評価し直し、その行を返す。後から実行された set は、先に行われた変更を含む値に対してマージとバリデーションを行う
+- **状態を条件に含める理由**: Dispatcher の CAS（`UPDATE ... WHERE status = 'QUEUED'`）などで先に状態が変わったジョブを変更しないためである。すでに変更できない状態のジョブはロックしないため、一括変更（§12）の間も、実行中のジョブに対する Watcher の更新を待たせない
+- **`FOR NO KEY UPDATE` を使う理由**: 主キーを変更しない `UPDATE` が取るロックと同じ強さであり、set どうしと、他の状態変更との直列化に十分である。`FOR UPDATE` は、`job_events` の追加時に行われる外部キーの確認も待たせる
+
+行が返らない場合は、cancel / hold / release で更新件数が 0 の場合と同じ規則（§5「他の状態変更との競合」参照）で `not_found` または `skipped` を返す。一括変更では、該当するジョブだけを `not_found` または `skipped` とし、同じリクエストの他のジョブの変更は維持する。
 
 ## 12. POST /v1/jobs/set
 
@@ -683,7 +694,9 @@ Dispatcher の CAS（`UPDATE ... WHERE status = 'QUEUED'`）との競合を防�
 
 `image` は image が変更された場合のみ変更後の値を返す。全ジョブに同じ `flavor` / `image` を適用するため、image が変更される場合その値は全ジョブで同一になる。変更が発生しなかった場合は `null` を返す。
 
-`skipped` は対象ジョブが QUEUED / HELD 以外の状態の場合。バリデーションエラーは各ジョブで独立して発生するため、一部のジョブが成功し一部が失敗する可能性がある。ただし、全ジョブに同じパラメータを適用するため、バリデーションエラーが発生する場合は通常すべてのジョブで発生する。
+`skipped` は対象ジョブが QUEUED / HELD 以外の状態の場合。
+
+バリデーションは、ジョブごとに現在値とマージした状態に対して行う（§11 参照）。このため、全ジョブに同じパラメータを適用しても、エラーになるジョブとならないジョブが混在しうる。1 件でもエラーになった場合は 400 を返し、全ジョブの変更を取り消す。
 
 ## 13. POST /v1/jobs/delete
 
