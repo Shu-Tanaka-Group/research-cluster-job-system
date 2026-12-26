@@ -1,20 +1,32 @@
 """Integration tests for concurrent job status changes on real PostgreSQL.
 
 The Watcher and the Submit API must not overwrite a status that another
-connection committed after they read the job (watcher.md §3, api.md §5). Row
-locks behave differently on SQLite, so these tests need PostgreSQL.
+connection committed after they read the job (watcher.md §3, api.md §5), and
+submissions must not slip into a reset (api.md §14). Row locks behave
+differently on SQLite, so these tests need PostgreSQL.
 """
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import event, text
 from sqlalchemy.orm import Session
 
-from cjob.api.services import cancel_single, hold_bulk, hold_single, release_single
+from cjob.api.schemas import JobSubmitRequest, ResourceSpec, SweepSubmitRequest
+from cjob.api.services import (
+    cancel_single,
+    hold_bulk,
+    hold_single,
+    release_single,
+    reset,
+    submit_job,
+    submit_sweep,
+)
 from cjob.metrics import JOBS_COMPLETED_TOTAL, JOBS_UNSCHEDULABLE_REQUEUED_TOTAL
 from cjob.models import Base, Job, JobEvent, NamespaceDailyUsage
 from cjob.watcher.reconciler import (
@@ -128,18 +140,36 @@ def _delete(engine, job_id=1):
 def race(engine):
     """Schedule a concurrent change between reading a job and updating it.
 
-    The change runs just before the first UPDATE of ``jobs``.
+    The change runs just before the first statement that starts with ``before``.
     """
     pending = []
 
+    def schedule(change, before="UPDATE jobs"):
+        pending.append((change, before))
+
     def hook(conn, cursor, statement, *_):
-        if pending and statement.startswith("UPDATE jobs"):
-            pending.pop()()
+        if pending and statement.startswith(pending[-1][1]):
+            pending.pop()[0]()
 
     event.listen(engine, "before_cursor_execute", hook)
-    yield pending.append
+    yield schedule
     event.remove(engine, "before_cursor_execute", hook)
     assert not pending, "the concurrent change did not run"
+
+
+def _wait_for_blocked_connection(engine):
+    """Wait until a connection waits for a lock. Return False on timeout."""
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        for _ in range(200):
+            if conn.scalar(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE wait_event_type = 'Lock'"
+                )
+            ):
+                return True
+            time.sleep(0.05)
+    return False
 
 
 def _job(engine, job_id=1):
@@ -336,19 +366,7 @@ class TestWatcherRowLocks:
         waited = []
 
         def commit_once_watcher_waits():
-            with engine.connect().execution_options(
-                isolation_level="AUTOCOMMIT"
-            ) as conn:
-                for _ in range(200):
-                    if conn.scalar(
-                        text(
-                            "SELECT count(*) FROM pg_stat_activity "
-                            "WHERE wait_event_type = 'Lock'"
-                        )
-                    ):
-                        waited.append(True)
-                        break
-                    time.sleep(0.05)
+            waited.append(_wait_for_blocked_connection(engine))
             other.commit()
             other.close()
 
@@ -360,7 +378,7 @@ class TestWatcherRowLocks:
         reconcile_cycle(session, [_k8s_job(1, active=1, ready=1), _k8s_job(2)])
         thread.join()
 
-        assert waited
+        assert waited == [True]
         delete_k8s_job.assert_called_once()
         assert _job(engine, 1).status == "DELETING"
 
@@ -411,3 +429,121 @@ class TestApiDoesNotOverwrite:
 
         assert result.held == [2]
         assert _job(engine, 1).status == "DISPATCHING"
+
+
+def _submit(submit, request_type, session, **extra):
+    """Submit a job or a sweep and return the HTTP status code."""
+    req = request_type(
+        command="true", image="test:1.0", cwd="/home/jovyan", env={},
+        resources=ResourceSpec(cpu="1", memory="1Gi", gpu=0), **extra,
+    )
+    try:
+        submit(session, NS, "alice", req)
+    except HTTPException as e:
+        return e.status_code
+    return 201
+
+
+def _submit_job(session):
+    return _submit(submit_job, JobSubmitRequest, session)
+
+
+def _submit_sweep(session):
+    return _submit(
+        submit_sweep, SweepSubmitRequest, session, completions=2, parallelism=1
+    )
+
+
+def _reset(session):
+    """Reset the namespace and return the HTTP status code."""
+    return reset(session, NS)[0]
+
+
+def _overlap(engine, first, second):
+    """Start ``second`` before ``first`` commits, and return both results."""
+
+    def run_second():
+        with Session(engine) as s:
+            result = second(s)
+            s.commit()
+            return result
+
+    with ThreadPoolExecutor(1) as pool, Session(engine) as s:
+        first_result = first(s)
+        future = pool.submit(run_second)
+        waited = _wait_for_blocked_connection(engine)
+        s.commit()
+        second_result = future.result(timeout=30)
+    assert waited, "the second operation did not wait for the first one"
+    return first_result, second_result
+
+
+@pytest.mark.parametrize("submit", [_submit_job, _submit_sweep])
+class TestResetAndSubmit:
+    @pytest.fixture()
+    def finished_job(self, engine):
+        with Session(engine) as s:
+            _submit_job(s)
+            s.commit()
+        _set_status(engine, "SUCCEEDED")
+
+    def test_submit_first(self, engine, session, finished_job, submit):
+        assert _overlap(engine, submit, _reset) == (201, 409)
+
+        reconcile_cycle(session, [])
+        assert _job(engine, 1).status == "SUCCEEDED"
+        assert _job(engine, 2).status == "QUEUED"
+
+    def test_reset_first(self, engine, session, finished_job, submit):
+        assert _overlap(engine, _reset, submit) == (202, 409)
+        assert _job(engine, 1).status == "DELETING"
+        assert _job(engine, 2) is None
+
+        reconcile_cycle(session, [])
+        assert submit(session) == 201
+        session.commit()
+        assert _job(engine, 1).status == "QUEUED"
+
+    def test_submit_after_cleanup_by_another_watcher(
+        self, engine, session, race, finished_job, submit
+    ):
+        """Two Watchers overlap while a new version is rolled out."""
+        _set_status(engine, "DELETING")
+
+        def clean_up_and_submit():
+            with Session(engine) as s:
+                reconcile_cycle(s, [])
+                assert submit(s) == 201
+                s.commit()
+
+        # The outdated Watcher has read job 1 as DELETING by then.
+        race(clean_up_and_submit, before="INSERT INTO user_job_counters")
+        reconcile_cycle(session, [])
+
+        assert _job(engine, 1).status == "QUEUED"
+        with Session(engine) as s:
+            assert submit(s) == 201
+            s.commit()
+        assert _job(engine, 2).status == "QUEUED"
+
+    def test_submit_waits_for_cleanup(self, engine, finished_job, submit):
+        _set_status(engine, "DELETING")
+
+        def clean_up(session):
+            with patch.object(session, "commit"):
+                reconcile_cycle(session, [])
+
+        assert _overlap(engine, clean_up, submit) == (None, 201)
+        assert _job(engine, 1).status == "QUEUED"
+        assert _job(engine, 2) is None
+
+    def test_namespace_without_counter(self, engine, submit):
+        """The lock must work before the counter row of the namespace exists."""
+        assert _overlap(engine, submit, _reset) == (201, 409)
+        assert _job(engine, 1).status == "QUEUED"
+
+    def test_other_namespace_is_not_blocked(self, engine, session, submit):
+        assert submit(session) == 201
+        with Session(engine) as other:
+            other.execute(text("SET LOCAL lock_timeout = '2s'"))
+            assert reset(other, "bob")[0] == 202

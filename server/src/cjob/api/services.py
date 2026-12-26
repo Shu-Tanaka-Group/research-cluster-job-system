@@ -5,6 +5,7 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
 from cjob.config import get_settings
+from cjob.db import lock_namespace
 from cjob.metrics import JOBS_COMPLETED_TOTAL, JOBS_SUBMITTED_TOTAL
 from cjob.models import Job, JobEvent, UserJobCounter
 from cjob.resource_utils import parse_cpu_millicores, parse_memory_mib
@@ -185,6 +186,8 @@ def _validate_common(
     # Resolve flavor and time_limit
     flavor = resources.flavor or settings.DEFAULT_FLAVOR
     time_limit = time_limit_seconds if time_limit_seconds is not None else settings.DEFAULT_TIME_LIMIT_SECONDS
+
+    lock_namespace(session, namespace)
 
     # Check for DELETING jobs (reset in progress)
     deleting_count = (
@@ -854,6 +857,8 @@ def delete_jobs(
 
 
 def reset(session: Session, namespace: str) -> tuple[int, dict]:
+    lock_namespace(session, namespace)
+
     # Check for DELETING jobs (previous reset still in progress)
     deleting_count = (
         session.query(func.count())

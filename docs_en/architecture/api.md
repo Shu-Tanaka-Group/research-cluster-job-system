@@ -165,6 +165,8 @@ If the namespace has even one job in the `DELETING` state, returns 409 (reset in
 { "detail": "Cannot submit jobs while reset is in progress. Please wait and try again." }
 ```
 
+The job count and `DELETING` checks are performed after taking the namespace lock (see §14).
+
 ## 2.1 POST /v1/sweep
 
 Submit a single parameter sweep job. Executed as a K8s Indexed Job, with each task identified by `$CJOB_INDEX` (0-origin).
@@ -747,6 +749,15 @@ Therefore, when the response is returned, the reset is not yet complete.
 
 The job_id counter reset (`next_id = 1`) is performed by the Watcher after all `DELETING` records have been processed.
 This ensures that even if a new job is submitted before reset completion, job_id=1 is not issued, preventing K8s Job name collisions.
+
+### Conflicts with Submission
+
+Reset and submission (`POST /v1/jobs` / `POST /v1/sweep`) both check first and then write. If the other side commits between the check and the write, `DELETING` jobs and the submitted job coexist, and job_id numbering can no longer be returned to 1. To prevent this, both take the namespace lock (see [database.md](database.md) §2) before the check. The side that takes the lock later makes its decision based on the result of the other side.
+
+| Side that takes the lock first | Result |
+|---|---|
+| Submission | The submission succeeds, and the reset returns 409 because there are incomplete jobs |
+| Reset | The reset is accepted, and the submission returns 409 because a reset is in progress |
 
 ### response (success · 202 Accepted)
 
