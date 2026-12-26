@@ -652,9 +652,20 @@ If the job_id does not exist or belongs to another user, returns 404.
 
 ### Race Condition Prevention
 
-To prevent conflicts with the Dispatcher's CAS (`UPDATE ... WHERE status = 'QUEUED'`), parameter updates are performed with a conditional UPDATE using `WHERE status IN ('QUEUED', 'HELD')`. If no row is updated, the job is returned as `not_found` or `skipped` under the same rule as cancel / hold / release (see "Conflicts with Other State Changes" in §5).
+set reads the current values of the job, merges the given values into them, and then updates the job. If another set is committed between the read and the update, the fields that are not specified are written back with their old values. To prevent this, the row is locked when it is read, with the following conditions, and the lock is held until the merge, validation, update, and event recording are committed.
 
-The row is gone when both a cancel and a delete are committed between the read and the update. In a bulk change (§12), only that job is returned as `not_found`, and the changes to the other jobs in the same request are kept.
+```sql
+SELECT ... FROM jobs
+WHERE namespace = :namespace AND job_id = :job_id
+  AND status IN ('QUEUED', 'HELD')
+FOR NO KEY UPDATE;
+```
+
+- **Re-evaluation after a lock wait**: Under `READ COMMITTED` (the PostgreSQL default), a query that waited for a lock evaluates its conditions again on the latest row committed by the other side, and returns that row. The later set therefore merges and validates against values that include the change made first
+- **Why the state is part of the conditions**: So that a job whose state was changed first, for example by the Dispatcher's CAS (`UPDATE ... WHERE status = 'QUEUED'`), is not modified. Jobs that can already no longer be modified are not locked, so Watcher updates to running jobs do not wait even during a bulk change (§12)
+- **Why `FOR NO KEY UPDATE` is used**: It is as strong as the lock taken by an `UPDATE` that does not change the primary key, which is enough to serialize sets with each other and with other state changes. `FOR UPDATE` would also make the foreign key check performed when a row is added to `job_events` wait
+
+If no row is returned, the job is returned as `not_found` or `skipped` under the same rule as when cancel / hold / release updates no row (see "Conflicts with Other State Changes" in §5). In a bulk change, only that job is returned as `not_found` or `skipped`, and the changes to the other jobs in the same request are kept.
 
 ## 12. POST /v1/jobs/set
 
@@ -685,7 +696,9 @@ The specifiable fields are the same as in §11 (including `image`). The image re
 
 `image` returns the new value only when the image changed. Since the same `flavor` / `image` is applied to all jobs, when the image changes its value is identical for every job. It returns `null` when no change occurred.
 
-`skipped` applies when the target job is in a state other than QUEUED / HELD. Validation errors occur independently for each job, so some jobs may succeed while others fail. However, since the same parameters are applied to all jobs, if a validation error occurs, it typically occurs for all jobs.
+`skipped` applies when the target job is in a state other than QUEUED / HELD.
+
+Validation is performed for each job on the state merged with its current values (see §11). Therefore, even though the same parameters are applied to all jobs, some jobs may fail validation while others pass. If any job fails, 400 is returned and the changes to all jobs are undone.
 
 ## 13. POST /v1/jobs/delete
 

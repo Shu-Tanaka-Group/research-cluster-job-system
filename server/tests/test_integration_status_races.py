@@ -14,9 +14,12 @@ from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from sqlalchemy import event, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
+from cjob.api.app import create_app
+from cjob.api.auth import get_namespace
 from cjob.api.schemas import JobSubmitRequest, ResourceSpec, SweepSubmitRequest
 from cjob.api.services import (
     cancel_single,
@@ -31,7 +34,7 @@ from cjob.api.services import (
     submit_sweep,
 )
 from cjob.metrics import JOBS_COMPLETED_TOTAL, JOBS_UNSCHEDULABLE_REQUEUED_TOTAL
-from cjob.models import Base, Job, JobEvent, NamespaceDailyUsage
+from cjob.models import Base, Job, JobEvent, NamespaceDailyUsage, NodeResource
 from cjob.watcher.reconciler import (
     ImagePullFailure,
     JobPods,
@@ -134,9 +137,9 @@ def _set_status(engine, status, job_id=1):
         )
 
 
-def _delete(engine, job_id=1):
+def _delete(engine):
     with engine.begin() as conn:
-        conn.execute(text("DELETE FROM jobs WHERE job_id = :id"), {"id": job_id})
+        conn.execute(text("DELETE FROM jobs WHERE job_id = 1"))
 
 
 @pytest.fixture()
@@ -434,42 +437,123 @@ class TestApiDoesNotOverwrite:
         assert _job(engine, 1).status == "DISPATCHING"
 
 
-class TestSetWithConcurrentChange:
-    CHANGES = dict(
-        cpu="4", memory=None, gpu=None, flavor=None, image=None,
-        time_limit_seconds=None,
+def _overlap(engine, first, second):
+    """Start ``second`` before ``first`` commits, and return both results."""
+
+    def run_second():
+        with Session(engine) as s:
+            result = second(s)
+            s.commit()
+            return result
+
+    with ThreadPoolExecutor(1) as pool, Session(engine) as s:
+        first_result = first(s)
+        future = pool.submit(run_second)
+        waited = _wait_for_blocked_connection(engine)
+        s.commit()
+        second_result = future.result(timeout=30)
+    assert waited, "the second operation did not wait for the first one"
+    return first_result, second_result
+
+
+def _set(**changes):
+    """Return an operation that sets the given fields of job 1."""
+    params = dict.fromkeys(
+        ("cpu", "memory", "gpu", "flavor", "image", "time_limit_seconds")
     )
+    return lambda s: set_single(s, NS, 1, **(params | changes))
 
-    def test_keeps_concurrent_status(self, engine, session, race):
+
+def _execute(statement):
+    return lambda s: s.execute(text(statement))
+
+
+class TestSetWithConcurrentChange:
+    """The set starts before the other change is committed, and waits for it."""
+
+    @pytest.fixture()
+    def gpu_node(self, engine):
+        with Session(engine) as s:
+            s.add(NodeResource(
+                node_name="gpu-node", cpu_millicores=32000, memory_mib=131072,
+                gpu=4, flavor="gpu",
+            ))
+            s.commit()
+
+    def test_keeps_concurrent_set_of_other_field(self, engine):
+        _insert_job(engine, status="QUEUED", cpu="1", memory="1Gi")
+
+        _overlap(engine, _set(cpu="4"), _set(memory="8Gi"))
+
+        job = _job(engine)
+        assert (job.cpu, job.memory) == ("4", "8Gi")
+        assert (job.cpu_millicores, job.memory_mib) == (4000, 8192)
+
+    def test_event_records_value_of_concurrent_set(self, engine, session):
         _insert_job(engine, status="QUEUED", cpu="1")
-        race(lambda: _set_status(engine, "DISPATCHING"))
 
-        result = set_single(session, NS, 1, **self.CHANGES)
-        session.commit()
+        _overlap(engine, _set(cpu="4"), _set(cpu="8"))
+
+        events = session.query(JobEvent).order_by(JobEvent.id)
+        assert [e.payload_json for e in events] == [
+            {"cpu": {"old": "1", "new": "4"}},
+            {"cpu": {"old": "4", "new": "8"}},
+        ]
+
+    def test_validates_combination_with_concurrent_set(self, engine, gpu_node):
+        _insert_job(engine, status="QUEUED", flavor="gpu", gpu=0)
+
+        with pytest.raises(HTTPException, match="GPU をサポートしていません"):
+            _overlap(engine, _set(flavor="cpu"), _set(gpu=2))
+
+        job = _job(engine)
+        assert (job.flavor, job.gpu) == ("cpu", 0)
+
+    def test_keeps_concurrent_status(self, engine):
+        _insert_job(engine, status="QUEUED", cpu="1")
+
+        _, result = _overlap(
+            engine, _execute("UPDATE jobs SET status = 'DISPATCHING'"), _set(cpu="4")
+        )
 
         assert result == {"job_id": 1, "status": "DISPATCHING", "skipped": True}
         assert _job(engine).cpu == "1"
         assert _count(engine, JobEvent) == 0
 
-    def test_deleted_job_is_not_found(self, engine, session, race):
-        _insert_job(engine, status="QUEUED")
-        race(lambda: _delete(engine))
-
-        assert set_single(session, NS, 1, **self.CHANGES) == {"not_found": True}
-
-    def test_deleted_job_does_not_undo_changes_to_other_jobs(
-        self, engine, session, race
-    ):
+    def test_deleted_job_does_not_undo_changes_to_other_jobs(self, engine):
         for job_id in (1, 2, 3):
             _insert_job(engine, job_id, status="QUEUED")
-        # Skip the UPDATE of job 1, so that job 2 is deleted after it was read.
-        race(lambda: race(lambda: _delete(engine, 2)))
 
-        result = set_bulk(session, NS, [1, 2, 3], **self.CHANGES)
-        session.commit()
+        _, result = _overlap(
+            engine,
+            _execute("DELETE FROM jobs WHERE job_id = 2"),
+            lambda s: set_bulk(s, NS, [1, 2, 3], "4", None, None, None, None, None),
+        )
 
         assert (result.modified, result.skipped, result.not_found) == ([1, 3], [], [2])
         assert _job(engine, 1).cpu == _job(engine, 3).cpu == "4"
+
+    def test_skipped_job_is_not_locked(self, engine, session):
+        _insert_job(engine, status="RUNNING")
+
+        assert _set(cpu="4")(session)["skipped"]
+        _set_status(engine, "SUCCEEDED")  # fails if the row is locked
+
+    def test_invalid_job_undoes_bulk_set(self, engine, gpu_node):
+        """Only job 2 becomes invalid, because its flavor has no GPU."""
+        _insert_job(engine, 1, status="QUEUED", flavor="gpu", gpu=0)
+        _insert_job(engine, 2, status="QUEUED", flavor="cpu", gpu=0)
+        app = create_app()
+        app.dependency_overrides[get_namespace] = lambda: NS
+
+        with patch("cjob.db._SessionLocal", sessionmaker(engine)):
+            response = TestClient(app).post(
+                "/v1/jobs/set", json={"job_ids": [1, 2], "gpu": 2}
+            )
+
+        assert response.status_code == 400
+        assert _job(engine, 1).gpu == 0
+        assert _count(engine, JobEvent) == 0
 
 
 def _submit(submit, request_type, session, **extra):
@@ -498,25 +582,6 @@ def _submit_sweep(session):
 def _reset(session):
     """Reset the namespace and return the HTTP status code."""
     return reset(session, NS)[0]
-
-
-def _overlap(engine, first, second):
-    """Start ``second`` before ``first`` commits, and return both results."""
-
-    def run_second():
-        with Session(engine) as s:
-            result = second(s)
-            s.commit()
-            return result
-
-    with ThreadPoolExecutor(1) as pool, Session(engine) as s:
-        first_result = first(s)
-        future = pool.submit(run_second)
-        waited = _wait_for_blocked_connection(engine)
-        s.commit()
-        second_result = future.result(timeout=30)
-    assert waited, "the second operation did not wait for the first one"
-    return first_result, second_result
 
 
 @pytest.mark.parametrize("submit", [_submit_job, _submit_sweep])
