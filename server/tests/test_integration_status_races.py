@@ -1,0 +1,328 @@
+"""Integration tests for concurrent job status changes on real PostgreSQL.
+
+The Watcher must not overwrite a status that another
+connection committed after they read the job (watcher.md §3). Row
+locks behave differently on SQLite, so these tests need PostgreSQL.
+"""
+
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+import pytest
+from sqlalchemy import event, text
+from sqlalchemy.orm import Session
+
+from cjob.metrics import JOBS_COMPLETED_TOTAL, JOBS_UNSCHEDULABLE_REQUEUED_TOTAL
+from cjob.models import Base, Job, JobEvent, NamespaceDailyUsage
+from cjob.watcher.reconciler import (
+    ImagePullFailure,
+    JobPods,
+    LightJobCondition,
+    LightK8sJob,
+    NamespacePodNodeResolver,
+    reconcile_cycle,
+)
+
+pytestmark = pytest.mark.integration
+
+NS = "alice"
+LONG_AGO = datetime.now(timezone.utc) - timedelta(days=2)
+COMPLETE = (LightJobCondition(type="Complete", status="True", reason=None),)
+
+
+# ── fixtures and helpers ──
+
+
+@pytest.fixture()
+def engine(pg_engine):
+    """The tests commit from several connections, so rows are deleted afterwards."""
+    yield pg_engine
+    with pg_engine.begin() as conn:
+        for table in reversed(Base.metadata.sorted_tables):
+            conn.execute(table.delete())
+
+
+@pytest.fixture()
+def session(engine):
+    with Session(engine) as s:
+        yield s
+
+
+@pytest.fixture(autouse=True)
+def delete_k8s_job():
+    with patch(
+        "cjob.watcher.reconciler._delete_k8s_job", return_value=True
+    ) as mock_delete:
+        yield mock_delete
+
+
+@pytest.fixture(autouse=True)
+def pods():
+    """Pod information returned for every K8s Job."""
+    with patch.object(
+        NamespacePodNodeResolver, "get", return_value=JobPods(node_names=["node-1"])
+    ) as mock_get:
+        yield mock_get
+
+
+def _insert_job(engine, job_id=1, status="DISPATCHED", **kwargs):
+    defaults = dict(
+        namespace=NS,
+        job_id=job_id,
+        user="alice",
+        image="test:1.0",
+        command="python main.py",
+        cwd="/home/jovyan",
+        env_json={},
+        cpu="1",
+        memory="1Gi",
+        gpu=0,
+        time_limit_seconds=3600,
+        status=status,
+        k8s_job_name=f"cjob-{job_id}",
+        dispatched_at=datetime.now(timezone.utc),
+        cpu_millicores=1000,
+        memory_mib=1024,
+    )
+    with Session(engine) as s:
+        s.add(Job(**(defaults | kwargs)))
+        s.commit()
+
+
+def _k8s_job(job_id=1, **kwargs):
+    defaults = dict(
+        namespace=NS,
+        job_id=job_id,
+        name=f"cjob-{job_id}",
+        conditions=(),
+        active=None,
+        ready=None,
+        succeeded=None,
+        failed=None,
+        completed_indexes=None,
+        failed_indexes=None,
+    )
+    return LightK8sJob(**(defaults | kwargs))
+
+
+def _set_status(engine, status, job_id=1):
+    """Change the status from another connection, failing if the row is locked."""
+    with engine.begin() as conn:
+        conn.execute(text("SET LOCAL lock_timeout = '2s'"))
+        conn.execute(
+            text("UPDATE jobs SET status = :status WHERE job_id = :job_id"),
+            {"status": status, "job_id": job_id},
+        )
+
+
+def _delete(engine, job_id=1):
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM jobs WHERE job_id = :id"), {"id": job_id})
+
+
+@pytest.fixture()
+def race(engine):
+    """Schedule a concurrent change between reading a job and updating it.
+
+    The change runs just before the first UPDATE of ``jobs``.
+    """
+    pending = []
+
+    def hook(conn, cursor, statement, *_):
+        if pending and statement.startswith("UPDATE jobs"):
+            pending.pop()()
+
+    event.listen(engine, "before_cursor_execute", hook)
+    yield pending.append
+    event.remove(engine, "before_cursor_execute", hook)
+    assert not pending, "the concurrent change did not run"
+
+
+def _job(engine, job_id=1):
+    with Session(engine) as s:
+        return s.get(Job, (NS, job_id))
+
+
+def _count(engine, model):
+    with Session(engine) as s:
+        return s.query(model).count()
+
+
+def _counters():
+    return (
+        JOBS_UNSCHEDULABLE_REQUEUED_TOTAL._value.get(),
+        *(
+            JOBS_COMPLETED_TOTAL.labels(status=status)._value.get()
+            for status in ("succeeded", "failed", "cancelled")
+        ),
+    )
+
+
+# ── Watcher ──
+
+
+IMAGE_PULL_FAILURE = JobPods(
+    node_names=["node-1"],
+    image_pull_failures=[
+        ImagePullFailure(reason="InvalidImageName", image="bad:", scheduled_at=None)
+    ],
+)
+
+# name -> (job columns, K8s Jobs, Pods). Without a concurrent change, each case
+# updates the job in the step it is named after.
+WATCHER_CASES = {
+    "step4_running": (
+        {}, [_k8s_job(active=1, ready=1)], None,
+    ),
+    "step4_succeeded": (
+        {}, [_k8s_job(conditions=COMPLETE)], None,
+    ),
+    "step4_sweep_progress": (
+        dict(status="RUNNING", started_at=datetime.now(timezone.utc),
+             completions=4, parallelism=1, succeeded_count=0, failed_count=0),
+        [_k8s_job(active=1, ready=1, succeeded=1, completed_indexes="0")], None,
+    ),
+    "step8_disappeared": (
+        dict(status="RUNNING", started_at=datetime.now(timezone.utc)), [], None,
+    ),
+    "step9_time_limit": (
+        dict(status="RUNNING", started_at=LONG_AGO),
+        [_k8s_job(active=1, ready=1)], None,
+    ),
+    "step10_stalled": (
+        dict(dispatched_at=LONG_AGO), [_k8s_job()], None,
+    ),
+    # Also stalled: Step 10 must not pick the job up after Step 11 gave up on it.
+    "step11_image_pull": (
+        dict(dispatched_at=LONG_AGO, completions=2, parallelism=1,
+             succeeded_count=1, failed_count=0, completed_indexes="0",
+             failed_indexes=""),
+        [_k8s_job(active=1, succeeded=1, completed_indexes="0")],
+        IMAGE_PULL_FAILURE,
+    ),
+}
+
+
+@pytest.fixture(params=WATCHER_CASES)
+def watcher_case(request, engine, pods):
+    columns, k8s_jobs, job_pods = WATCHER_CASES[request.param]
+    _insert_job(engine, **columns)
+    if job_pods is not None:
+        pods.return_value = job_pods
+    return k8s_jobs
+
+
+def _columns(job):
+    return {c.key: getattr(job, c.key) for c in Job.__table__.columns}
+
+
+class TestWatcherDoesNotOverwrite:
+    def test_updates_without_concurrent_change(self, engine, session, watcher_case):
+        before = _columns(_job(engine))
+        reconcile_cycle(session, watcher_case)
+        # No commit here: every update must already be committed.
+        assert _columns(_job(engine)) != before
+
+    @pytest.mark.parametrize("status", ["CANCELLED", "DELETING"])
+    def test_keeps_concurrent_status(self, engine, session, race, watcher_case, status):
+        before = _columns(_job(engine))
+        counters = _counters()
+        race(lambda: _set_status(engine, status))
+
+        reconcile_cycle(session, watcher_case)
+        session.commit()
+
+        assert _columns(_job(engine)) == before | {"status": status}
+        assert _count(engine, JobEvent) == 0
+        assert _count(engine, NamespaceDailyUsage) == 0
+        assert _counters() == counters
+
+    def test_survives_concurrent_row_deletion(
+        self, engine, session, race, watcher_case
+    ):
+        _insert_job(engine, 2)
+        race(lambda: _delete(engine))
+
+        # The second job shows that the cycle goes on.
+        reconcile_cycle(session, [*watcher_case, _k8s_job(2, active=1, ready=1)])
+
+        assert _job(engine, 1) is None
+        assert _job(engine, 2).status == "RUNNING"
+
+    def test_cancelled_job_is_deleted_in_next_cycle(
+        self, engine, session, race, delete_k8s_job
+    ):
+        _insert_job(engine)
+        k8s_jobs = [_k8s_job(active=1, ready=1)]
+        race(lambda: _set_status(engine, "CANCELLED"))
+
+        reconcile_cycle(session, k8s_jobs)
+        delete_k8s_job.assert_not_called()
+
+        with Session(engine) as next_session:
+            reconcile_cycle(next_session, k8s_jobs)
+        delete_k8s_job.assert_called_once_with(NS, "cjob-1")
+        assert _job(engine).status == "CANCELLED"
+
+
+class TestWatcherRowLocks:
+    """Jobs must stay cancellable while the Watcher waits for the K8s API."""
+
+    def test_updated_job_is_not_locked_during_later_api_calls(
+        self, engine, session, delete_k8s_job
+    ):
+        _insert_job(engine, 1)
+        _insert_job(engine, 2, status="CANCELLED")
+
+        def cancel_job_1(*_):
+            assert _job(engine, 1).status == "RUNNING"
+            _set_status(engine, "CANCELLED", 1)
+            return True
+
+        delete_k8s_job.side_effect = cancel_job_1
+        reconcile_cycle(session, [_k8s_job(1, active=1, ready=1), _k8s_job(2)])
+
+        delete_k8s_job.assert_called_once()
+        assert _job(engine, 1).status == "CANCELLED"
+
+    def test_job_is_not_locked_after_losing_to_an_uncommitted_change(
+        self, engine, session, delete_k8s_job
+    ):
+        """An UPDATE that waited and then no longer matched still locks the row."""
+        _insert_job(engine, 1)
+        _insert_job(engine, 2, status="CANCELLED")
+
+        other = engine.connect()
+        other.execute(text("UPDATE jobs SET status = 'CANCELLED' WHERE job_id = 1"))
+        waited = []
+
+        def commit_once_watcher_waits():
+            with engine.connect().execution_options(
+                isolation_level="AUTOCOMMIT"
+            ) as conn:
+                for _ in range(200):
+                    if conn.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE wait_event_type = 'Lock'"
+                        )
+                    ):
+                        waited.append(True)
+                        break
+                    time.sleep(0.05)
+            other.commit()
+            other.close()
+
+        # The later API call: job 1 must be writable by then.
+        delete_k8s_job.side_effect = lambda *_: _set_status(engine, "DELETING", 1)
+
+        thread = threading.Thread(target=commit_once_watcher_waits)
+        thread.start()
+        reconcile_cycle(session, [_k8s_job(1, active=1, ready=1), _k8s_job(2)])
+        thread.join()
+
+        assert waited
+        delete_k8s_job.assert_called_once()
+        assert _job(engine, 1).status == "DELETING"

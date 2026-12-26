@@ -76,7 +76,7 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
    **完了フォールバック（使用量記録）:** 1 スキャンサイクル以内に完了したジョブは Watcher が RUNNING を観測できず、DISPATCHED から直接 SUCCEEDED / FAILED に遷移する。この場合 `started_at` は NULL のままなので、完了遷移時に `started_at` が NULL であれば `_record_resource_usage` を呼び出して `namespace_daily_usage` に使用量を加算する。`started_at` は NULL のまま維持する（実際に RUNNING を観測していないため）。sweep ジョブにも同じフォールバックが適用される。
 
 3. `cjob.io/job-id` ラベルと `cjob.io/namespace` ラベルから対応する `job_id` を特定する（`k8s_job_name` による照合は使用しない）
-4. DB 状態を更新する。ただし DB の status が `CANCELLED` または `DELETING` のジョブは上書きしない（K8s 側が完了・失敗していても DB の意図的な状態を維持する）。なお `HELD` ジョブは K8s Job が未作成のためこのステップの対象にならない
+4. DB 状態を更新する。ただし DB の status が `CANCELLED` または `DELETING` のジョブは上書きしない（K8s 側が完了・失敗していても DB の意図的な状態を維持する）。なお `HELD` ジョブは K8s Job が未作成のためこのステップの対象にならない。サイクルの途中で行われたキャンセルなども、「ジョブの更新とキャンセルの競合」（本節の末尾）の規則により上書きしない
 5. DB の status が `CANCELLED` のジョブに対応する K8s Job が存在する場合は削除する（K8s Job 削除後も DB の status は `CANCELLED` のまま維持する）
 6. DB の status が `DELETING` のジョブを二フェーズで処理する
 
@@ -109,9 +109,9 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
    削除の失敗は、原因によって次のように扱う。
 
    - **API エラー（404 を除く）**: 特定の Job に固有の場合があるため、そのジョブだけを次サイクルに回し、処理を続ける
-   - **接続エラー**: そこでサイクルを終え、それまでの更新を commit する。残りの処理は次サイクルで行う
+   - **接続エラー**: そこでサイクルを終える。それまでの更新は commit 済みであり、取り消さない。残りの処理は次サイクルで行う
 
-   接続エラーで更新を取り消さないのは、K8s Job を削除済みのジョブの更新も失われ、次サイクルのステップ 8 で「K8s Job not found」として記録されてしまうためである。残りの処理を続けないのは、接続できない API サーバーに 1 件ずつ削除を試みると liveness probe のしきい値を超えうることと、待っている間に古くなった K8s Job 一覧をもとに DB を更新しないためである。
+   残りの処理を続けないのは、接続できない API サーバーに 1 件ずつ削除を試みると liveness probe のしきい値を超えうることと、待っている間に古くなった K8s Job 一覧をもとに DB を更新しないためである。
 
    削除の接続のタイムアウトは 3 秒とする。クライアントは最大 3 回再試行するため、API サーバーに接続できないときは約 12 秒でサイクルを終える。応答のタイムアウトは設定しない。API サーバーが削除を受け付けていても、応答が遅いだけで失敗とみなすと、次サイクルのステップ 8 がそのジョブを「K8s Job not found」として `FAILED` にするためである。
 
@@ -119,7 +119,7 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
 
    削除を先に行うのは、逆順にすると削除失敗時に K8s Job が生き残り、そのジョブが完走した際にステップ 4 が `SUCCEEDED` で DB を上書きしてしまうためである（terminal 状態復帰ガードは RUNNING への遷移しか防いでいない）。削除先行であれば、削除に失敗したジョブは RUNNING のまま次サイクルで再試行される。
 
-   削除成功後・DB commit 前に Watcher がクラッシュした場合、次サイクルのステップ 8 がこのジョブを拾い `last_error` が `"K8s Job not found (TTL expired or manually deleted)"` になる。この間隔は当該サイクルの残りの処理が終わるまでの短い時間であり、最終状態（FAILED）は正しいため許容する。
+   削除成功後・DB commit 前に Watcher がクラッシュした場合、次サイクルのステップ 8 がこのジョブを拾い `last_error` が `"K8s Job not found (TTL expired or manually deleted)"` になる。この間隔は削除の応答を受け取ってから直後の commit までの短い時間であり、最終状態（FAILED）は正しいため許容する。
 
    **実行位置:** ステップ 4 の状態同期をすべて終えた後、ステップ 8 の消失チェックより前に実行する。ステップ 4 より後にすることで、当該サイクルで自然に SUCCEEDED / FAILED へ遷移したジョブを誤って削除しない。ステップ 8 より前にすることで、本ステップで FAILED にしたジョブがステップ 8 に二重に拾われない
 
@@ -128,7 +128,7 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
    - 検知の粒度はスキャンサイクル間隔（`DISPATCH_BUDGET_CHECK_INTERVAL_SEC`、デフォルト 10 秒）になる。24 時間の制限時間に対して無視できる誤差である
    - Watcher が長時間停止した場合、制限時間を超えたジョブが走り続ける。liveness probe によりループ停止は自動復帰するが、crash loop 等は復帰しない。影響はリソース占有に限られ、データ損失は発生しない
    - 特定の K8s Job の削除が毎回接続エラーになると、サイクルがそこで終わり、それより後の処理が進まない
-   - API サーバーに接続できても応答がない、または非常に遅い状態が続くと、liveness probe が DB の commit 前に Watcher を再起動し、当該サイクルの更新が失われる
+   - API サーバーに接続できても応答がない、または非常に遅い状態が続くと、liveness probe がサイクルの途中で Watcher を再起動する。それまでの更新は commit 済みだが、残りの処理は進まない。削除の応答を待っていたジョブは、K8s Job が削除されていれば次サイクルのステップ 8 が `FAILED` にする
    - `started_at` は Watcher が RUNNING を観測した時刻であり、コンテナの実際の起動時刻より最大 1 スキャンサイクル遅れる。ユーザーに有利に働くため許容する
    - 本変更以前に作成された K8s Job は `activeDeadlineSeconds` を保持したまま実行を継続するため、ロールアウト時点で実行中のジョブには旧挙動が残る（[migration](../migration.md) 参照）
 
@@ -260,6 +260,25 @@ TTL、probe のパラメータ、または `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` 
 
 **残リスク:** Watcher が停止してから復帰するまでの時間が TTL を超えた場合、その間に完了したジョブは、正常完了していても FAILED として記録されうる。再起動に想定以上の時間がかかった場合（ノード障害、イメージ pull の遅延、crash loop 等）に起こりうる。TTL を延ばせば余裕は増えるが、完了済みの K8s Job が残る時間も延びるため、クラスタリソース削減の観点から 300 秒を維持し、このリスクを許容する
 
+**ジョブの更新とキャンセルの競合:**
+
+Watcher がジョブの行を読み込んでから更新するまでの間に、Submit API や `cjobctl` がジョブを `CANCELLED` や `DELETING` にしたり、行を削除したりする場合がある。Watcher がこれを上書きすると、キャンセルしたジョブが動き続けたり、再実行されたりする。これを防ぐため、ステップ 4・8〜11 と sweep の進捗（§4.1）の更新は、すべて次の規則に従う。
+
+- **条件付き更新**: `UPDATE jobs ... WHERE namespace = ... AND job_id = ... AND status = <読み込んだ status>` とし、読み込んだ後に状態が変わったジョブを更新しない
+- **付随する記録**: 使用量（`namespace_daily_usage`）と `job_events` は、更新が成立した場合だけ、同じトランザクションで記録する。Prometheus カウンターは commit の後にインクリメントする
+- **1 ジョブごとの commit**: 更新のたびに commit する。PostgreSQL の `UPDATE` は、条件付きであっても commit まで行ロックを保持するためである。サイクルの最後にまとめて commit すると、残りの K8s API 呼び出しが終わるまで、更新したジョブへの `cjob cancel` が待たされる。複数の行をロックしたままにすると、一括キャンセルとのデッドロックも起こりうる。更新件数が 0 の場合も、ロックが残ることがあるため commit する
+- **ロック中に K8s API を呼ばない**: Pod の取得と K8s Job の削除は `UPDATE` の前に済ませる
+
+更新件数が 0 の場合は遷移を中止し、そのジョブを当該サイクルの以降のステップでも扱わない。中止した後の状態は次のとおりであり、追加の処理は要らない。
+
+| 中止したステップ | その後の処理 |
+|---|---|
+| ステップ 4 | 次サイクルのステップ 5・6 が K8s Job を削除する。行が削除されていれば、ステップ 7 が orphan Job として削除する |
+| ステップ 8 | K8s Job はすでに存在しない |
+| ステップ 9・10・11 | K8s Job は削除済みである。対象の `RUNNING` / `DISPATCHED` を Watcher 以外が変更するのは、キャンセルと `cjobctl system stop` だけであり、どちらも K8s Job を削除する操作なので、結果は変わらない |
+
+ステップ 4 は `DISPATCHING` のジョブも対象にするため、Dispatcher が `DISPATCHED` に更新した場合にも中止する。このときは次サイクルのステップ 4 が改めて同期する。
+
 **Terminal 状態復帰ガード:**
 
 ステップ 4 の DB 状態更新では、DB の status がすでに `SUCCEEDED` または `FAILED` のジョブに対して `RUNNING` への上書きを行わない。通常のフローで terminal 状態から RUNNING に戻ることはないが、ステップ 8 の race 等で不整合が発生した場合に `finished_at` と `status` が矛盾する状態を防ぐための defense-in-depth である。ブロックした場合は warning ログを出力する
@@ -277,8 +296,11 @@ SET completed_indexes = :completed_indexes,
     succeeded_count = :succeeded_count,
     failed_count = :failed_count
 WHERE namespace = :namespace
-  AND job_id = :job_id;
+  AND job_id = :job_id
+  AND status = :status;   -- 読み込んだ時点の status（§3「ジョブの更新とキャンセルの競合」）
 ```
+
+同じサイクルで状態も遷移する場合は、1 つの `UPDATE` にまとめる。
 
 ### 4.2 状態遷移の判定
 
@@ -349,9 +371,10 @@ reconcile サイクルの DB 読み込みは以下の方針でメモリ常駐量
 
 - **K8s Job に対応する DB Job の取得**: `k8s_map` のキー `(namespace, job_id)` の集合に限定して取得する（`tuple_(Job.namespace, Job.job_id).in_(...)`）。namespace 単位で全 Job を取得する従来方式と比べ、HELD / QUEUED / CANCELLED など reconcile で使わない Job のロードを回避できる
 - **DELETING ジョブの取得**: DELETING Phase 2 の namespace 単位のクリーンアップ判定で必要なため、namespace 指定の全件取得を維持する（DELETING ジョブ数は通常少ないためメモリ影響は小さい）
-- **ステップ 8 の DISPATCHED / RUNNING 突合**: 存在チェックのために `(namespace, job_id)` の tuple だけを SELECT する。`k8s_map` に存在しない Job についてのみ、対象を絞った ORM クエリで行を読み込み FAILED 遷移とイベント挿入を行う
+- **ステップ 8 の DISPATCHED / RUNNING 突合**: `(namespace, job_id, status)` だけを SELECT する。`k8s_map` に存在しない Job は、この値だけで条件付き更新を行えるため、行全体は読み込まない
 - **ステップ 10 の DISPATCHED 滞留判定**: 対象は「K8s Job を観測できた DISPATCHED ジョブ」に限られるため、上記で取得済みの `(namespace, job_id) -> Job` マップをそのまま走査する。専用の DB クエリは発行しない
 - **ステップ 11 のイメージ pull 失敗の検知**: ステップ 10 と同じく、取得済みのマップを走査する
+- **必要な列だけの取得**: ジョブは ORM オブジェクトではなく、reconcile で使う列だけの行として読み込む。`env_json` や `command` を保持せずに済み、1 ジョブごとの commit（§3）で読み込み済みの値が無効になって読み直されることもない
 
 ### 5.4 Pod 取得の namespace 単位バッチング
 
