@@ -43,6 +43,28 @@ docker build -t your-registry/cjob-dispatcher:${VERSION} -f server/Dockerfile.di
 docker build -t your-registry/cjob-watcher:${VERSION} -f server/Dockerfile.watcher server/
 ```
 
+### 依存パッケージのバージョン
+
+イメージには `server/uv.lock` に記録されたバージョンの依存パッケージをインストールする。テストも同じ `uv.lock` を使うため、テストしたバージョンとイメージに入るバージョンは一致する。`pyproject.toml` の指定は許容する範囲を示すものであり、ビルド時に最新版を選ぶためには使わない。
+
+`uv.lock` が `pyproject.toml` と一致しない場合、ビルドは失敗する。`pyproject.toml` の依存パッケージや `version` を変更したときは、`uv.lock` を更新して一緒にコミットする。
+
+```bash
+uv lock --directory server
+```
+
+依存パッケージは自動では更新されない。セキュリティ修正などを取り込むときは、次のように更新し、[testing.md](testing.md) のテストを実行してからコミットする。
+
+```bash
+# 全パッケージ
+uv lock --directory server --upgrade
+
+# 特定のパッケージ
+uv lock --directory server --upgrade-package <パッケージ名>
+```
+
+インストールに使う uv のバージョンは各 Dockerfile で固定する。
+
 ## レジストリへの push
 
 ```bash
