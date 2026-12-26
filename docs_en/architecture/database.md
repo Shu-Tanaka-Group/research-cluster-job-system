@@ -502,9 +502,11 @@ QUEUED
        │    ├─ CANCELLED (user cancels → Watcher deletes K8s Job)
        │    ├─ QUEUED (stall guard: Watcher detects the job cannot be placed, deletes the K8s Job and requeues it with a retry_after backoff)
        │    ├─ FAILED (image pull failure: Watcher detects a Pod whose image cannot be pulled and transitions the job after deleting the K8s Job)
+       │    ├─ SUCCEEDED / FAILED (when the K8s Job completes or fails before RUNNING is observed)
+       │    ├─ FAILED (K8s Job disappeared: the K8s Job no longer exists due to TTL expiration or manual deletion)
        │    └─ RUNNING (Watcher detects Pod running)
        │         ├─ SUCCEEDED
-       │         ├─ FAILED
+       │         ├─ FAILED (job failure / time limit exceeded / K8s Job disappeared)
        │         └─ CANCELLED (user cancels → Watcher deletes K8s Job)
        ├─ QUEUED (on retry: Dispatcher restart / retry_after rollback after a K8s transient failure or a ResourceQuota race)
        └─ FAILED (validation error / max retry exceeded)

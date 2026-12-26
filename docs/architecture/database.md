@@ -500,9 +500,11 @@ QUEUED
        │    ├─ CANCELLED（ユーザーがキャンセル → Watcher が K8s Job を削除）
        │    ├─ QUEUED（滞留ガード：Watcher が配置不能を検知し K8s Job 削除後に retry_after バックオフ付きで差し戻し）
        │    ├─ FAILED（イメージ pull 失敗：Watcher がイメージを取得できない Pod を検知し K8s Job 削除後に遷移）
+       │    ├─ SUCCEEDED / FAILED（RUNNING を観測する前に K8s Job が完了・失敗した場合）
+       │    ├─ FAILED（K8s Job 消失：TTL による自動削除や手動削除で K8s Job が存在しない場合）
        │    └─ RUNNING（Watcher が Pod 実行中を検知）
        │         ├─ SUCCEEDED
-       │         ├─ FAILED
+       │         ├─ FAILED（ジョブの失敗・制限時間超過・K8s Job 消失）
        │         └─ CANCELLED（ユーザーがキャンセル → Watcher が K8s Job を削除）
        ├─ QUEUED（再試行時：Dispatcher 再起動・K8s 一時障害・ResourceQuota race 後の retry_after 差し戻し）
        └─ FAILED（バリデーションエラー・最大 retry 超過）

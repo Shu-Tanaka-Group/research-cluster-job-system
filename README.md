@@ -297,7 +297,10 @@ stateDiagram-v2
     DISPATCHING --> FAILED : 永続エラー
 
     DISPATCHED --> CANCELLED : cjob cancel
+    DISPATCHED --> QUEUED : 空きノードなしで差し戻し
     DISPATCHED --> RUNNING : ジョブが実行開始
+    DISPATCHED --> SUCCEEDED : 短時間で正常完了
+    DISPATCHED --> FAILED : イメージ取得失敗 / 短時間でエラー
 
     RUNNING --> CANCELLED : cjob cancel
     RUNNING --> FAILED : エラー / 時間超過
@@ -322,6 +325,6 @@ stateDiagram-v2
 | **DISPATCHED**  | ジョブ作成済み、実行リソース割当て待ち          |
 | **RUNNING**     | ジョブ実行中                                    |
 | **SUCCEEDED**   | 正常完了                                        |
-| **FAILED**      | 失敗（エラー / 時間超過 / 再試行上限）          |
+| **FAILED**      | 失敗（エラー / 時間超過 / 再試行上限 / イメージ取得失敗） |
 | **CANCELLED**   | ユーザーがキャンセル                            |
 | **DELETING**    | `cjob reset` 後の削除処理中                     |
