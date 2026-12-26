@@ -4,7 +4,9 @@
 
 本システムは次の前提で構築する。
 
-- Kubernetes クラスタが存在する（v1.26 以上。Watcher が Job 状態判定に使う `status.ready` フィールドは `JobReadyPods` 機能が GA となった v1.26 で安定提供される。[watcher.md](watcher.md) §3 参照）
+- Kubernetes クラスタが存在する（v1.29 以上）。必要なバージョンは次の機能で決まる
+  - sweep の K8s Job に設定する `backoffLimitPerIndex` は、v1.29 から既定で有効である。無効なクラスタでは、失敗したタスクが再試行され、失敗が重なると sweep 全体が打ち切られる（[dispatcher.md](dispatcher.md) §3.2 参照）
+  - Watcher が Job の状態判定に使う `status.ready` フィールドは、`JobReadyPods` 機能が GA となった v1.26 から安定して提供される（[watcher.md](watcher.md) §3 参照）
 - ユーザーごとに namespace が分離されている（手動作成・スクリプトで自動化）
 - ユーザー namespace ごとに作業用 PVC が存在する
 - PVC の mount path はデフォルト `/home/jovyan` とし、ConfigMap の `WORKSPACE_MOUNT_PATH` で変更可能
