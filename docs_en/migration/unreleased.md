@@ -103,7 +103,7 @@ cjobctl config show | grep -E 'USAGE_RETENTION_DAYS|FAIR_SHARE_WINDOW_DAYS'
 
 Treat a key that is not displayed as the code default of 7. If `USAGE_RETENTION_DAYS` is `FAIR_SHARE_WINDOW_DAYS` or higher, no work is required.
 
-If it is lower, change `USAGE_RETENTION_DAYS` to `FAIR_SHARE_WINDOW_DAYS` or higher and restart the Dispatcher. If your overlay defines the value, reflect the same value in the overlay as well.
+If it is lower, change `USAGE_RETENTION_DAYS` to `FAIR_SHARE_WINDOW_DAYS` or higher and restart the Dispatcher. Reflect the same value in `cjob-config` in your overlay as well, adding `USAGE_RETENTION_DAYS` if it is not defined there. Otherwise, the next `kubectl apply -k` resets it to the base value (7).
 
 ```bash
 cjobctl config set USAGE_RETENTION_DAYS <value of FAIR_SHARE_WINDOW_DAYS or higher>

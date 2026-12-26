@@ -101,7 +101,7 @@ cjobctl config show | grep -E 'USAGE_RETENTION_DAYS|FAIR_SHARE_WINDOW_DAYS'
 
 表示されないキーは、コード既定値の 7 とみなす。`USAGE_RETENTION_DAYS` が `FAIR_SHARE_WINDOW_DAYS` 以上であれば、作業は不要である。
 
-下回っている場合は、`USAGE_RETENTION_DAYS` を `FAIR_SHARE_WINDOW_DAYS` 以上に変更し、Dispatcher を再起動する。overlay で値を定義している場合は、overlay にも同じ値を反映する。
+下回っている場合は、`USAGE_RETENTION_DAYS` を `FAIR_SHARE_WINDOW_DAYS` 以上に変更し、Dispatcher を再起動する。overlay の `cjob-config` にも同じ値を反映し、`USAGE_RETENTION_DAYS` が定義されていなければ追記する。追記しないと、次回の `kubectl apply -k` で base の値（7）に戻る。
 
 ```bash
 cjobctl config set USAGE_RETENTION_DAYS <FAIR_SHARE_WINDOW_DAYS 以上の値>

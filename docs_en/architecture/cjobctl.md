@@ -482,14 +482,14 @@ The handling depends on the state of the counterpart key:
 - **Not set**: Verified by assuming the code default (7 for both keys). Components run with the code default even when a key is not set (see [deployment.md](../deployment.md) §6.2), so skipping the check would miss an inconsistency
 - **Not parseable as an integer**: A warning is printed to standard error and the check is skipped; the update itself proceeds
 
-When changing both values, change `USAGE_RETENTION_DAYS` first to extend the period, and `FAIR_SHARE_WINDOW_DAYS` first to shorten it. The error message also indicates which key to change first.
+When changing both values, change `USAGE_RETENTION_DAYS` first to extend the period, and `FAIR_SHARE_WINDOW_DAYS` first to shorten it. The error message indicates the range of accepted values and which key to change first. Even when the ConfigMap already violates the constraint, an update to a value within the indicated range is accepted.
 
 ```bash
 $ cjobctl config set FAIR_SHARE_WINDOW_DAYS 30
-Error: 'FAIR_SHARE_WINDOW_DAYS' value 30 exceeds 'USAGE_RETENTION_DAYS' (current: 7); raise 'USAGE_RETENTION_DAYS' first
+Error: 'FAIR_SHARE_WINDOW_DAYS' value 30 exceeds 'USAGE_RETENTION_DAYS' (current: 7); use 7 or less, or raise 'USAGE_RETENTION_DAYS' first
 
 $ cjobctl config set USAGE_RETENTION_DAYS 3
-Error: 'USAGE_RETENTION_DAYS' value 3 is less than 'FAIR_SHARE_WINDOW_DAYS' (not set, default: 7); lower 'FAIR_SHARE_WINDOW_DAYS' first
+Error: 'USAGE_RETENTION_DAYS' value 3 is less than 'FAIR_SHARE_WINDOW_DAYS' (not set, default: 7); use 7 or more, or lower 'FAIR_SHARE_WINDOW_DAYS' first
 ```
 
 **Exclusivity of `value` and `--from-file`:**

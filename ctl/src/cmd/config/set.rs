@@ -243,15 +243,15 @@ fn validate_retention_covers_window(
         },
     };
 
-    let (violated, relation, action) = if setting_window {
-        (new > other, "exceeds", "raise")
+    let (violated, relation, bound, action) = if setting_window {
+        (new > other, "exceeds", "less", "raise")
     } else {
-        (new < other, "is less than", "lower")
+        (new < other, "is less than", "more", "lower")
     };
     if violated {
         bail!(
-            "'{}' value {} {} '{}' ({}: {}); {} '{}' first",
-            key, new, relation, other_key, source, other, action, other_key
+            "'{}' value {} {} '{}' ({}: {}); use {} or {}, or {} '{}' first",
+            key, new, relation, other_key, source, other, other, bound, action, other_key
         );
     }
     Ok(())
@@ -715,7 +715,7 @@ mod tests {
         let (result, _) = check("FAIR_SHARE_WINDOW_DAYS", "8", &data);
         assert_eq!(
             result.unwrap_err().to_string(),
-            "'FAIR_SHARE_WINDOW_DAYS' value 8 exceeds 'USAGE_RETENTION_DAYS' (current: 7); raise 'USAGE_RETENTION_DAYS' first"
+            "'FAIR_SHARE_WINDOW_DAYS' value 8 exceeds 'USAGE_RETENTION_DAYS' (current: 7); use 7 or less, or raise 'USAGE_RETENTION_DAYS' first"
         );
     }
 
@@ -735,7 +735,7 @@ mod tests {
         let (result, _) = check("USAGE_RETENTION_DAYS", "13", &data);
         assert_eq!(
             result.unwrap_err().to_string(),
-            "'USAGE_RETENTION_DAYS' value 13 is less than 'FAIR_SHARE_WINDOW_DAYS' (current: 14); lower 'FAIR_SHARE_WINDOW_DAYS' first"
+            "'USAGE_RETENTION_DAYS' value 13 is less than 'FAIR_SHARE_WINDOW_DAYS' (current: 14); use 14 or more, or lower 'FAIR_SHARE_WINDOW_DAYS' first"
         );
     }
 

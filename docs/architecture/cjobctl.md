@@ -480,14 +480,14 @@ Warning: 'DEFAULT_FLAVOR' is not set in the ConfigMap; skipping the consistency 
 - **未設定**: コード既定値（いずれも 7）とみなして検証する。未設定のキーがあってもコンポーネントはコード既定値で動作するため（[deployment.md](../deployment.md) §6.2 参照）、検証をスキップすると不整合を見逃す
 - **整数としてパース不能**: 警告を標準エラー出力に表示したうえで検証をスキップし、更新自体は続行する
 
-両方の値を変更する場合は、期間を延ばすときは `USAGE_RETENTION_DAYS` を、縮めるときは `FAIR_SHARE_WINDOW_DAYS` を先に変更する。エラーメッセージにも先に変更すべきキーを示す。
+両方の値を変更する場合は、期間を延ばすときは `USAGE_RETENTION_DAYS` を、縮めるときは `FAIR_SHARE_WINDOW_DAYS` を先に変更する。エラーメッセージには、受け付けられる値の範囲と、先に変更すべきキーを示す。ConfigMap がすでに制約を破っている状態でも、示された範囲の値であれば更新できる。
 
 ```bash
 $ cjobctl config set FAIR_SHARE_WINDOW_DAYS 30
-Error: 'FAIR_SHARE_WINDOW_DAYS' value 30 exceeds 'USAGE_RETENTION_DAYS' (current: 7); raise 'USAGE_RETENTION_DAYS' first
+Error: 'FAIR_SHARE_WINDOW_DAYS' value 30 exceeds 'USAGE_RETENTION_DAYS' (current: 7); use 7 or less, or raise 'USAGE_RETENTION_DAYS' first
 
 $ cjobctl config set USAGE_RETENTION_DAYS 3
-Error: 'USAGE_RETENTION_DAYS' value 3 is less than 'FAIR_SHARE_WINDOW_DAYS' (not set, default: 7); lower 'FAIR_SHARE_WINDOW_DAYS' first
+Error: 'USAGE_RETENTION_DAYS' value 3 is less than 'FAIR_SHARE_WINDOW_DAYS' (not set, default: 7); use 7 or more, or lower 'FAIR_SHARE_WINDOW_DAYS' first
 ```
 
 **`value` と `--from-file` の排他:**
