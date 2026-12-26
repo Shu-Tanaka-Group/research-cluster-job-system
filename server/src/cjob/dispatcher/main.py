@@ -6,7 +6,11 @@ import time
 from kubernetes import config as k8s_config
 from prometheus_client import start_http_server
 
-from cjob.config import get_settings
+from cjob.config import (
+    DISPATCHER_CONFIG_KEYS,
+    get_settings,
+    warn_missing_config_keys,
+)
 from cjob.db import create_session
 from cjob.models import Job
 
@@ -103,6 +107,7 @@ def run():
     )
 
     logger.info("Dispatcher starting")
+    warn_missing_config_keys(settings, DISPATCHER_CONFIG_KEYS)
     k8s_config.load_incluster_config()
 
     start_http_server(settings.DISPATCHER_METRICS_PORT)

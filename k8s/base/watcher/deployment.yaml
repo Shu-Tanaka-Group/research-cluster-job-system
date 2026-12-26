@@ -30,16 +30,19 @@ spec:
                 configMapKeyRef:
                   name: cjob-config
                   key: POSTGRES_HOST
+                  optional: true
             - name: POSTGRES_PORT
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: POSTGRES_PORT
+                  optional: true
             - name: POSTGRES_DB
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: POSTGRES_DB
+                  optional: true
             - name: POSTGRES_USER
               valueFrom:
                 secretKeyRef:
@@ -55,6 +58,9 @@ spec:
                 configMapKeyRef:
                   name: cjob-config
                   key: DISPATCH_BUDGET_CHECK_INTERVAL_SEC
+                  optional: true
+            # Required on purpose (no "optional"): the code default has only the
+            # cpu flavor. See docs/deployment.md section 6.2.
             - name: RESOURCE_FLAVORS
               valueFrom:
                 configMapKeyRef:
@@ -65,51 +71,61 @@ spec:
                 configMapKeyRef:
                   name: cjob-config
                   key: DEFAULT_FLAVOR
+                  optional: true
             - name: CLUSTER_QUEUE_NAME
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: CLUSTER_QUEUE_NAME
+                  optional: true
             - name: NODE_RESOURCE_SYNC_INTERVAL_SEC
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: NODE_RESOURCE_SYNC_INTERVAL_SEC
+                  optional: true
             - name: WATCHER_K8S_LIST_PAGE_SIZE
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: WATCHER_K8S_LIST_PAGE_SIZE
+                  optional: true
             - name: WATCHER_DISPATCH_GRACE_SEC
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: WATCHER_DISPATCH_GRACE_SEC
+                  optional: true
             - name: WATCHER_DISPATCH_TIMEOUT_SEC
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: WATCHER_DISPATCH_TIMEOUT_SEC
+                  optional: true
             - name: WATCHER_DISPATCH_BACKOFF_MAX_SEC
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: WATCHER_DISPATCH_BACKOFF_MAX_SEC
+                  optional: true
             - name: RESOURCE_QUOTA_NAME
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: RESOURCE_QUOTA_NAME
+                  optional: true
             - name: RESOURCE_QUOTA_SYNC_INTERVAL_SEC
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: RESOURCE_QUOTA_SYNC_INTERVAL_SEC
+                  optional: true
             - name: USER_NAMESPACE_LABEL
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: USER_NAMESPACE_LABEL
+                  optional: true
             - name: WATCHER_METRICS_PORT
               valueFrom:
                 configMapKeyRef:

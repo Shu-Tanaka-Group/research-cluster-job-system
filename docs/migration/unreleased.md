@@ -19,3 +19,21 @@
    ```bash
    cjobctl jobs list
    ```
+
+## ConfigMap のキー欠落を起動ログで確認する
+
+> 関連: issue #228
+
+Submit API / Dispatcher / Watcher の Deployment は、`RESOURCE_FLAVORS` を除く全ての ConfigMap キーを `optional: true` で参照するようになった。`cjob-config` にキーが無い場合、Pod は起動に失敗せず、コード既定値で動作して WARNING を出力する（[deployment.md](../deployment.md) §6.2 参照）。
+
+変更は 3 コンポーネントの Deployment とイメージの両方に含まれるため、[標準移行手順](../migration.md) Step 4 のとおり `?ref=` と `newTag` を揃えて再適用すること。適用後、警告が出ていないことを確認する。
+
+```bash
+for c in submit-api dispatcher watcher; do
+  kubectl logs -n cjob-system -l app=$c --tail=-1 | grep "Config keys not set in ConfigMap"
+done
+```
+
+警告が出た場合は、表示されたキーを overlay の `cjob-config` に追記するか、コード既定値のままでよいかを判断する。
+
+`RESOURCE_FLAVORS` は従来どおり必須であり、欠けていると Pod は起動しない。

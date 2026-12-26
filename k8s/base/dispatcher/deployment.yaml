@@ -30,16 +30,19 @@ spec:
                 configMapKeyRef:
                   name: cjob-config
                   key: POSTGRES_HOST
+                  optional: true
             - name: POSTGRES_PORT
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: POSTGRES_PORT
+                  optional: true
             - name: POSTGRES_DB
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: POSTGRES_DB
+                  optional: true
             - name: POSTGRES_USER
               valueFrom:
                 secretKeyRef:
@@ -55,46 +58,55 @@ spec:
                 configMapKeyRef:
                   name: cjob-config
                   key: DISPATCH_BUDGET_PER_NAMESPACE
+                  optional: true
             - name: DISPATCH_BATCH_SIZE
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: DISPATCH_BATCH_SIZE
+                  optional: true
             - name: DISPATCH_FETCH_MULTIPLIER
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: DISPATCH_FETCH_MULTIPLIER
+                  optional: true
             - name: DISPATCH_ROUND_SIZE
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: DISPATCH_ROUND_SIZE
+                  optional: true
             - name: DISPATCH_BUDGET_CHECK_INTERVAL_SEC
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: DISPATCH_BUDGET_CHECK_INTERVAL_SEC
+                  optional: true
             - name: DISPATCH_RETRY_INTERVAL_SEC
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: DISPATCH_RETRY_INTERVAL_SEC
+                  optional: true
             - name: DISPATCH_MAX_RETRIES
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: DISPATCH_MAX_RETRIES
+                  optional: true
             - name: GAP_FILLING_ENABLED
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: GAP_FILLING_ENABLED
+                  optional: true
             - name: GAP_FILLING_STALL_THRESHOLD_SEC
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: GAP_FILLING_STALL_THRESHOLD_SEC
+                  optional: true
             - name: NODE_BIN_PACKING_ENABLED
               valueFrom:
                 configMapKeyRef:
@@ -106,12 +118,15 @@ spec:
                 configMapKeyRef:
                   name: cjob-config
                   key: FAIR_SHARE_WINDOW_DAYS
+                  optional: true
             - name: USAGE_RETENTION_DAYS
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: USAGE_RETENTION_DAYS
                   optional: true
+            # Required on purpose (no "optional"): the code default has only the
+            # cpu flavor. See docs/deployment.md section 6.2.
             - name: RESOURCE_FLAVORS
               valueFrom:
                 configMapKeyRef:
@@ -122,36 +137,43 @@ spec:
                 configMapKeyRef:
                   name: cjob-config
                   key: DEFAULT_FLAVOR
+                  optional: true
             - name: KUEUE_LOCAL_QUEUE_NAME
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: KUEUE_LOCAL_QUEUE_NAME
+                  optional: true
             - name: WORKSPACE_MOUNT_PATH
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: WORKSPACE_MOUNT_PATH
+                  optional: true
             - name: LOG_BASE_DIR
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: LOG_BASE_DIR
+                  optional: true
             - name: TTL_SECONDS_AFTER_FINISHED
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: TTL_SECONDS_AFTER_FINISHED
+                  optional: true
             - name: CPU_LIMIT_BUFFER_MULTIPLIER
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: CPU_LIMIT_BUFFER_MULTIPLIER
+                  optional: true
             - name: JOB_NODE_TAINT
               valueFrom:
                 configMapKeyRef:
                   name: cjob-config
                   key: JOB_NODE_TAINT
+                  optional: true
             - name: DISPATCHER_METRICS_PORT
               valueFrom:
                 configMapKeyRef:
