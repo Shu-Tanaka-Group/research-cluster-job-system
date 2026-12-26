@@ -793,6 +793,8 @@ The API enforces the following state checks:
 - Jobs in any state other than `QUEUED` / `HELD` are placed in `skipped` (RUNNING / DISPATCHING / DISPATCHED / SUCCEEDED / FAILED / CANCELLED / DELETING — jobs that have already been handed off to K8s or completed are not modifiable).
 - Nonexistent job_ids are placed in `not_found`.
 
+For multi-id invocations, if any job fails validation, no jobs are modified ([api.md](api.md) §12). The CLI displays the error message returned by the API (the job_ids of all failed jobs and the reasons) as is, and exits with an error.
+
 ### Behavior
 
 ```

@@ -791,6 +791,8 @@ API 側で以下の状態チェックを行う。
 - `QUEUED` / `HELD` 以外の状態のジョブは `skipped` に分類される（RUNNING / DISPATCHING / DISPATCHED / SUCCEEDED / FAILED / CANCELLED / DELETING など、すでに K8s に引き渡されたまたは完了済みのジョブは変更不可）。
 - 存在しない job_id は `not_found` に分類される。
 
+複数指定で 1 件でもバリデーションエラーになった場合は、どのジョブも変更されない（[api.md](api.md) §12）。CLI は API が返すエラーメッセージ（エラーになった全ジョブの job_id と理由）をそのまま表示し、エラー終了する。
+
 ### 動作
 
 ```

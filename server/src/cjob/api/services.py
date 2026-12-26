@@ -775,15 +775,27 @@ def set_bulk(
     cpu: str | None, memory: str | None, gpu: int | None,
     flavor: str | None, image: str | None, time_limit_seconds: int | None,
 ) -> SetResponse:
+    """Apply the same change to each job.
+
+    If any job fails validation, raises HTTPException that lists every failed job,
+    and the caller must roll back (docs/architecture/api.md section 12).
+    """
+    from fastapi import HTTPException
+
     modified = []
     skipped = []
     not_found = []
     new_images: set[str] = set()
+    failed: dict[str, list[int]] = {}  # reason -> job IDs
 
     for jid in job_ids:
-        result = set_single(
-            session, namespace, jid, cpu, memory, gpu, flavor, image, time_limit_seconds
-        )
+        try:
+            result = set_single(
+                session, namespace, jid, cpu, memory, gpu, flavor, image, time_limit_seconds
+            )
+        except HTTPException as e:
+            failed.setdefault(e.detail, []).append(jid)
+            continue
         if result.get("not_found"):
             not_found.append(jid)
         elif result.get("skipped"):
@@ -792,6 +804,12 @@ def set_bulk(
             modified.append(jid)
             if result.get("image"):
                 new_images.add(result["image"])
+
+    if failed:
+        lines = ["バリデーションエラーのため、どのジョブも変更しませんでした"]
+        for reason, ids in failed.items():
+            lines.append(f"ジョブ {', '.join(map(str, ids))}: {reason}")
+        raise HTTPException(status_code=400, detail="\n".join(lines))
 
     # Every job receives the same flavor/image, so a change can only produce a
     # single value. Report nothing if that ever fails to hold.
