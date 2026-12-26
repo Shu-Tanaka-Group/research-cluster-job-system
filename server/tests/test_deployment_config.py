@@ -5,6 +5,8 @@ See docs/deployment.md section 6.2.
 
 import logging
 import pathlib
+import subprocess
+import sys
 
 import pytest
 import yaml
@@ -120,3 +122,64 @@ class TestWarnMissingConfigKeys:
         with caplog.at_level(logging.WARNING, logger="cjob.config"):
             warn_missing_config_keys(Settings(), self.KEYS)
         assert caplog.records == []
+
+
+# Same entrypoints as server/Dockerfile.*
+ENTRYPOINTS = {
+    "submit-api": ["-c", "from cjob.api.app import create_app; create_app()"],
+    "dispatcher": ["-m", "cjob.dispatcher.main"],
+    "watcher": ["-m", "cjob.watcher.main"],
+}
+
+
+def _container_env(component, config_map):
+    """Resolve the Deployment env the way kubelet does."""
+    secret = {"POSTGRES_USER": "cjob", "POSTGRES_PASSWORD": "test"}
+    resolved = {}
+    for env in _env(component):
+        ((kind, ref),) = env["valueFrom"].items()
+        source = {"configMapKeyRef": config_map, "secretKeyRef": secret}[kind]
+        if ref["key"] in source:
+            resolved[env["name"]] = source[ref["key"]]
+        else:
+            assert ref.get("optional", False), f"{ref['key']} is required"
+    return resolved
+
+
+def _start(component, config_map):
+    """Start a component in a clean process and return its log.
+
+    Only the manifest env is passed, so KUBERNETES_SERVICE_HOST is never set:
+    Dispatcher / Watcher always stop at load_incluster_config(), before they
+    touch the DB or the K8s API, even when the tests run inside a cluster.
+    """
+    result = subprocess.run(
+        [sys.executable, *ENTRYPOINTS[component]],
+        env=_container_env(component, config_map),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if component == "submit-api":
+        assert result.returncode == 0, result.stderr
+    else:
+        assert "ConfigException: Service host/port is not set." in result.stderr
+    return result.stderr
+
+
+@pytest.mark.parametrize("component, keys", COMPONENTS)
+class TestStartup:
+    def test_no_warning_with_base_config_map(self, component, keys):
+        assert "Config keys not set" not in _start(component, _base_config_map())
+
+    def test_starts_with_defaults_when_optional_keys_are_missing(self, component, keys):
+        config_map = {
+            key: value
+            for key, value in _base_config_map().items()
+            if key in REQUIRED_KEYS
+        }
+        log = _start(component, config_map)
+        (warning,) = [line for line in log.splitlines() if "Config keys not set" in line]
+        assert "WARNING" in warning
+        for key in keys:
+            assert f"{key}=" in warning
