@@ -217,6 +217,7 @@ DB クエリは `idx_jobs_namespace_status` インデックスにより効率化
 | シナリオ | 対処 | 再試行間隔 | 上限 |
 |---|---|---|---|
 | K8s API 一時障害 | `retry_after` を設定して `QUEUED` に戻す | `DISPATCH_RETRY_INTERVAL_SEC` 秒後 | `DISPATCH_MAX_RETRIES` 回 |
+| ResourceQuota race（`DEFERRED`、§2.5 参照） | `retry_after` を設定して `QUEUED` に戻す（`retry_count` は増やさない） | `RESOURCE_QUOTA_SYNC_INTERVAL_SEC × 2` 秒後 | なし（ResourceQuota の空きが回復するまで） |
 | dispatch budget 不足 | 次回スキャンで再評価（自然に再試行） | `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` 秒ごと | なし（budget 回復まで） |
 | バリデーションエラー | 即 FAILED | なし | なし |
 | 永続的 K8s エラー | 即 FAILED | なし | なし |
@@ -553,7 +554,7 @@ candidates = filter_by_resource_quota(session, candidates)  # 追加
 1. `create_k8s_job` が 403 を受け取ったとき、K8s API のレスポンス body（JSON）の `message` フィールドに `exceeded quota` が含まれていれば ResourceQuota 由来と判定し、専用の `QuotaExceededError` を raise する
 2. `dispatch_one` は `QuotaExceededError` を捕捉すると、ジョブの status を `DISPATCHING` から `QUEUED` に戻す（`defer_to_queue` ヘルパ）
 3. このとき `retry_count` は**増やさない**。ResourceQuota race はジョブ自身の失敗ではなく、プレチェックのキャッシュ遅延によるものであり、retry budget（`DISPATCH_MAX_RETRIES`）を消費すべきでない
-4. `retry_after = NOW() + RESOURCE_QUOTA_SYNC_INTERVAL_SEC` をセットし、次の Watcher キャッシュ同期が完了するまで待つことで、同じジョブが直後のサイクルで再度 race に巻き込まれるのを防ぐ
+4. `retry_after = NOW() + RESOURCE_QUOTA_SYNC_INTERVAL_SEC × 2` をセットし、次の Watcher キャッシュ同期が完了するまで待つことで、同じジョブが直後のサイクルで再度 race に巻き込まれるのを防ぐ。2 倍とするのは、race が直前の同期からどのタイミングで起きたかが不定であり、1 倍では次の同期の完了前に待機が明ける場合があるためである。`WATCHER_DISPATCH_GRACE_SEC` をサイクル間隔の 2 倍以上とする基準（[watcher.md](watcher.md) §3）と同じ考え方で、race の保護は「周期の 2 倍」に揃えている。Watcher の同期周期はメインループの間隔より短くならないため、この余裕が成り立つには `RESOURCE_QUOTA_SYNC_INTERVAL_SEC` を `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` 以上に設定する必要がある（既定値はどちらも 10 秒）
 5. `job_events` に `event_type='DEFERRED'` を記録する
 
 その他の 403（RBAC 拒否、PodSecurityPolicy 等の本当に permanent なエラー）は従来通り `PermanentK8sError` 扱いで FAILED 遷移させる。区別は body の `message` 文字列に `exceeded quota` が含まれるか否かで行う。

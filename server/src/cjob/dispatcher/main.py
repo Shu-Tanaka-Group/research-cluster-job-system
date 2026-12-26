@@ -66,8 +66,11 @@ def dispatch_one(session, job, settings):
         session.commit()
     except QuotaExceededError as e:
         session.rollback()
+        # Twice the sync interval: the race can occur at any point after the
+        # last sync, so a single interval may end before the next one completes
+        # (dispatcher.md §2.5).
         defer_to_queue(
-            session, ns, jid, settings.RESOURCE_QUOTA_SYNC_INTERVAL_SEC
+            session, ns, jid, settings.RESOURCE_QUOTA_SYNC_INTERVAL_SEC * 2
         )
         session.commit()
         logger.info(
