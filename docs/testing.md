@@ -94,9 +94,20 @@ uv run --directory server --extra integration --extra api --with httpx python -m
 
 ## 3. ローカルクラスタでの起動確認
 
-使い捨てのローカルクラスタに、ローカルでビルドしたイメージと検証用 overlay を適用し、各コンポーネントの起動とジョブ 1 件の完了を確認する。リリース前に実行する（[versioning.md](versioning.md) Step 7）。
+使い捨てのローカルクラスタに、ローカルでビルドしたイメージと検証用 overlay を適用し、各コンポーネントの起動とジョブ 1 件の完了を確認する。
 
 §1 のテストは、Dispatcher / Watcher の `load_incluster_config()` より後の処理、イメージの起動、kubelet による env の解決、RBAC、probe、Kustomize の合成を対象に含まない。本手順はこれらを補う。
+
+### 実行する時期
+
+- **リリース前**（[versioning.md](versioning.md) Step 7）。ベースイメージの更新や複数の変更の組み合わせによる不具合を検出するため、変更の内容にかかわらず実行する
+- **次のいずれかを変更した PR の作成前**。リリース時にまとめて確認すると、失敗の原因となった変更を特定しにくいためである
+  - `server/src/`
+  - `server/pyproject.toml`、`server/uv.lock`、`server/Dockerfile.*`
+  - `k8s/base/`（`grafana/` を除く）
+  - `scripts/verify-local-cluster.sh`、`k8s/overlay-local-verify/`
+
+PR で実行するかどうかは、変更したファイルのパスだけで判断する。起動処理以外の変更でも、K8s API の呼び出しなどの不具合は起動確認で初めて見つかることがあるためである。
 
 ### 前提条件
 

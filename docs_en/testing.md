@@ -96,9 +96,20 @@ If the error message is `Operation not permitted`, Docker is not stopped; the ex
 
 ## 3. Startup Check on a Local Cluster
 
-Apply locally built images and a verification overlay to a disposable local cluster, and check that each component starts and that one job completes. Run this before a release ([versioning.md](versioning.md) Step 7).
+Apply locally built images and a verification overlay to a disposable local cluster, and check that each component starts and that one job completes.
 
 The tests in §1 do not cover the processing after `load_incluster_config()` in the Dispatcher / Watcher, the startup of the images, the resolution of env by kubelet, RBAC, probes, or the Kustomize composition. This procedure covers them.
+
+### When to Run
+
+- **Before a release** ([versioning.md](versioning.md) Step 7). Run it regardless of what changed, to detect defects caused by base image updates or by combinations of changes
+- **Before creating a PR that changes any of the following.** If everything is checked together at release time, it is hard to identify the change that caused a failure
+  - `server/src/`
+  - `server/pyproject.toml`, `server/uv.lock`, `server/Dockerfile.*`
+  - `k8s/base/` (except `grafana/`)
+  - `scripts/verify-local-cluster.sh`, `k8s/overlay-local-verify/`
+
+For a PR, decide only by the paths of the changed files. Even in changes unrelated to startup, defects such as those in K8s API calls may first be found by this check.
 
 ### Prerequisites
 

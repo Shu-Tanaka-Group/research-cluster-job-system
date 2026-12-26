@@ -47,10 +47,14 @@
 |---|---|---|
 | 1. 起動テスト | マニフェストから組み立てた env で各コンポーネントの起動処理を実行する（`server/tests/test_deployment_config.py`）。通常のテスト実行に含まれる | 実装時 |
 | 2. 実環境との照合 | overlay の一時コピーで `?ref=` を対象コミットの SHA に変え、`kubectl diff -k` と `kubectl apply -k --dry-run=server` を実行する。実環境は変更されない | デプロイ前 |
-| 3. ローカルクラスタでの起動 | 使い捨てのクラスタに適用し、起動とジョブ 1 件の完了を確認する（`scripts/verify-local-cluster.sh`、[testing.md](../docs/testing.md) §3） | リリース前 |
+| 3. ローカルクラスタでの起動 | 使い捨てのクラスタに適用し、起動とジョブ 1 件の完了を確認する（`scripts/verify-local-cluster.sh`、[testing.md](../docs/testing.md) §3） | 該当するパスを変更した PR の作成前と、リリース前 |
 
 - `k8s/base/` の Deployment・ConfigMap、`config.py` の設定キー、または起動処理を変更した場合は、段階 1 のテストで確認できる範囲を広げられないか検討し、可能ならテストを同コミットに含める
 - 段階 2 は実環境に接続するため、Claude は実行せず、コマンドを提示してユーザーに依頼する。`--dry-run=server` を外すと実環境に適用されることを必ず添える
+- 段階 3 は、[testing.md](../docs/testing.md) §3「実行する時期」のパスを変更した場合に、PR の作成前に `scripts/verify-local-cluster.sh all` を実行する。レビュー指摘への対応を終えた最終的なコードで実行する
+  - サンドボックス外での実行が必要なため、その都度ユーザーに許可を求める
+  - 許可されなかった場合や実行できなかった場合は、起動確認が未実施であることを、完了報告と PR の Test plan に明記する
+  - 失敗した場合は PR を作成せず、原因を調査する。クラスタは残るため、調査後に `scripts/verify-local-cluster.sh down` で削除する
 - PR 本文の Test plan では、事前に確認できる項目（段階 1〜3）と、適用後にしか確認できない項目（実環境固有の権限・ネットワーク・ノードでの動作）を分けて書く。事前に確認できるものを「実環境で確認」としてまとめない
 
 ## 自動化モード stop conditions
