@@ -249,10 +249,10 @@ class JobPods:
     node_names: list[str] = field(default_factory=list)
     image_pull_failures: list[ImagePullFailure] = field(default_factory=list)
     has_ready_pod: bool = False
-    # Finished Pods, split by whether they are confirmed to have never started a
-    # container.
+    # Failed Pods confirmed to have never started a container.
     unstarted_pod_count: int = 0
-    other_finished_pod_count: int = 0
+    # A container has started, or a finished Pod is not confirmed as unstarted.
+    has_possibly_run_pod: bool = False
 
 
 def _image_pull_failures(pod: k8s_client.V1Pod) -> list[ImagePullFailure]:
@@ -295,6 +295,24 @@ def _never_started(pod: k8s_client.V1Pod) -> bool:
         if started_at is None or started_at.timestamp() > 0:
             return False
     return True
+
+
+def _has_started_container(pod: k8s_client.V1Pod) -> bool:
+    """Whether the Pod shows evidence that a container has started.
+
+    The phase is ignored: kubelet holds it back until the Pod has fully stopped,
+    even after its containers exit (watcher.md §3 Step 2).
+    """
+    for container in pod.status.container_statuses or []:
+        state = container.state
+        if state is None:
+            continue
+        if state.running is not None:
+            return True
+        started_at = state.terminated.started_at if state.terminated else None
+        if started_at is not None and started_at.timestamp() > 0:
+            return True
+    return False
 
 
 class NamespacePodNodeResolver:
@@ -357,15 +375,21 @@ class NamespacePodNodeResolver:
             if spec.node_name not in job_pods.node_names:
                 job_pods.node_names.append(spec.node_name)
 
+            if pod.status is None:
+                continue
+            # Checked for terminating Pods too, so that a task that ran is not
+            # overlooked (watcher.md §3 Step 2).
+            if _has_started_container(pod):
+                job_pods.has_possibly_run_pod = True
             # The K8s Job name is reused on re-dispatch, so a terminating Pod
             # may belong to the previous attempt (watcher.md §3 Step 11).
-            if meta.deletion_timestamp is not None or pod.status is None:
+            if meta.deletion_timestamp is not None:
                 continue
             job_pods.image_pull_failures.extend(_image_pull_failures(pod))
             if _never_started(pod):
                 job_pods.unstarted_pod_count += 1
             elif pod.status.phase in ("Succeeded", "Failed"):
-                job_pods.other_finished_pod_count += 1
+                job_pods.has_possibly_run_pod = True
             if any(
                 cond.type == "Ready" and cond.status == "True"
                 for cond in pod.status.conditions or []
@@ -395,13 +419,13 @@ def _confirmed_unstarted(kj: LightK8sJob, pods: JobPods | None) -> bool:
 
     The Pods are listed after the Job, so they may include unstarted Pods that
     ``kj.failed`` does not count yet. Comparing the numbers is therefore not
-    enough: no other Pod may have finished either.
+    enough: there must also be no Pod that may have run.
     """
     if pods is None or kj.succeeded or not kj.failed:
         return False
     return (
         pods.unstarted_pod_count >= kj.failed
-        and pods.other_finished_pod_count == 0
+        and not pods.has_possibly_run_pod
     )
 
 

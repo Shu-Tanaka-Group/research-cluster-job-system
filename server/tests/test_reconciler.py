@@ -2338,6 +2338,9 @@ def _exited(started_at, reason="Error", exit_code=1):
 
 START_ERROR = _exited("1970-01-01T00:00:00Z", "StartError", 128)
 RAN = _exited("2026-12-26T11:04:25Z")
+RUNNING = _failed_with({"running": {"startedAt": "2026-12-26T11:04:25Z"}}) | {
+    "phase": "Running",
+}
 STATUS_UNKNOWN = _exited(None, "ContainerStatusUnknown", 137)
 # The control plane can fail the Pod of a lost node, leaving a stale status.
 STALE_WAITING = _failed_with({"waiting": {"reason": "ContainerCreating"}})
@@ -2436,16 +2439,22 @@ class TestUnstartedJobUsage:
         assert db_session.get(Job, (NS, 1)).last_error.startswith("image pull failed")
         assert db_session.query(NamespaceDailyUsage).count() == 0
 
-    @pytest.mark.parametrize("finished", [RAN, {"phase": "Succeeded"}],
-                             ids=["failed", "succeeded"])
+    @pytest.mark.parametrize("ran_pod", [
+        _pod_from_status(RAN),
+        _pod_from_status({"phase": "Succeeded"}),
+        # kubelet updates the phase only after the Pod has fully stopped.
+        _pod_from_status(RAN | {"phase": "Running"}),
+        _pod_from_status(RUNNING),
+        _pod_from_status(RAN, terminating=True),
+    ], ids=["failed", "succeeded", "phase_not_updated", "running", "terminating"])
     def test_image_pull_failure_with_pod_rejected_after_job_list(
-        self, mock_delete, core_v1_api, db_session, finished
+        self, mock_delete, core_v1_api, db_session, ran_pod
     ):
         """The rejected Pod must not stand in for the one that ran."""
         _insert_job(db_session, 1, completions=3, parallelism=3,
                     dispatched_at=datetime.now(timezone.utc))
         core_v1_api.list_namespaced_pod.return_value.items = [
-            _pod_from_status(finished),
+            ran_pod,
             _pod_from_status(REJECTED),
             _make_pod("cjob-alice-1", "InvalidImageName"),
         ]

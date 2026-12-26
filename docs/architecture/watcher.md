@@ -79,7 +79,11 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
 
    - K8s Job の `status.succeeded` が 0（未設定を含む）で、`status.failed` が 1 以上である
    - 未起動と確認できた Pod の数が `status.failed` 以上である。Pod が削除されて不足する場合は、確認できないものとして扱う
-   - 終了した Pod（`status.phase` が `Succeeded` または `Failed`。削除処理中のものを除く）に、未起動と確認できないものがない。Pod は K8s Job 一覧より後に取得するため、`status.failed` に数えられていない未起動の Pod が含まれうる。数の比較だけでは、実行済みのタスクがある sweep を未起動と誤判定するおそれがある
+   - 実行された可能性のある Pod がない。次のどちらかに該当する Pod が 1 つでもあれば、確認できないものとして扱う
+     - コンテナが起動した形跡がある（`state.running`、または `state.terminated` の `startedAt` が Unix epoch より後）。`status.phase` は問わず、削除処理中の Pod も含める。kubelet は、コンテナが終了しても Pod の停止処理が終わるまで `status.phase` を更新しないため、phase だけでは見落とすためである
+     - 終了している（`status.phase` が `Succeeded` または `Failed`。削除処理中のものを除く）が、未起動と確認できない
+
+   3 つ目の条件は、イメージ pull 失敗の検知（ステップ 11）で必要になる。Pod は K8s Job 一覧より後に取得するため、`status.failed` に数えられていない未起動の Pod が含まれうる。数の比較だけでは、実行済みのタスクがある sweep を未起動と誤判定するおそれがある。
 
    未起動と確認できた Pod とは、削除処理中でなく、`status.phase` が `Failed` で、次のどちらかに該当するものである。
 
@@ -94,6 +98,7 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
 
    - 起動前のノード障害では、Pod が削除されるか `ContainerStatusUnknown` になるため、実行されていなくても加算される場合がある
    - 起動直後に kubelet が再起動し、再起動後の kubelet が Pod の受け入れを拒否すると、実行済みでも `containerStatuses` が空になりうる。`RUNNING` を観測する前に起きた場合に限り、加算されない
+   - ステップ 11 で、実行済みのタスクの Pod がすでに削除されており、かつ K8s Job 一覧の取得後に別の Pod が起動に失敗すると、その Pod の数で `status.failed` が満たされ、実行済みの sweep でも加算されない。イメージ pull 失敗とも重なる必要があり、まれであるため許容する
    - コンテナランタイムが cri-dockerd の場合、起動に失敗したコンテナの `startedAt` に作成時刻が入るため、起動失敗を検出できず加算される
 
 3. `cjob.io/job-id` ラベルと `cjob.io/namespace` ラベルから対応する `job_id` を特定する（`k8s_job_name` による照合は使用しない）
@@ -409,7 +414,7 @@ reconcile サイクルの DB 読み込みは以下の方針でメモリ常駐量
 
 reconcile 中の `node_name` 記録、未起動の判定（§3 ステップ 2）、イメージ pull 失敗の検知（§3 ステップ 11）は、`CoreV1Api.list_namespaced_pod()` で取得した Pod の情報を使用する。Job 単位で `label_selector=job-name=...` を指定して呼び出すと Job 数 × API 呼び出しの N+1 になるため、namespace 単位のキャッシュに統合する。
 
-- reconcile サイクル内で初めてその namespace の Pod が必要になった時点で `list_namespaced_pod(namespace, label_selector="job-name")` を 1 回だけ呼び出し、`job-name` ラベルから、ノード名のリスト、イメージ pull 失敗の情報（reason・イメージ名・`PodScheduled` の時刻）のリスト、`Ready` の Pod の有無、終了した Pod のうち未起動と確認できたものとそれ以外の数をまとめた情報へのマップを構築する。生の Pod オブジェクトは構築後に破棄する
+- reconcile サイクル内で初めてその namespace の Pod が必要になった時点で `list_namespaced_pod(namespace, label_selector="job-name")` を 1 回だけ呼び出し、`job-name` ラベルから、ノード名のリスト、イメージ pull 失敗の情報（reason・イメージ名・`PodScheduled` の時刻）のリスト、`Ready` の Pod の有無、未起動と確認できた Pod の数、実行された可能性のある Pod の有無をまとめた情報へのマップを構築する。生の Pod オブジェクトは構築後に破棄する
 - 同じ namespace の以降の Job はキャッシュから解決する
 - サイクル終了時にキャッシュは破棄される
 

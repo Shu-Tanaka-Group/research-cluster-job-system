@@ -81,7 +81,11 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
 
    - `status.succeeded` of the K8s Job is 0 (including unset) and `status.failed` is 1 or more
    - The number of Pods confirmed as never started is at least `status.failed`. If Pods have been deleted and the number falls short, the job is treated as unconfirmed
-   - No finished Pod (`status.phase` is `Succeeded` or `Failed`, excluding Pods being deleted) is without confirmation that it never started. Pods are fetched after the K8s Job list, so they may include never-started Pods not yet counted in `status.failed`. Comparing the numbers alone could misjudge a sweep whose tasks have run as never started
+   - There is no Pod that may have run. If even one Pod matches either of the following, the job is treated as unconfirmed
+     - It shows evidence of a started container (`state.running`, or `state.terminated` with `startedAt` after the Unix epoch). This applies regardless of `status.phase` and includes Pods being deleted. The kubelet does not update `status.phase` until the Pod has fully stopped, even after its containers exit, so the phase alone would miss such Pods
+     - It has finished (`status.phase` is `Succeeded` or `Failed`, excluding Pods being deleted) but is not confirmed as never started
+
+   The third condition is needed for image pull failure detection (Step 11). Pods are fetched after the K8s Job list, so they may include never-started Pods not yet counted in `status.failed`. Comparing the numbers alone could misjudge a sweep whose tasks have run as never started.
 
    A Pod confirmed as never started is one that is not being deleted, has `status.phase` of `Failed`, and matches either of the following.
 
@@ -96,6 +100,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
 
    - When a node fails before startup, the Pod is deleted or becomes `ContainerStatusUnknown`, so usage may be added even though the job never ran
    - If the kubelet restarts right after startup and then rejects the Pod, `containerStatuses` can become empty even though the job ran. Usage is not added only if this happens before `RUNNING` is observed
+   - In Step 11, if the Pod of a task that ran has already been deleted and another Pod fails to start after the K8s Job list is fetched, the number of such Pods can satisfy `status.failed`, and usage is not added even though the sweep ran. This is accepted because it must also coincide with an image pull failure and is rare
    - When the container runtime is cri-dockerd, `startedAt` of a container that failed to start is set to its creation time, so startup failures cannot be detected and usage is added
 
 3. Identify the corresponding `job_id` from the `cjob.io/job-id` and `cjob.io/namespace` labels (matching by `k8s_job_name` is not used).
@@ -411,7 +416,7 @@ DB reads during the reconcile cycle suppress resident memory by the following st
 
 `node_name` recording during reconcile, the never-started check (§3 Step 2), and image pull failure detection (§3 Step 11) use Pod information fetched with `CoreV1Api.list_namespaced_pod()`. Calling it per Job with `label_selector=job-name=...` would result in N+1 API calls with respect to the number of Jobs, so the calls are consolidated into a per-namespace cache.
 
-- The first time a Pod is needed for a namespace within the reconcile cycle, `list_namespaced_pod(namespace, label_selector="job-name")` is called once and a map from the `job-name` label to a record holding the list of node names, the list of image pull failures (reason, image name, and `PodScheduled` time), whether there is a `Ready` Pod, and the numbers of finished Pods confirmed as never started and of other finished Pods is constructed. The raw Pod objects are discarded after construction.
+- The first time a Pod is needed for a namespace within the reconcile cycle, `list_namespaced_pod(namespace, label_selector="job-name")` is called once and a map from the `job-name` label to a record holding the list of node names, the list of image pull failures (reason, image name, and `PodScheduled` time), whether there is a `Ready` Pod, the number of Pods confirmed as never started, and whether there is a Pod that may have run is constructed. The raw Pod objects are discarded after construction.
 - Subsequent Jobs in the same namespace are resolved from the cache.
 - The cache is discarded at the end of the cycle.
 
