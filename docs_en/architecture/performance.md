@@ -70,6 +70,8 @@ Since node resources and nominalQuota are synced every 300 seconds, the load on 
 
 In addition to the above periodic sync, the Watcher calls `list_namespaced_pod()` on demand at job state transition opportunities (RUNNING transition, terminal transition, sweep index changes) to retrieve the Pod's `node_name` and reflect it in the DB. Because this cost is proportional to the number of active jobs and the frequency of state transitions, it is not negligible for high-frequency short-job workloads (§2.2) and becomes one of the Watcher's load factors.
 
+Image pull failure detection ([watcher.md](watcher.md) §3 Step 11) also uses `list_namespaced_pod()`. It is called only for namespaces that have DISPATCHED jobs whose Pods have not started yet (`status.active > 0` and `status.ready == 0`), at most once per namespace per cycle. It shares its cache with the `node_name` retrieval above, so needing both in the same namespace does not add calls. Jobs waiting for Kueue to admit them have `active` 0, so calls hardly increase even when congestion leaves more jobs waiting for admission. On the other hand, while there are admitted jobs waiting for a free node or pulling their image, a call is made every cycle. The maximum is one call per user namespace every 10 seconds.
+
 DB writes are all UPSERTs (row count = number of nodes, namespaces, or flavors), and load is negligible since only a few dozen rows are involved.
 
 The likelihood of these sync processes becoming a bottleneck is extremely low not only at the current scale (about 10 users) but also at the hundreds-of-users scale.
@@ -85,7 +87,7 @@ The following countermeasures control the Watcher's resident memory (see [watche
 | K8s Job pagination + lightweight dataclass conversion | `list_job_for_all_namespaces()` | Reduces memory per object to about 1/10, also suppresses parse-time peak |
 | DaemonSet Pod per-page aggregation | `list_pod_for_all_namespaces()` (node_sync) | Avoids retaining Pod lists larger than the page size in memory at once |
 | Narrowed DB query scope | DB reads in Step 2 / Step 8 | Read only Jobs corresponding to K8s Jobs, or only columns required for existence checks |
-| Per-namespace batching of `list_namespaced_pod()` | `node_name` recording during reconcile | API calls scale with namespace count, not Job count. At most one `V1PodList` held at a time |
+| Per-namespace batching of `list_namespaced_pod()` | `node_name` recording and image pull failure detection during reconcile | API calls scale with namespace count, not Job count. At most one `V1PodList` held at a time |
 
 With these countermeasures, the Watcher's peak memory usage is expected to stay below 256Mi up to about 5,000 concurrently existing Jobs (in actual operation, the memory limit is set to 1Gi as an additional safety margin).
 
@@ -283,6 +285,7 @@ In the current configuration (2 nodes, ~10 users), the polling approach provides
 | FAIR_SHARE_WINDOW_DAYS | 7 days |
 | GAP_FILLING_STALL_THRESHOLD_SEC | 300 seconds (5 minutes) |
 | WATCHER_DISPATCH_TIMEOUT_SEC | 1800 seconds (30 minutes) |
+| WATCHER_IMAGE_PULL_TIMEOUT_SEC | 600 seconds (10 minutes) |
 | NODE_RESOURCE_SYNC_INTERVAL_SEC | 300 seconds (5 minutes) |
 | RESOURCE_QUOTA_SYNC_INTERVAL_SEC | 10 seconds |
 

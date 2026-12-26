@@ -11,7 +11,7 @@ ResourceQuota はリソースを均等分配するためではなく、バグ等
 
 設定根拠：
 - CPU / memory：クラスタ総量より少し大きめに設定し、Kueue の admission 制御に任せる。Job Pod（最大 dispatch_limit 分）に加えてユーザーが使用している他の計算リソース（ジョブ投入用Podやデータ解析用Podなど）の分も余裕として含める
-- Job 数：dispatch_limit(32) と `ttlSecondsAfterFinished`(300秒=5分) を考慮して設定する。SUCCEEDED/FAILED の K8s Job は Watcher が明示的に削除せず TTL 経過まで残るため、実行中ジョブ(最大32) と TTL ウィンドウ内の完了済みジョブの合計が ResourceQuota を超えないよう余裕を持たせて設定 → 50。TTL を短縮したことで通常運用では quota に到達する可能性は極めて低い。sweep 機能（1 Job で数百〜数千タスクを実行可能）があるため、Job 数の上限を抑えても実質的な計算能力は制限されない
+- Job 数：dispatch_limit(32) と `ttlSecondsAfterFinished`(300秒=5分) を考慮して設定する。SUCCEEDED/FAILED の K8s Job は、Watcher が FAILED への遷移時に削除するもの（制限時間超過とイメージ pull 失敗、[watcher.md](watcher.md) §3 ステップ 9・11）を除き、TTL 経過まで残るため、実行中ジョブ(最大32) と TTL ウィンドウ内の完了済みジョブの合計が ResourceQuota を超えないよう余裕を持たせて設定 → 50。TTL を短縮したことで通常運用では quota に到達する可能性は極めて低い。sweep 機能（1 Job で数百〜数千タスクを実行可能）があるため、Job 数の上限を抑えても実質的な計算能力は制限されない
 - GPU：GPU ノードの総 GPU 数に合わせて設定する。`"0"` に設定するとそのユーザーは GPU ジョブを実行できない。GPU を使わないユーザーには `"0"` を設定するか、GPU 関連の項目を省略する
 
 ```yaml
@@ -60,7 +60,7 @@ Dispatcher がスキャン → dispatch_budget チェック（DISPATCH_BUDGET_PE
 K8s Job を作成 → count/jobs.batch チェック（50件上限）
 ```
 
-`count/jobs.batch` を 50 に設定する理由：dispatch_budget の上限で動作していても、SUCCEEDED/FAILED になった K8s Job が TTL（5分）が切れるまで K8s 上に残り続けるため、実行中 + TTL 待ち完了済みジョブの合計を吸収できるよう設定している。TTL 300秒（5分）では長時間〜中程度のジョブで TTL 待ちの蓄積がほとんど発生せず、50 に対して大幅な余裕がある。短時間ジョブが大量に回転して一時的に quota に達した場合は TTL 経過で自然に回復し、Dispatcher の retry により自動復旧する。
+`count/jobs.batch` を 50 に設定する理由：dispatch_budget の上限で動作していても、SUCCEEDED/FAILED になった K8s Job が（Watcher が FAILED への遷移時に削除するものを除いて）TTL（5分）が切れるまで K8s 上に残り続けるため、実行中 + TTL 待ち完了済みジョブの合計を吸収できるよう設定している。TTL 300秒（5分）では長時間〜中程度のジョブで TTL 待ちの蓄積がほとんど発生せず、50 に対して大幅な余裕がある。短時間ジョブが大量に回転して一時的に quota に達した場合は TTL 経過で自然に回復し、Dispatcher の retry により自動復旧する。
 
 **`count/jobs.batch` と flavor-aware budget の関係:** dispatch_budget は `(namespace, flavor)` 単位で 32 件であるため、namespace あたりの理論上の最大 active ジョブ数は `32 × flavor 数`（2 flavor で 64）となり、`count/jobs.batch`（50）を超過する場合がある。Dispatcher は `namespace_resource_quotas` テーブルの `hard_count` / `used_count` を用いて `count/jobs.batch` の残りジョブ数をプレチェックし、超過する dispatch を抑制する（[dispatcher.md](dispatcher.md) §2.5 参照）。
 
@@ -93,6 +93,14 @@ ResourceQuota と ClusterQueue nominalQuota の違い：ResourceQuota は User P
 | `WATCHER_DISPATCH_BACKOFF_MAX_SEC` | ConfigMap | 7200 (2時間) | Watcher | ジョブごと | 差し戻し時に設定する `retry_after` の指数バックオフの上限秒数 |
 
 DISPATCHED 滞留ガードの詳細は [watcher.md](watcher.md) §3 ステップ 10 を参照。
+
+### イメージ pull 失敗の検知に関する設定
+
+| 設定 | 設定箇所 | 値 | 管理主体 | 適用単位 | 説明 |
+|---|---|---|---|---|---|
+| `WATCHER_IMAGE_PULL_TIMEOUT_SEC` | ConfigMap | 600 (10分) | Watcher | ジョブごと | Pod がノードに配置されてからこの秒数が経過してもイメージ pull に失敗しているジョブを FAILED に遷移させる。レジストリの障害をどこまで待つかに応じて調整する。0 以下にすると検知を無効にする（形式が不正なイメージ名は、設定によらず検知した時点で FAILED にする） |
+
+イメージ pull 失敗の検知の詳細は [watcher.md](watcher.md) §3 ステップ 11 を参照。
 
 ### per-node bin-packing プレチェックに関する設定
 

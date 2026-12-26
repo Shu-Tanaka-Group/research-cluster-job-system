@@ -299,7 +299,10 @@ stateDiagram-v2
     DISPATCHING --> FAILED : Permanent error
 
     DISPATCHED --> CANCELLED : cjob cancel
+    DISPATCHED --> QUEUED : Requeued (no free node)
     DISPATCHED --> RUNNING : Job starts execution
+    DISPATCHED --> SUCCEEDED : Completed within a short time
+    DISPATCHED --> FAILED : Image pull failure / Error within a short time
 
     RUNNING --> CANCELLED : cjob cancel
     RUNNING --> FAILED : Error / Time exceeded
@@ -324,6 +327,6 @@ stateDiagram-v2
 | **DISPATCHED**  | Job created, waiting for resource allocation         |
 | **RUNNING**     | Job is executing                                     |
 | **SUCCEEDED**   | Completed successfully                               |
-| **FAILED**      | Failed (error / time exceeded / retry limit)         |
+| **FAILED**      | Failed (error / time exceeded / retry limit / image pull failure) |
 | **CANCELLED**   | Cancelled by user                                    |
 | **DELETING**    | Deletion in progress after `cjob reset`              |

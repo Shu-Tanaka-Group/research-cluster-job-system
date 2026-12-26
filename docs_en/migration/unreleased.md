@@ -72,3 +72,21 @@ kubectl get pod -n cjob-system -l app=watcher
 ```
 
 If you have set `TTL_SECONDS_AFTER_FINISHED` shorter than the default (300), jobs that complete while the Watcher is stopped are more likely to be recorded as FAILED. Check whether the relationship in [watcher.md](../architecture/watcher.md) §3 is satisfied.
+
+## Jobs Whose Image Cannot Be Pulled Become FAILED
+
+> Related: issue #217
+
+The Watcher now transitions jobs whose image cannot be pulled to FAILED (see [watcher.md](../architecture/watcher.md) §3 Step 11). Previously, these jobs were repeatedly requeued between DISPATCHED and QUEUED.
+
+**Check before applying:** From the first reconcile cycle of the new Watcher, jobs dispatched before applying are also subject to this decision. If you apply during a registry failure, all jobs that have been failing to pull for 10 minutes or more since placement become FAILED at once, so apply after the failure is resolved.
+
+The following key is added to `cjob-config`.
+
+| Key | Default | Purpose |
+|---|---|---|
+| `WATCHER_IMAGE_PULL_TIMEOUT_SEC` | `"600"` | Transitions jobs still failing to pull their image after this many seconds have elapsed since the Pod was placed on a node to FAILED. 0 or less disables this (except for detection of malformed image names) |
+
+If your overlay redefines the whole `cjob-config`, add this key. The Watcher runs with the default even if you do not add it, but it outputs a WARNING at startup.
+
+To change this key with `cjobctl config set`, you need to update `cjobctl` to the new version.

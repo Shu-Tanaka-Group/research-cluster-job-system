@@ -67,6 +67,8 @@ cjobctl jobs stalled
 
 「配置待ちバックオフ中」が常時 0 でない場合、per-node bin-packing プレチェックが「空いている」と誤判定し続ける構造的な要因（cjob 以外の Pod によるノード占有、PVC の node affinity 等）を疑う（[dispatcher.md](architecture/dispatcher.md) §2.6.5 参照）。
 
+イメージを取得できないジョブは差し戻されず、Watcher が FAILED に遷移させる（[watcher.md](architecture/watcher.md) §3 ステップ 11 参照）。原因は `cjob status <job_id>` の `last_error` で確認できる。レジストリの障害で多数のジョブが FAILED になるのを避けたい場合は、`WATCHER_IMAGE_PULL_TIMEOUT_SEC`（デフォルト 600 秒 = 10 分）を延ばす。
+
 ### 1.6 RUNNING ジョブの残り時間
 
 ```bash

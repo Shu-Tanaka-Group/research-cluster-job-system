@@ -108,6 +108,12 @@ spec:
                   name: cjob-config
                   key: WATCHER_DISPATCH_BACKOFF_MAX_SEC
                   optional: true
+            - name: WATCHER_IMAGE_PULL_TIMEOUT_SEC
+              valueFrom:
+                configMapKeyRef:
+                  name: cjob-config
+                  key: WATCHER_IMAGE_PULL_TIMEOUT_SEC
+                  optional: true
             - name: RESOURCE_QUOTA_NAME
               valueFrom:
                 configMapKeyRef:

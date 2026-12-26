@@ -119,7 +119,7 @@ CREATE TABLE job_events (
 | `UNSCHEDULABLE` | Watcher が DISPATCHED 滞留ガードで `DISPATCHED` → `QUEUED` に戻した（`retry_count` は増えず `unschedulable_count` が増える、[watcher.md](watcher.md) §3 ステップ 10 参照） | Watcher | `{"waited_sec": 1834, "attempt": 1, "backoff_sec": 1800}` |
 | `RUNNING`    | Watcher が Pod の RUNNING 遷移を検知し DB status を `RUNNING` に更新した | Watcher | `{}` |
 | `SUCCEEDED`  | Watcher が K8s Job の complete を検知 | Watcher | `{}` |
-| `FAILED`     | Watcher / Dispatcher がジョブを FAILED に遷移させた（permanent error、retry 上限到達、K8s Job 消失など） | Dispatcher / Watcher | `{"error": "..."}`（Dispatcher の mark_failed 経由時） |
+| `FAILED`     | Watcher / Dispatcher がジョブを FAILED に遷移させた（permanent error、retry 上限到達、K8s Job 消失、制限時間超過、イメージ pull 失敗など） | Dispatcher / Watcher | `{"error": "..."}`（Dispatcher の mark_failed 経由時） |
 | `CANCELLED`  | API がキャンセル要求を受理した時、または Watcher が CANCELLED ジョブを最終確定した時 | API / Watcher | `{}` |
 | `HELD`       | API が hold 操作を受理した時 | API | `{}` |
 | `RELEASED`   | API が release 操作を受理した時 | API | `{}` |
@@ -179,6 +179,8 @@ Watcher がジョブを RUNNING に遷移させる際に、`started_at` の記�
 加算量の計算: `time_limit_seconds × リソース量`（方式 C: 予約のみ、返却なし）。sweep ジョブの場合は `time_limit_seconds × リソース量 × parallelism`（同時に使用するリソースの最大量を反映）。ジョブが `time_limit_seconds` より早く完了しても返却しない。これにより、ユーザーが `time_limit_seconds` を適切に見積もるインセンティブが生まれ、隙間充填（gap filling）の推定精度も向上する。
 
 CANCELLED に対する特別処理は不要。RUNNING 前のキャンセルは加算されておらず、RUNNING 中のキャンセルは既に加算済みで返却しない。
+
+RUNNING を観測しないまま終了したジョブのうち、実行されたものには、終了状態への遷移時に同じ計算で加算する（[watcher.md](watcher.md) §3 ステップ 2 の完了フォールバック、およびステップ 11 参照）。
 
 ```sql
 INSERT INTO namespace_daily_usage (namespace, usage_date, flavor, cpu_millicores_seconds, memory_mib_seconds, gpu_seconds)
@@ -497,9 +499,12 @@ QUEUED
        ├─ DISPATCHED（Kubernetes Job 作成成功）
        │    ├─ CANCELLED（ユーザーがキャンセル → Watcher が K8s Job を削除）
        │    ├─ QUEUED（滞留ガード：Watcher が配置不能を検知し K8s Job 削除後に retry_after バックオフ付きで差し戻し）
+       │    ├─ FAILED（イメージ pull 失敗：Watcher がイメージを取得できない Pod を検知し K8s Job 削除後に遷移）
+       │    ├─ SUCCEEDED / FAILED（RUNNING を観測する前に K8s Job が完了・失敗した場合）
+       │    ├─ FAILED（K8s Job 消失：TTL による自動削除や手動削除で K8s Job が存在しない場合）
        │    └─ RUNNING（Watcher が Pod 実行中を検知）
        │         ├─ SUCCEEDED
-       │         ├─ FAILED
+       │         ├─ FAILED（ジョブの失敗・制限時間超過・K8s Job 消失）
        │         └─ CANCELLED（ユーザーがキャンセル → Watcher が K8s Job を削除）
        ├─ QUEUED（再試行時：Dispatcher 再起動・K8s 一時障害・ResourceQuota race 後の retry_after 差し戻し）
        └─ FAILED（バリデーションエラー・最大 retry 超過）

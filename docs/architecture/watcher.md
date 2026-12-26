@@ -9,6 +9,7 @@ Watcher / Reconciler は Kubernetes 側の実行状態を DB に反映する。
 - `RUNNING` / `SUCCEEDED` / `FAILED` への遷移
 - 制限時間（`time_limit_seconds`）の強制
 - `DISPATCHED` のまま滞留したジョブの `QUEUED` 差し戻し（配置不能ジョブのガード）
+- コンテナイメージを取得できないジョブの `FAILED` 遷移（イメージ pull 失敗の検知）
 - `CANCELLED` ジョブの K8s Job 削除
 - `DELETING` ジョブの K8s Job 削除・DB レコード削除・カウンターリセット
 - orphan Job 検出
@@ -127,14 +128,16 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
     - `status = 'DISPATCHED'`
     - `dispatched_at IS NOT NULL` かつ `dispatched_at + WATCHER_DISPATCH_TIMEOUT_SEC < NOW()`
     - 当該サイクルで取得した K8s Job 一覧に対応する K8s Job が存在する
+    - イメージ pull 失敗の検知（ステップ 11）が除外したジョブではない
 
     K8s Job が存在するものに限定するのは、K8s Job が消失しているジョブはステップ 8 の管轄（`FAILED` 遷移）であり、本ステップが差し戻してしまうとステップ 8 の自動修復が働かなくなるためである。
 
-    **判定は経過時間のみで行う。** Pod の `status.conditions`（`PodScheduled=False` / reason `Unschedulable`）は参照しない。理由は次のとおり。
+    **配置不能の判定は経過時間のみで行う。** Pod の `status.conditions`（`PodScheduled=False` / reason `Unschedulable`）は参照しない。Pod の状態を使うのは、イメージ pull に失敗しているジョブを除外するときだけであり、その情報はステップ 11 から受け取る（本ステップでは Pod を取得しない）。経過時間のみで判定する理由は次のとおり。
 
-    - Pod 取得の追加 API コストが発生しない
     - Kueue が admit していない（Pod がまだ存在しない）滞留も同じ経路で救済できる。最終防衛線としては原因を問わず拾えるほうが堅い
-    - 差し戻しはジョブを失わない無害な操作であり、判定精度への要求が低い。閾値を十分に長く取ることで、イメージ pull や PVC の attach 待ちのような正常な起動遅延を巻き込まないようにする
+    - 差し戻しはジョブを失わない無害な操作であり、判定精度への要求が低い。閾値を十分に長く取ることで、時間のかかるイメージ pull や PVC の attach 待ちのような正常な起動遅延を巻き込まないようにする
+
+    **Pod の取得に失敗したサイクルでの見送り:** ステップ 11 で Pod を取得できなかったジョブは、イメージ pull に失敗しているのか、配置できていないのかが分からない。一時的な API エラーで前者を差し戻さないよう、`dispatched_at` からの経過時間が `WATCHER_DISPATCH_TIMEOUT_SEC + WATCHER_IMAGE_PULL_TIMEOUT_SEC`（デフォルト 40 分）に達するまで差し戻しを見送る。`WATCHER_DISPATCH_TIMEOUT_SEC` 以内に配置されたジョブは、遅くともこの時刻までにステップ 11 の閾値に達する。上限を設けるのは、取得の失敗が続く場合（RBAC の設定ミスによる 403 など）にも本ステップが機能するようにするためである。`status.active` が 0 のジョブは Pod がないと分かるため、見送りの対象にならない。
 
     **処理順序:** ステップ 9 と同様に K8s Job を `propagation_policy="Background"` で削除し、**削除成功（404 を含む）を確認してから** DB を更新する。削除に失敗したジョブは `DISPATCHED` のまま次サイクルで再試行する。逆順にすると、削除失敗で生き残った K8s Job が後から `RUNNING` / `SUCCEEDED` に遷移し、`QUEUED` に戻したはずのジョブが二重に実行される。
 
@@ -157,8 +160,56 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
     **想定される制約:**
 
     - 検知の粒度はスキャンサイクル間隔（`DISPATCH_BUDGET_CHECK_INTERVAL_SEC`、デフォルト 10 秒）になる。30 分の閾値に対して無視できる誤差である
-    - イメージ pull や PVC の attach に閾値を超える時間がかかるジョブは差し戻される。差し戻しによってジョブが失われることはなく、ノード上のイメージレイヤキャッシュも残るため再 dispatch は速い。ただしバックオフ分の待機は発生する
+    - イメージ pull（失敗ではなく、時間がかかっている場合）や PVC の attach に閾値を超える時間がかかるジョブは差し戻される。差し戻しによってジョブが失われることはなく、ノード上のイメージレイヤキャッシュも残るため再 dispatch は速い。ただしバックオフ分の待機は発生する
     - `WATCHER_DISPATCH_TIMEOUT_SEC` は隙間充填の滞留閾値（`GAP_FILLING_STALL_THRESHOLD_SEC`、デフォルト 300 秒）より十分に長く設定する必要がある。隙間充填が本来の救済（時間方向の隙間充填による大型ジョブの起動）を試みる時間を確保してから、最終防衛線として発動させるためである
+
+11. イメージを取得できないジョブを `FAILED` に遷移させる（イメージ pull 失敗の検知）
+
+    存在しないタグや不正なイメージ名を指定したジョブは、Pod がコンテナを起動できないまま `Pending` に留まる。K8s Job には Complete / Failed condition が付かないため、ステップ 2 の判定では検知できない。滞留ガード（ステップ 10）に任せると、待っても解消しないジョブが差し戻しと再 dispatch を繰り返す。本ステップは Pod の状態を検査し、これらのジョブを滞留ガードより前に `FAILED` で確定させる。
+
+    **対象:** `status = 'DISPATCHED'` かつ、K8s Job の `status.active > 0` かつ `status.ready == 0`（未設定を含む）のジョブ。Kueue の admit 待ちのジョブは `active` が 0 であり Pod がないため、対象にしない。`RUNNING` のジョブも対象にせず、制限時間の強制（ステップ 9）に任せる。1 つでも Pod が動いていればイメージ名は正しく、一部のノードでの pull 失敗を理由に sweep 全体を止めるべきではないためである。
+
+    **判定:** 対象ジョブの Pod を取得し（§5.4）、`status.containerStatuses[].state.waiting.reason` を検査する。
+
+    | reason | 判定 |
+    |---|---|
+    | `InvalidImageName` | 検知した時点で `FAILED`。イメージ名の形式が不正であり、待っても解消しない |
+    | `ErrImagePull` / `ImagePullBackOff` / `RegistryUnavailable` / `SignatureValidationFailed` | Pod がノードに配置されてから `WATCHER_IMAGE_PULL_TIMEOUT_SEC`（デフォルト 600 秒）以上経過している場合に `FAILED`。レジストリの一時障害でも発生するため、即座に `FAILED` にすると、待てば動くジョブまで失敗させる |
+
+    `RegistryUnavailable` と `SignatureValidationFailed` は、コンテナランタイムが返すエラーの種類に応じて、kubelet が `ErrImagePull` の代わりに設定する reason である。次の試行を待つ間は、どの場合も `ImagePullBackOff` になる。
+
+    - 経過時間の起点は、Pod の `PodScheduled` condition（`status: True`）の `lastTransitionTime` とする。waiting reason には発生時刻がないが、この時刻は Pod から直接読めるため、検知時刻を保存する DB の列が要らない
+    - sweep のように Pod が複数あるジョブは、いずれか 1 つの Pod が条件を満たした時点で、ジョブ全体を `FAILED` にする。同じ sweep の Pod はすべて同じイメージを使うため、イメージ名の間違いであれば全 Pod が失敗する
+    - 削除処理中の Pod（`metadata.deletionTimestamp` が設定済み）は検査しない。K8s Job 名は再 dispatch しても変わらないため、前回の Pod が残っていると、新しいジョブを誤って `FAILED` にするおそれがある
+
+    **処理順序:** ステップ 9 と同様に K8s Job を `propagation_policy="Background"` で削除し、**削除成功（404 を含む）を確認してから** DB を更新する。削除に失敗したジョブは `DISPATCHED` のまま次サイクルで再試行する。
+
+    **DB 更新の内容:**
+
+    - `status` を `FAILED`、`finished_at` を現在時刻に設定する
+    - `last_error` にイメージ名と reason を設定する（例: `"image pull failed: ErrImagePull (image: your-registry/cjob-cuda:9.9.9)"`）
+    - `job_events` に `FAILED` を追加する
+    - `cjob_jobs_completed_total{status="failed"}` をインクリメントする
+
+    **使用量:** ジョブが実行されていないため、使用量（`namespace_daily_usage`）は加算しない。ただし、完了または失敗したタスクがある sweep（K8s Job の `status.succeeded > 0` または `status.failed > 0`）には、完了フォールバック（ステップ 2）と同じ計算で加算する。短時間のタスクは Watcher が `RUNNING` を観測する前に完了しうるため、`DISPATCHED` であってもタスクが実行済みの場合がある。加算しないと、一部の Pod だけがイメージ pull に失敗する sweep を使って、使用量を記録せずにタスクを実行できてしまう。
+
+    **滞留ガードとの関係:** 本ステップは `PodScheduled` の時刻、滞留ガードは `dispatched_at` を起点とする。このため Kueue の admit 待ちとノードの空き待ちが長いと、本ステップの閾値に達する前に滞留ガードが発動し、再 dispatch のたびに経過時間が最初から数え直しになる。これを防ぐため、次のジョブを滞留ガードの対象から除外する。
+
+    - イメージ pull に失敗しているが、閾値に達していないジョブ。pull が成功して `RUNNING` になるか、閾値に達して `FAILED` になるため、`DISPATCHED` のまま残り続けることはない。`PodScheduled` の時刻を取得できない Pod は閾値の判定ができないため、除外の根拠にしない
+    - `FAILED` の条件を満たしたが、K8s Job の削除に失敗したジョブ。除外しないと、滞留ガードが同じサイクルで `QUEUED` に差し戻しうる
+
+    Pod がまだ存在しないジョブと、Pod が未配置のジョブは、滞留ガードの対象のままとする。この除外により、`WATCHER_IMAGE_PULL_TIMEOUT_SEC` を `WATCHER_DISPATCH_TIMEOUT_SEC` より短くする必要はない。
+
+    Pod の取得に失敗した namespace のジョブは、本ステップでは何もせず、滞留ガードが差し戻しを見送る（ステップ 10）。
+
+    **無効化:** `WATCHER_IMAGE_PULL_TIMEOUT_SEC` を 0 以下にすると、`InvalidImageName` 以外の reason の検知を無効にする。このとき、滞留ガードからの除外と差し戻しの見送りも行わない（除外したままにすると `DISPATCHED` に残り続けるため）。`InvalidImageName` は設定によらず、検知した時点で `FAILED` にする。
+
+    **実行位置:** ステップ 9 の後、ステップ 10 より前に実行する。ステップ 4 より後にすることで、当該サイクルで `RUNNING` や終了状態に遷移したジョブを対象にしない。
+
+    **想定される制約:**
+
+    - 測るのは「配置されてからの時間」であり、「pull の失敗が続いた時間」ではない。PVC の attach に閾値以上の時間がかかった後や、大きなイメージの pull が閾値以上続いた後で pull に失敗すると、一時的な失敗であっても 1 回の検知で `FAILED` になる
+    - 短時間のタスクだけが完了し、`RUNNING` を観測していない sweep では、イメージ名が正しくても、特定のノードでの pull 失敗が閾値まで続くと sweep 全体が `FAILED` になる。対象外にすると滞留ガードが差し戻し、完了済みのタスクも再実行されるため、`FAILED` にするほうを選ぶ
 
 **滞留ガードと隙間充填の関係:**
 
@@ -242,7 +293,7 @@ K8s Job の `status.conditions` に従う（通常ジョブと同じロジック
 
 ### 4.4 リソース使用量の加算
 
-RUNNING 遷移時に `time_limit_seconds × リソース量 × parallelism` を加算する。同時に使用するリソースの最大量を反映し、DRF の公平性計算で sweep ジョブが適切に重く評価される。RUNNING を観測せず直接完了した場合は §3 の完了フォールバックにより同じ計算で使用量が加算される。
+RUNNING 遷移時に `time_limit_seconds × リソース量 × parallelism` を加算する。同時に使用するリソースの最大量を反映し、DRF の公平性計算で sweep ジョブが適切に重く評価される。RUNNING を観測せず直接完了した場合は §3 の完了フォールバックにより同じ計算で使用量が加算される。RUNNING を観測しないままイメージ pull 失敗で FAILED になった場合も、完了または失敗したタスクがあれば同じ計算で加算する（§3 ステップ 11 参照）。
 
 ### 4.5 CANCELLED 時の処理
 
@@ -284,16 +335,17 @@ reconcile サイクルの DB 読み込みは以下の方針でメモリ常駐量
 - **DELETING ジョブの取得**: DELETING Phase 2 の namespace 単位のクリーンアップ判定で必要なため、namespace 指定の全件取得を維持する（DELETING ジョブ数は通常少ないためメモリ影響は小さい）
 - **ステップ 8 の DISPATCHED / RUNNING 突合**: 存在チェックのために `(namespace, job_id)` の tuple だけを SELECT する。`k8s_map` に存在しない Job についてのみ、対象を絞った ORM クエリで行を読み込み FAILED 遷移とイベント挿入を行う
 - **ステップ 10 の DISPATCHED 滞留判定**: 対象は「K8s Job を観測できた DISPATCHED ジョブ」に限られるため、上記で取得済みの `(namespace, job_id) -> Job` マップをそのまま走査する。専用の DB クエリは発行しない
+- **ステップ 11 のイメージ pull 失敗の検知**: ステップ 10 と同じく、取得済みのマップを走査する
 
 ### 5.4 Pod 取得の namespace 単位バッチング
 
-reconcile 中の `node_name` 記録に使用する `CoreV1Api.list_namespaced_pod()` は、Job 単位で `label_selector=job-name=...` を指定して呼び出していた（Job 数 × API 呼び出しの N+1）。これを namespace 単位のキャッシュに統合する。
+reconcile 中の `node_name` 記録とイメージ pull 失敗の検知（§3 ステップ 11）は、`CoreV1Api.list_namespaced_pod()` で取得した Pod の情報を使用する。Job 単位で `label_selector=job-name=...` を指定して呼び出すと Job 数 × API 呼び出しの N+1 になるため、namespace 単位のキャッシュに統合する。
 
-- reconcile サイクル内で初めてその namespace の Pod が必要になった時点で `list_namespaced_pod(namespace, label_selector="job-name")` を 1 回だけ呼び出し、`job-name` ラベルから `[node_name, ...]` へのマップを構築する
+- reconcile サイクル内で初めてその namespace の Pod が必要になった時点で `list_namespaced_pod(namespace, label_selector="job-name")` を 1 回だけ呼び出し、`job-name` ラベルから、ノード名のリストと、イメージ pull 失敗の情報（reason・イメージ名・`PodScheduled` の時刻）のリストへのマップを構築する。生の Pod オブジェクトはマップの構築後に破棄する
 - 同じ namespace の以降の Job はキャッシュから解決する
 - サイクル終了時にキャッシュは破棄される
 
-これにより API 呼び出し回数は namespace 数に比例するだけとなり、同時に保持する `V1PodList` の個数も最大 1 個となる。Pod 取得の失敗は従来通り該当 Job のノード名を空として扱い、reconcile は継続する。
+これにより API 呼び出し回数は namespace 数に比例するだけとなり、同時に保持する `V1PodList` の個数も最大 1 個となる。Pod 取得の失敗（API エラーと接続エラー）では reconcile を継続する。失敗したこともキャッシュし、同じサイクルでは再取得しない。`node_name` の記録では該当 Job のノード名を空として扱う。イメージ pull 失敗の検知では「Pod が存在しない」と区別し、滞留ガードの差し戻しを見送る（§3 ステップ 10 参照）。
 
 ### 5.5 設定
 
@@ -303,5 +355,6 @@ reconcile 中の `node_name` 記録に使用する `CoreV1Api.list_namespaced_po
 | `WATCHER_DISPATCH_GRACE_SEC` | 30 | ステップ 8 で DISPATCHED ジョブを FAILED に遷移させるまでの猶予秒数。`dispatched_at` からこの時間が経過するまでは K8s Job 不在でも FAILED に遷移しない。Dispatcher と Watcher の reconcile サイクル間 race の保護用。`DISPATCH_BUDGET_CHECK_INTERVAL_SEC` の 2 倍以上を推奨 |
 | `WATCHER_DISPATCH_TIMEOUT_SEC` | 1800 (30分) | ステップ 10 で DISPATCHED ジョブを QUEUED に差し戻すまでの滞留許容秒数。`dispatched_at` からこの時間が経過しても RUNNING に遷移しないジョブは配置不能とみなす。`GAP_FILLING_STALL_THRESHOLD_SEC`（デフォルト 300 秒）より十分に長く設定する |
 | `WATCHER_DISPATCH_BACKOFF_MAX_SEC` | 7200 (2時間) | ステップ 10 の指数バックオフの上限秒数。差し戻し回数が増えても `retry_after` はこの値以上先には設定されない |
+| `WATCHER_IMAGE_PULL_TIMEOUT_SEC` | 600 (10分) | ステップ 11 で、イメージ pull に失敗しているジョブを FAILED に遷移させるまでの秒数。Pod がノードに配置された時刻から数える。0 以下にすると、`InvalidImageName` 以外の検知を無効にする |
 
 これらの設定は `cjob-config` ConfigMap の標準キーとして登録されており、`cjobctl config set <key> <value>` で更新できる（[cjobctl.md](cjobctl.md) §`cjobctl config set` 参照）。更新後は `cjobctl system restart watcher` で反映する。

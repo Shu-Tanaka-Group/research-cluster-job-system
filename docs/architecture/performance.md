@@ -68,6 +68,8 @@ Watcher はジョブ監視に加えて以下の K8s API 呼び出しを定期実
 
 上記の定期同期に加えて、Watcher はジョブ状態遷移（RUNNING 遷移時・終了遷移時・sweep の index 変化時）の契機で `list_namespaced_pod()` をオンデマンドで呼び出し、Pod の `node_name` を取得して DB に反映する。このコストは active ジョブ数と状態遷移頻度に比例するため、高頻度短時間ジョブワークロード（§2.2）では無視できず、Watcher の負荷要因の一つになる。
 
+イメージ pull 失敗の検知（[watcher.md](watcher.md) §3 ステップ 11）も `list_namespaced_pod()` を使用する。呼び出しは、DISPATCHED かつ Pod がまだ起動していない（`status.active > 0` かつ `status.ready == 0`）ジョブがある namespace に限り、1 サイクルにつき namespace あたり最大 1 回である。上記の `node_name` 取得とキャッシュを共有するため、同じ namespace で両方が必要になっても呼び出しは増えない。Kueue の admit 待ちのジョブは `active` が 0 なので、混雑して admit 待ちが増えても呼び出しは増えにくい。一方、admit 済みでノードの空き待ちやイメージの pull 中のジョブがある間は、毎サイクル呼び出しが発生する。最大でも 10 秒ごとにユーザー namespace 数と同数である。
+
 DB への書き込みはいずれも UPSERT（行数 = ノード数 or namespace 数 or flavor 数）であり、数十行程度のため負荷は無視できる。
 
 これらの同期処理がボトルネックになる可能性は、現在の規模（ユーザー数 10 名程度）はもちろん、数百ユーザー規模でも極めて低い。
@@ -83,7 +85,7 @@ Watcher は reconcile サイクルごとに K8s API のレスポンスと DB ク
 | K8s Job のページネーション + 軽量 dataclass 化 | `list_job_for_all_namespaces()` | 1 オブジェクトあたりのメモリを 1/10 程度に削減し、パース時のピークも抑制 |
 | DaemonSet Pod のページ単位集計 | `list_pod_for_all_namespaces()`（node_sync） | ページサイズ以上の Pod リストを同時にメモリ保持しない |
 | DB クエリの対象絞り込み | Step 2 / Step 8 の DB 読み込み | K8s Job に対応する Job のみ、または存在チェックに必要なカラムのみを読み込む |
-| `list_namespaced_pod()` の namespace 単位バッチ化 | reconcile 中の `node_name` 記録 | API 呼び出しが Job 数ではなく namespace 数に比例。同時保持する `V1PodList` は最大 1 件 |
+| `list_namespaced_pod()` の namespace 単位バッチ化 | reconcile 中の `node_name` 記録とイメージ pull 失敗の検知 | API 呼び出しが Job 数ではなく namespace 数に比例。同時保持する `V1PodList` は最大 1 件 |
 
 これらの対策により、Watcher のピークメモリ使用量は同時存在 Job 数 5,000 件程度まで 256Mi 以下に抑えられる見込みである（実運用では更なる安全マージンとして memory limit を 1Gi に設定する）。
 
@@ -281,6 +283,7 @@ sweep 機能の導入後、`MAX_QUEUED_JOBS_PER_NAMESPACE` や `DISPATCH_BUDGET_
 | FAIR_SHARE_WINDOW_DAYS | 7 日 |
 | GAP_FILLING_STALL_THRESHOLD_SEC | 300 秒（5 分） |
 | WATCHER_DISPATCH_TIMEOUT_SEC | 1800 秒（30 分） |
+| WATCHER_IMAGE_PULL_TIMEOUT_SEC | 600 秒（10 分） |
 | NODE_RESOURCE_SYNC_INTERVAL_SEC | 300 秒（5 分） |
 | RESOURCE_QUOTA_SYNC_INTERVAL_SEC | 10 秒 |
 

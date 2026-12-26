@@ -121,7 +121,7 @@ The following values are treated as canonical for `event_type`. When adding a ne
 | `UNSCHEDULABLE` | When the Watcher rolls `DISPATCHED` → `QUEUED` via the DISPATCHED stall guard (`retry_count` is left unchanged and `unschedulable_count` is incremented, see [watcher.md](watcher.md) §3 Step 10) | Watcher | `{"waited_sec": 1834, "attempt": 1, "backoff_sec": 1800}` |
 | `RUNNING`    | When the Watcher detects a Pod RUNNING transition and updates the DB status to `RUNNING` | Watcher | `{}` |
 | `SUCCEEDED`  | When the Watcher detects K8s Job completion | Watcher | `{}` |
-| `FAILED`     | When the Watcher / Dispatcher transitions the job to FAILED (permanent error, retry limit exceeded, K8s Job disappeared, etc.) | Dispatcher / Watcher | `{"error": "..."}` (via Dispatcher's mark_failed) |
+| `FAILED`     | When the Watcher / Dispatcher transitions the job to FAILED (permanent error, retry limit exceeded, K8s Job disappeared, time limit exceeded, image pull failure, etc.) | Dispatcher / Watcher | `{"error": "..."}` (via Dispatcher's mark_failed) |
 | `CANCELLED`  | When the API accepts a cancel request, or when the Watcher finalizes a CANCELLED job | API / Watcher | `{}` |
 | `HELD`       | When the API accepts a hold operation | API | `{}` |
 | `RELEASED`   | When the API accepts a release operation | API | `{}` |
@@ -181,6 +181,8 @@ When the Watcher transitions a job to RUNNING, it adds the current day's consump
 Addition calculation: `time_limit_seconds × resource amount` (Method C: reservation only, no return). For sweep jobs: `time_limit_seconds × resource amount × parallelism` (reflecting the maximum amount of simultaneously used resources). No return even if the job completes earlier than `time_limit_seconds`. This creates an incentive for users to accurately estimate `time_limit_seconds` and improves gap filling estimation accuracy.
 
 No special processing is needed for CANCELLED. Cancellations before RUNNING have not been added, and cancellations during RUNNING have already been added and are not returned.
+
+For jobs that finished without RUNNING being observed but did run, consumption is added via the same calculation on the transition to a terminal state (see the completion fallback in [watcher.md](watcher.md) §3 Step 2, and Step 11).
 
 ```sql
 INSERT INTO namespace_daily_usage (namespace, usage_date, flavor, cpu_millicores_seconds, memory_mib_seconds, gpu_seconds)
@@ -499,9 +501,12 @@ QUEUED
        ├─ DISPATCHED (Kubernetes Job creation succeeded)
        │    ├─ CANCELLED (user cancels → Watcher deletes K8s Job)
        │    ├─ QUEUED (stall guard: Watcher detects the job cannot be placed, deletes the K8s Job and requeues it with a retry_after backoff)
+       │    ├─ FAILED (image pull failure: Watcher detects a Pod whose image cannot be pulled and transitions the job after deleting the K8s Job)
+       │    ├─ SUCCEEDED / FAILED (when the K8s Job completes or fails before RUNNING is observed)
+       │    ├─ FAILED (K8s Job disappeared: the K8s Job no longer exists due to TTL expiration or manual deletion)
        │    └─ RUNNING (Watcher detects Pod running)
        │         ├─ SUCCEEDED
-       │         ├─ FAILED
+       │         ├─ FAILED (job failure / time limit exceeded / K8s Job disappeared)
        │         └─ CANCELLED (user cancels → Watcher deletes K8s Job)
        ├─ QUEUED (on retry: Dispatcher restart / retry_after rollback after a K8s transient failure or a ResourceQuota race)
        └─ FAILED (validation error / max retry exceeded)
