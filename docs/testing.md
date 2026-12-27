@@ -310,10 +310,10 @@ scripts/verify-local-cluster.sh cjobctl db migrate
 | `src/cmd/cli_deploy.rs` | `run`（バリデーション） | 4 | --release + プレリリースのエラー / 安定版・プレリリース × release フラグのバリデーション順序 |
 | `src/cmd/cli_list.rs` | `parse_versions` / `sort_versions` | 9 | ls 出力パース（latest 除外 / 空入力 / パース不能エントリ）/ ソート（降順 / プレリリース優先 / 設計書出力例の再現） |
 | `src/cmd/cli_set_latest.rs` | `run`（バリデーション） | 2 | プレリリース版の拒否（beta / rc） |
-| `src/cmd/jobs.rs` | `parse_sort_field` / `format_time_limit` | 14 | ソートフィールドの解析（有効な値・大文字と小文字の区別なし・不明な値・コマンドで使えない値）/ `time_limit` の表示（RUNNING の残り時間・上限の超過・`started_at` なし・RUNNING 以外） |
+| `src/cmd/jobs.rs` | `parse_sort_field` / `format_time_limit` / `CANCELLABLE_STATUSES` | 15 | ソートフィールドの解析（有効な値・大文字と小文字の区別なし・不明な値・コマンドで使えない値）/ `time_limit` の表示（RUNNING の残り時間・上限の超過・`started_at` なし・RUNNING 以外）/ キャンセルできる状態が Submit API の定義と一致すること |
 | `src/cmd/config/set.rs` | `validate_resource_flavors` / `validate_against_configmap` / `CONFIG_KEYS` | 44 | `RESOURCE_FLAVORS` の構造バリデーション。正常系（名前順の返却・`gpu_resource_name` 省略/null・`image` 指定/省略/null・ConfigMap の複数行値）/ 不正 JSON / 非配列 / 空配列 / 非オブジェクト要素 / 必須フィールド欠落・空文字・非文字列 / `gpu_resource_name` 空文字 / `image` 空文字・非文字列 / 未知フィールド / `name` 重複 / `label_selector` 形式（`=` なし・`=` 2 個・片辺が空）/ 全違反のまとめ報告。`DEFAULT_FLAVOR` との整合（`RESOURCE_FLAVORS` 設定時の一致・不一致・未設定時の警告・前後空白の無視、`DEFAULT_FLAVOR` 設定時の一致・不一致・`RESOURCE_FLAVORS` 未設定/破損時の警告スキップ）/ `USAGE_RETENTION_DAYS` と `FAIR_SHARE_WINDOW_DAYS` が 1 以上であることの検証（相手キーの状態によらない拒否・下限値 1 の許可・両キーとも 0 以下の状態からの修復）/ `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` の検証（両キーそれぞれの設定時の許可（等号含む）・拒否、相手キー未設定時のコード既定値との比較・パース不能時の警告スキップ・前後空白の無視・保持日数が 0 以下のときに値の範囲を案内しないこと、cjobctl 側の既定値と base ConfigMap の一致）/ 対象外キーの素通り / `CONFIG_KEYS` と `k8s/base` の整合（base ConfigMap の全キーが登録済みであること・再起動対象の Deployment が実際にそのキーを注入していること） |
 
-**合計: Python 608 + Python 統合 74 + Rust (cli) 72 + Rust (cjobctl) 78 = 832 テスト**
+**合計: Python 742 + Python 統合 105 + Rust (cli) 72 + Rust (cjobctl) 79 = 998 テスト**
 
 ### 未テスト
 

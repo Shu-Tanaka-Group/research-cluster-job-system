@@ -268,7 +268,7 @@ cjobctl user disable --namespace user-alice user-bob
 cjobctl jobs cancel --namespace <namespace> --all
 ```
 
-Even after disabling, jobs already in QUEUED / DISPATCHED / RUNNING state continue to run. To completely stop them, cancel all active jobs in the namespace with `cjobctl jobs cancel --namespace <namespace> --all`.
+Even after disabling, jobs already in QUEUED / DISPATCHED / RUNNING state continue to run. HELD jobs do not run while the user is disabled, but they run if the user releases them after access is resumed. To completely stop them, cancel all active jobs in the namespace, including HELD jobs, with `cjobctl jobs cancel --namespace <namespace> --all`.
 
 ### 5.3 Resuming User Access
 

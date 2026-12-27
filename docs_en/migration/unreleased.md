@@ -128,7 +128,7 @@ Consumption that has already been deleted is not restored. The DRF scores and th
 
 ## Confirm That No Jobs with Invalid Resource Requests Remain
 
-> Related: issue #263
+> Related: issue #263 / issue #274
 
 The Submit API now rejects CPU and memory of 0 or less and negative GPU counts (see [api.md](../architecture/api.md) §2). Jobs submitted before this change are not validated and are dispatched as they are, so check for them after applying the new Submit API. If you check before applying it, you will miss jobs submitted after the check.
 
@@ -142,14 +142,11 @@ The Submit API now rejects CPU and memory of 0 or less and negative GPU counts (
      ORDER BY namespace, job_id;"
    ```
 
-   If there are any, handle them according to their status.
+   If there are any, notify the user, then cancel the job. To cancel a `HELD` job, `cjobctl` must already be updated to the new version.
 
-   - `HELD`: `cjobctl jobs cancel` does not cover these jobs, so ask the user to correct the values with `cjob set` or to run `cjob cancel`
-   - Others: Notify the user, then cancel the job
-
-     ```bash
-     cjobctl jobs cancel --namespace <namespace> --job-id <job_id>
-     ```
+   ```bash
+   cjobctl jobs cancel --namespace <namespace> --job-id <job_id>
+   ```
 
 2. Check whether negative GPU counts have reduced any usage
 

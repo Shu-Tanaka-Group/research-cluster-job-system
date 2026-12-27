@@ -139,6 +139,35 @@ password = "<password>"
 
 ノード名は Watcher が RUNNING 遷移時に Pod の `spec.nodeName` から取得し DB に記録する。一瞬で完了するジョブ（RUNNING を経由せず直接 SUCCEEDED/FAILED に遷移）の場合は、完了遷移時にフォールバックとして Pod から取得を試みる。記録できなかった場合は、K8s Job が存在する間、再取得する（[watcher.md](watcher.md) §4.3.1 参照）。QUEUED / DISPATCHED 等の未実行ジョブは `-` 表示となる。
 
+#### `cjobctl jobs cancel`
+
+指定した namespace のジョブをキャンセルする。DB の `status` を `CANCELLED` に更新するだけであり、K8s Job がある場合は Watcher が削除する（[api.md](api.md) §5 参照）。
+
+キャンセルできる状態は `QUEUED` / `DISPATCHING` / `DISPATCHED` / `RUNNING` / `HELD` で、Submit API の cancel と同じである。
+
+対象は、次のいずれか 1 つで指定する。
+
+| オプション | 対象 | キャンセルできない状態の扱い |
+|---|---|---|
+| `--job-id <id>` | 指定したジョブ | `Skipping job <id> (status: <状態>)` と表示し、変更しない |
+| `--status <s>` | 指定した状態のすべてのジョブ | エラー終了する |
+| `--all` | キャンセルできる状態のすべてのジョブ | 対象に含めない |
+
+実行前に、対象のジョブを示して確認を求める。`--all` はユーザーが保留した `HELD` のジョブもキャンセルするため、誤りに気付けるよう状態も表示する。
+
+```
+$ cjobctl jobs cancel --namespace user-bob --all
+Will cancel 2 job(s) in namespace 'user-bob':
+  job_id: 12 (RUNNING)
+  job_id: 15 (HELD)
+Proceed? [y/N] y
+2 job(s) cancelled.
+```
+
+表示する状態は確認時点のものである。応答までに状態が変わったジョブも、キャンセルできる状態であればキャンセルする。
+
+Submit API の cancel と異なり、`job_events` とメトリクス（`cjob_jobs_completed_total`）には記録しない。
+
 ### 5.2 リソース消費量
 
 | コマンド | 概要 | 対象テーブル |
