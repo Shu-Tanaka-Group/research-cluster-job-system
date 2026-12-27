@@ -109,6 +109,8 @@ uv run --directory server --extra integration --extra api --with httpx python -m
 
 PR で実行するかどうかは、変更したファイルのパスだけで判断する。起動処理以外の変更でも、K8s API の呼び出しなどの不具合は起動確認で初めて見つかることがあるためである。
 
+これとは別に、変更した動作をクラスタ上で確認する必要がある場合は、変更したパスにかかわらず「変更固有の動作の確認」を行う。
+
 ### 前提条件
 
 - macOS に次のコマンドがあること: `colima`（0.10.3 以上）/ `kubectl` / `curl`
@@ -134,7 +136,7 @@ scripts/verify-local-cluster.sh all
 |---|---|
 | `up` | クラスタの作成、イメージのビルド、Kueue と検証用リソースの適用 |
 | `check` | cjob の適用と確認項目の検証。クラスタを残したまま繰り返し実行できる |
-| `kubectl <引数>` | 検証用クラスタに対して `kubectl` を実行する（失敗時の調査用） |
+| `kubectl <引数>` | 検証用クラスタに対して `kubectl` を実行する（変更固有の動作の確認と、失敗時の調査用） |
 | `down` | クラスタとコンテナデータの削除 |
 
 コードを変更した後は `up` からやり直す。DB スキーマ（`configmap-postgres-schema.yaml`）は PostgreSQL の初回起動時にのみ適用されるため、スキーマを変更した場合は `down` を実行してから `up` を実行する。
@@ -173,6 +175,51 @@ scripts/verify-local-cluster.sh all
 
 cjob の適用時には、PostgreSQL の再起動回数が 0 であることも確認する。スキーマの適用が途中で失敗すると、PostgreSQL は再起動して残りの適用を省略し、不完全なスキーマのまま起動するためである。
 
+### 変更固有の動作の確認
+
+`check` の確認項目は固定であり、個々の変更で変わった動作は対象に含まない。実環境への適用後に確認しようとしている項目は、先にこのクラスタで確認する。適用後に回すのは、「確認できないこと」に該当する項目だけとする。
+
+```bash
+scripts/verify-local-cluster.sh up
+scripts/verify-local-cluster.sh check
+# ここで変更固有の動作を確認する
+scripts/verify-local-cluster.sh down
+```
+
+`check` は、確認項目 5 で停止したコンポーネントを元に戻し、正常に動くクラスタを残して終了する。`up` と `check` は `all` と同じ確認を含むため、`all` を別に実行する必要はない。
+
+クラスタの操作には、必ず `scripts/verify-local-cluster.sh kubectl` を使う（「稼働中のクラスタへの誤適用の防止」参照）。
+
+**Submit API の動作**は、`submit-client` Pod から API を呼んで確認する。`curl` はないため Python を使う（例: [`smoke_job.py`](../k8s/overlay-local-verify/smoke_job.py)）。
+
+**`cjob` の動作**は、クラスタ内でビルドした CLI を `submit-client` Pod にコピーして確認する。ビルド用の Pod は、ユーザー namespace の ResourceQuota を消費しないように `default` に作る。crates.io への接続が必要である。
+
+```bash
+k() { scripts/verify-local-cluster.sh kubectl "$@"; }
+
+k -n default run cli-builder --image=rust:1-bookworm --restart=Never --command -- sleep infinity
+k -n default wait --for=condition=Ready pod/cli-builder --timeout=300s
+COPYFILE_DISABLE=1 tar --no-xattrs --exclude cli/target -cf - cli |
+  k -n default exec -i cli-builder -- tar -xf - -C /tmp
+k -n default exec cli-builder -- sh -c 'cd /tmp/cli && cargo build --release --locked'
+k -n default exec cli-builder -- cat /tmp/cli/target/release/cjob |
+  k -n verify-user exec -i submit-client -- sh -c 'cat > /tmp/cjob && chmod +x /tmp/cjob'
+
+# 例: ジョブを投入する
+k -n verify-user exec submit-client -- sh -c 'cd /home/jovyan && /tmp/cjob add --cpu 100m --memory 64Mi -- true'
+```
+
+**特定の状態のジョブ**が必要な場合は、次のように用意する。
+
+- `QUEUED` / `HELD`: ResourceQuota の空きを超える `--cpu 2` で投入すると、dispatch されず `QUEUED` のまま残る。`HELD` にするには、続けて `cjob hold` を実行する
+- 修正前に作られたデータ: 現在の API では作れない値は、投入したジョブの行を `psql` で更新して再現する。移行手順に載せる SQL も、このデータで確認する
+
+  ```bash
+  scripts/verify-local-cluster.sh kubectl exec -n cjob-system postgres-0 -- psql -U cjob -d cjob -c "<SQL>"
+  ```
+
+エラーになることを確認する場合は、同じ方法で正しい値の操作が成功することも確認する。接続や環境の問題による失敗と区別するためである。
+
 ### 構成
 
 | 項目 | 内容 |
@@ -194,10 +241,11 @@ cjob の適用時には、PostgreSQL の再起動回数が 0 であることも�
 
 ### 確認できないこと
 
+次の項目は、変更固有の動作の確認を含め、このクラスタでは確認できない。
+
 - 実環境の overlay の内容、ネットワーク、StorageClass、GPU ノード、Kyverno のポリシー
 - amd64 のイメージ。Apple Silicon の Mac では arm64 のイメージをビルドするため、amd64 に固有の依存パッケージの問題は検出できない
-- `cjob` / `cjobctl` の動作。ジョブの投入には Submit API を直接呼ぶ
-- K8s Job の削除（`cjob cancel` など）の RBAC
+- `cjobctl` の動作。接続先を kubeconfig で決めるため、専用の `KUBECONFIG` を指定し忘れると稼働中のクラスタを操作するおそれがあり、対象から外している
 - ノードが Pod の受け入れを拒否した場合の使用量。スケジューラを通さずにノードを指定する必要があり、Submit API からは再現できない
 - `cjob reset` の後に同じ名前の K8s Job が作られた場合の、以前の Pod との区別。以前の Pod の終了処理中に新しいジョブを失敗させる必要があり、安定して再現できない
 - 既存の DB に対するスキーマの移行
