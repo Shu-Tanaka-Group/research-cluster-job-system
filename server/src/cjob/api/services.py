@@ -63,11 +63,32 @@ def allocate_job_id(session: Session, namespace: str) -> int:
     return result.scalar_one()
 
 
+def _parse_positive(
+    label: str, value: str, parse: Callable[[str], int], examples: str
+) -> int:
+    """Parse a requested quantity. Raises HTTPException if it is malformed or not positive."""
+    from fastapi import HTTPException
+
+    try:
+        parsed = parse(value)
+    except (ValueError, OverflowError):  # OverflowError: "inf" and huge numbers
+        raise HTTPException(
+            status_code=400,
+            detail=f"{label} ({value}) の形式が不正です（例: {examples}）",
+        ) from None
+    if parsed <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{label} ({value}) は 0 より大きい値で指定してください",
+        )
+    return parsed
+
+
 def _validate_resources(
     session: Session, flavor: str, cpu: str, memory: str, gpu: int,
     time_limit_seconds: int,
 ) -> None:
-    """Validate resources against flavor limits, node allocatable, quotas, and time limit bounds.
+    """Validate resource format and lower bounds, flavor limits, node allocatable, quotas, and time limit bounds.
 
     All parameters must be fully resolved (no None defaults). Raises HTTPException on failure.
     """
@@ -82,6 +103,17 @@ def _validate_resources(
         raise HTTPException(
             status_code=400,
             detail=f"指定された flavor '{flavor}' は存在しません。利用可能な flavor: {available}",
+        )
+
+    # Check format and lower bounds. Usage is computed from the requested values, so
+    # out-of-range values would bypass resource limits and fair sharing
+    # (docs/architecture/api.md section 2).
+    req_cpu = _parse_positive("要求 CPU", cpu, parse_cpu_millicores, "2, 0.5, 500m")
+    req_mem = _parse_positive("要求メモリ", memory, parse_memory_mib, "4Gi, 500Mi")
+    if gpu < 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"要求 GPU ({gpu}) は 0 以上で指定してください",
         )
 
     # Check resource exceeds max node allocatable (per-flavor)
@@ -103,9 +135,6 @@ def _validate_resources(
     ).mappings().first()
 
     if max_resources and max_resources["max_cpu"] is not None:
-        req_cpu = parse_cpu_millicores(cpu)
-        req_mem = parse_memory_mib(memory)
-
         effective_cpu = max_resources["max_cpu"]
         cpu_source = "最大ノード"
         effective_memory = max_resources["max_memory"]

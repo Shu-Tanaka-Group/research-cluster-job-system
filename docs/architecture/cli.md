@@ -125,7 +125,7 @@ cjob set $(cjob list --status QUEUED --flavor cpu --format ids) --flavor cpu-sub
 
 変更可能なステータスは QUEUED / HELD のみ。DISPATCHING 以降のジョブは K8s Job 作成済みのため変更不可（スキップ）。
 オプションを1つも指定しなかった場合はエラーとなる。
-バリデーションルールは `cjob add` と同じ（flavor 存在チェック、リソース上限、GPU 互換性、time-limit 範囲）。
+バリデーションルールは `cjob add` と同じ（flavor 存在チェック、リソースの形式と範囲、GPU 互換性、time-limit 範囲）。
 
 ### 2.9 ログ取得
 

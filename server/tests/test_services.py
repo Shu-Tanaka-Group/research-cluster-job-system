@@ -5,7 +5,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import text
 
-from cjob.api.schemas import JobSubmitRequest, ResourceSpec, SweepSubmitRequest
+from cjob.api.schemas import JobSubmitRequest, ResourceSpec, SetParams, SweepSubmitRequest
 from cjob.metrics import JOBS_COMPLETED_TOTAL, JOBS_SUBMITTED_TOTAL
 from cjob.api.services import (
     cancel_bulk,
@@ -1412,6 +1412,75 @@ class TestMetrics:
         before = JOBS_COMPLETED_TOTAL.labels(status="cancelled")._value.get()
         cancel_single(db_session, NS, 101)
         assert JOBS_COMPLETED_TOTAL.labels(status="cancelled")._value.get() - before == 0
+
+
+# ── Format and lower bounds of requested resources ──
+
+
+def _submit_with(session, **resources):
+    submit_job(session, NS, "alice", _make_request(resources=ResourceSpec(**resources)))
+
+
+def _sweep_with(session, **resources):
+    submit_sweep(session, NS, "alice", _make_sweep_request(resources=ResourceSpec(**resources)))
+
+
+def _set_with(session, **resources):
+    _insert_job(session, 1)
+    set_single(session, NS, 1, **SetParams(**resources).model_dump())
+
+
+def _set_bulk_with(session, **resources):
+    _insert_job(session, 1)
+    set_bulk(session, NS, [1], **SetParams(**resources).model_dump())
+
+
+@pytest.mark.parametrize("request_with", [_submit_with, _sweep_with, _set_with, _set_bulk_with])
+class TestResourceLowerBounds:
+    """No node is registered, so these checks must not depend on node_resources."""
+
+    @pytest.mark.parametrize(
+        "resources, message",
+        [
+            ({"cpu": "0"}, "要求 CPU (0) は 0 より大きい値"),
+            ({"cpu": "0m"}, "要求 CPU (0m) は 0 より大きい値"),
+            ({"cpu": "-1"}, "要求 CPU (-1) は 0 より大きい値"),
+            ({"cpu": "-0.0001"}, "要求 CPU (-0.0001) は 0 より大きい値"),
+            ({"cpu": "abc"}, "要求 CPU (abc) の形式が不正です"),
+            ({"cpu": ""}, "要求 CPU () の形式が不正です"),
+            ({"cpu": "nan"}, "要求 CPU (nan) の形式が不正です"),
+            ({"cpu": "inf"}, "要求 CPU (inf) の形式が不正です"),
+            ({"memory": "0"}, "要求メモリ (0) は 0 より大きい値"),
+            ({"memory": "0Gi"}, "要求メモリ (0Gi) は 0 より大きい値"),
+            ({"memory": "-1"}, "要求メモリ (-1) は 0 より大きい値"),
+            ({"memory": "-1Gi"}, "要求メモリ (-1Gi) は 0 より大きい値"),
+            ({"memory": "4GB"}, "要求メモリ (4GB) の形式が不正です"),
+            ({"memory": "nanGi"}, "要求メモリ (nanGi) の形式が不正です"),
+            ({"memory": "infGi"}, "要求メモリ (infGi) の形式が不正です"),
+            ({"gpu": -1}, "要求 GPU (-1) は 0 以上"),
+        ],
+    )
+    def test_rejected(self, db_session, request_with, resources, message):
+        with pytest.raises(HTTPException) as exc_info:
+            request_with(db_session, **resources)
+        assert exc_info.value.status_code == 400
+        assert message in exc_info.value.detail
+
+    @pytest.mark.parametrize("resources", [{"cpu": "1m"}, {"memory": "1Mi"}, {"gpu": 0}])
+    def test_smallest_values_accepted(self, db_session, request_with, resources):
+        request_with(db_session, **resources)
+
+
+def test_set_rejects_invalid_current_value(db_session):
+    """A job accepted before these checks existed is rejected until its value is fixed."""
+    _insert_job(db_session, 1, cpu="0")
+    with pytest.raises(HTTPException) as exc_info:
+        set_single(db_session, NS, 1, **SetParams(memory="2Gi").model_dump())
+    assert exc_info.value.status_code == 400
+    assert "要求 CPU (0)" in exc_info.value.detail
+
+    set_single(db_session, NS, 1, **SetParams(cpu="2").model_dump())
+    assert db_session.get(Job, (NS, 1)).cpu_millicores == 2000
 
 
 # ── set_single / set_bulk ──
