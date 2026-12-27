@@ -252,19 +252,10 @@ pub async fn status(client: &Client, namespace: &str, job_id: i32) -> Result<()>
         }
     }
 
-    // time_limit with remaining for RUNNING jobs
-    let time_limit_display = format_duration(time_limit_seconds);
-    if status == "RUNNING" {
-        if let Some(sa) = started_at {
-            let elapsed = chrono::Utc::now().signed_duration_since(sa).num_seconds() as i32;
-            let remaining = (time_limit_seconds - elapsed).max(0);
-            println!("time_limit:    {} ({} remaining)", time_limit_display, format_duration(remaining));
-        } else {
-            println!("time_limit:    {}", time_limit_display);
-        }
-    } else {
-        println!("time_limit:    {}", time_limit_display);
-    }
+    println!(
+        "time_limit:    {}",
+        format_time_limit(time_limit_seconds, status, started_at, chrono::Utc::now())
+    );
 
     println!("created_at:    {}", created_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     println!("dispatched_at: {}", fmt_ts(dispatched_at));
@@ -570,6 +561,24 @@ pub async fn cancel(
     Ok(())
 }
 
+/// Format the time limit, with the remaining time for RUNNING jobs.
+fn format_time_limit(
+    time_limit_seconds: i32,
+    status: &str,
+    started_at: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let limit = format_duration(time_limit_seconds);
+    match started_at {
+        Some(started_at) if status == "RUNNING" => {
+            let elapsed = now.signed_duration_since(started_at).num_seconds() as i32;
+            let remaining = (time_limit_seconds - elapsed).max(0);
+            format!("{} ({} remaining)", limit, format_duration(remaining))
+        }
+        _ => limit,
+    }
+}
+
 fn format_duration(secs: i32) -> String {
     if secs < 0 {
         return "0s".to_string();
@@ -590,6 +599,45 @@ fn format_duration(secs: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{DateTime, Duration, Utc};
+
+    const DAY: i32 = 86400;
+
+    fn started_at() -> DateTime<Utc> {
+        "2026-01-01T00:00:00Z".parse().unwrap()
+    }
+
+    #[test]
+    fn format_time_limit_running_shows_remaining() {
+        let now = started_at() + Duration::minutes(10);
+        assert_eq!(
+            format_time_limit(DAY, "RUNNING", Some(started_at()), now),
+            "1d 0h (23h 50m remaining)"
+        );
+    }
+
+    #[test]
+    fn format_time_limit_running_past_limit() {
+        let now = started_at() + Duration::days(2);
+        assert_eq!(
+            format_time_limit(DAY, "RUNNING", Some(started_at()), now),
+            "1d 0h (0m remaining)"
+        );
+    }
+
+    #[test]
+    fn format_time_limit_running_without_started_at() {
+        assert_eq!(format_time_limit(DAY, "RUNNING", None, started_at()), "1d 0h");
+    }
+
+    #[test]
+    fn format_time_limit_finished_hides_remaining() {
+        let now = started_at() + Duration::minutes(10);
+        assert_eq!(
+            format_time_limit(DAY, "SUCCEEDED", Some(started_at()), now),
+            "1d 0h"
+        );
+    }
 
     #[test]
     fn parse_sort_field_valid_namespace() {
