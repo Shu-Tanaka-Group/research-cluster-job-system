@@ -422,6 +422,15 @@ Only **QUEUED (waiting)** or **HELD (held)** jobs can be modified. Jobs that are
 
 Validation rules are the same as for `cjob add`. For example, changing to a node type without GPU while `--gpu 1` is set on the job results in an error.
 
+When you modify multiple jobs at once, **no jobs are modified** if even one of them results in an error. The numbers of the failed jobs and the reasons are displayed, so correct the parameters or exclude those jobs, and then run the command again.
+
+```
+$ cjob set 1-12 --flavor cpu
+Error: error (400 Bad Request): No jobs were modified because of validation errors
+Jobs 3, 7: flavor 'cpu' does not support GPU
+Job 12: Requested CPU (64) exceeds the maximum node capacity (32000m) for flavor 'cpu'
+```
+
 ## 6. Aligning CPU Core Count Between Your Program and `--cpu`
 
 `--cpu` is the number of CPU cores the system allocates to the job. On the other hand, how many cores a program actually uses depends on the program's own settings. **If these two are not aligned, resources cannot be used efficiently.**

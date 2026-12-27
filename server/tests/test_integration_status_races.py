@@ -543,16 +543,18 @@ class TestSetWithConcurrentChange:
         """Only job 2 becomes invalid, because its flavor has no GPU."""
         _insert_job(engine, 1, status="QUEUED", flavor="gpu", gpu=0)
         _insert_job(engine, 2, status="QUEUED", flavor="cpu", gpu=0)
+        _insert_job(engine, 3, status="QUEUED", flavor="gpu", gpu=0)
         app = create_app()
         app.dependency_overrides[get_namespace] = lambda: NS
 
         with patch("cjob.db._SessionLocal", sessionmaker(engine)):
             response = TestClient(app).post(
-                "/v1/jobs/set", json={"job_ids": [1, 2], "gpu": 2}
+                "/v1/jobs/set", json={"job_ids": [1, 2, 3], "gpu": 2}
             )
 
         assert response.status_code == 400
-        assert _job(engine, 1).gpu == 0
+        assert "ジョブ 2: " in response.json()["detail"]
+        assert _job(engine, 1).gpu == _job(engine, 3).gpu == 0
         assert _count(engine, JobEvent) == 0
 
 

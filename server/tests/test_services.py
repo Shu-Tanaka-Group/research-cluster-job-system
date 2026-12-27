@@ -1590,6 +1590,29 @@ class TestSetJob:
         assert result.not_found == [999]
         assert result.image is None
 
+    def test_set_bulk_reports_all_invalid_jobs(self, db_session):
+        """Failed jobs are grouped by reason; other jobs are not listed."""
+        db_session.execute(
+            text(
+                "INSERT INTO node_resources (node_name, cpu_millicores, memory_mib, gpu, flavor) "
+                "VALUES ('node1', 8000, 16384, 0, 'cpu')"
+            )
+        )
+        db_session.flush()
+        _insert_job(db_session, 1, status="QUEUED", flavor="cpu", cpu="1")
+        _insert_job(db_session, 2, status="QUEUED", flavor="gpu", gpu=1)
+        _insert_job(db_session, 3, status="QUEUED", flavor="gpu", cpu="16")
+        _insert_job(db_session, 4, status="HELD", flavor="gpu", gpu=1)
+        _insert_job(db_session, 5, status="RUNNING", flavor="gpu", gpu=1)
+        with pytest.raises(HTTPException) as exc_info:
+            set_bulk(db_session, NS, [1, 2, 3, 4, 5, 999], cpu=None, memory=None, gpu=None, flavor="cpu", image=None, time_limit_seconds=None)
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail.split("\n") == [
+            "バリデーションエラーのため、どのジョブも変更しませんでした",
+            "ジョブ 2, 4: flavor 'cpu' は GPU をサポートしていません",
+            "ジョブ 3: 要求 CPU (16) が flavor 'cpu' の最大ノード (8000m) を超えています",
+        ]
+
 
 # ── set: image re-resolution (docs/architecture/api.md section 11.1) ──
 

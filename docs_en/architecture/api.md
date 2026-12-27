@@ -700,6 +700,16 @@ The specifiable fields are the same as in §11 (including `image`). The image re
 
 Validation is performed for each job on the state merged with its current values (see §11). Therefore, even though the same parameters are applied to all jobs, some jobs may fail validation while others pass. If any job fails, 400 is returned and the changes to all jobs are undone.
 
+Validation continues for the remaining jobs even after an error is found, and `detail` includes the job_ids of all failed jobs, grouped by reason. This lets the user identify every job that caused an error in a single run. `detail` is a newline-separated string, with the reasons listed in the order they were first found. Jobs that end up in `skipped` / `not_found` are not included.
+
+```json
+{
+  "detail": "No jobs were modified because of validation errors\nJobs 3, 7: flavor 'cpu' does not support GPU\nJob 12: Requested CPU (64) exceeds the maximum node capacity (32000m) for flavor 'cpu'"
+}
+```
+
+**Why the remaining jobs are not modified when only some jobs fail**: If a mistaken change is applied to only some of the jobs, it is hard to undo because the previous values differ from job to job, and the jobs may be dispatched before they are restored. If all changes are undone, the user only has to correct the parameters or exclude the failed jobs and run the command again. `skipped` / `not_found` do not mean that the specified values are wrong, so only the corresponding jobs are excluded and the remaining jobs are modified.
+
 ## 13. POST /v1/jobs/delete
 
 Delete completed jobs. Range specifications and individual multiple specifications are expanded on the CLI side before sending.
