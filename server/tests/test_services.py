@@ -127,7 +127,16 @@ class TestSubmitJob:
         with pytest.raises(HTTPException) as exc_info:
             submit_job(db_session, NS, "alice", req)
         assert exc_info.value.status_code == 400
-        assert "604800" in exc_info.value.detail
+        assert exc_info.value.detail == "time_limit_seconds must be 604800 seconds or less"
+
+    def test_time_limit_message_uses_configured_max(self, db_session, settings):
+        patched = settings.model_copy(update={"MAX_TIME_LIMIT_SECONDS": 5400})
+        req = _make_request(time_limit_seconds=5401)
+        with patch("cjob.api.services.get_settings", return_value=patched):
+            with pytest.raises(HTTPException) as exc_info:
+                submit_job(db_session, NS, "alice", req)
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == "time_limit_seconds must be 5400 seconds or less"
 
     def test_time_limit_zero(self, db_session):
         req = _make_request(time_limit_seconds=0)
@@ -171,7 +180,7 @@ class TestSubmitJob:
         with pytest.raises(HTTPException) as exc_info:
             submit_job(db_session, NS, "alice", req)
         assert exc_info.value.status_code == 400
-        assert "GPU ノード" in exc_info.value.detail
+        assert "No GPU nodes registered" in exc_info.value.detail
 
     def test_gpu_on_cpu_flavor_rejected(self, db_session):
         """GPU job on a flavor without gpu_resource_name should be rejected."""
@@ -179,7 +188,7 @@ class TestSubmitJob:
         with pytest.raises(HTTPException) as exc_info:
             submit_job(db_session, NS, "alice", req)
         assert exc_info.value.status_code == 400
-        assert "GPU をサポートしていません" in exc_info.value.detail
+        assert "does not support GPU" in exc_info.value.detail
 
     def test_unknown_flavor_rejected(self, db_session):
         """Job with an unknown flavor should be rejected."""
@@ -280,7 +289,7 @@ class TestSubmitJob:
         with pytest.raises(HTTPException) as exc_info:
             submit_job(db_session, NS, "alice", req)
         assert exc_info.value.status_code == 400
-        assert "メモリ" in exc_info.value.detail
+        assert "memory" in exc_info.value.detail
 
     def test_resource_within_max_node(self, db_session):
         """Job within node limits should be accepted."""
@@ -348,7 +357,7 @@ class TestSubmitJob:
         with pytest.raises(HTTPException) as exc_info:
             submit_job(db_session, NS, "alice", req)
         assert exc_info.value.status_code == 400
-        assert "クォータ" in exc_info.value.detail
+        assert "quota" in exc_info.value.detail
         assert "CPU" in exc_info.value.detail
 
     def test_memory_exceeds_quota(self, db_session):
@@ -372,8 +381,8 @@ class TestSubmitJob:
         with pytest.raises(HTTPException) as exc_info:
             submit_job(db_session, NS, "alice", req)
         assert exc_info.value.status_code == 400
-        assert "クォータ" in exc_info.value.detail
-        assert "メモリ" in exc_info.value.detail
+        assert "quota" in exc_info.value.detail
+        assert "memory" in exc_info.value.detail
 
     def test_gpu_exceeds_quota(self, db_session):
         """Job within node GPU but exceeding nominalQuota GPU should be rejected."""
@@ -396,7 +405,7 @@ class TestSubmitJob:
         with pytest.raises(HTTPException) as exc_info:
             submit_job(db_session, NS, "alice", req)
         assert exc_info.value.status_code == 400
-        assert "クォータ" in exc_info.value.detail
+        assert "quota" in exc_info.value.detail
         assert "GPU" in exc_info.value.detail
 
     def test_resource_within_quota_and_node(self, db_session):
@@ -838,7 +847,7 @@ class TestReset:
         _insert_job(db_session, 1, status="DELETING")
         code, body = reset(db_session, NS)
         assert code == 409
-        assert "進行中" in body["message"]
+        assert "in progress" in body["message"]
 
 
 # ── get_usage ──
@@ -1022,7 +1031,7 @@ class TestSubmitSweep:
         with pytest.raises(HTTPException) as exc_info:
             submit_sweep(db_session, NS, "alice", req)
         assert exc_info.value.status_code == 400
-        assert "メモリ" in exc_info.value.detail
+        assert "memory" in exc_info.value.detail
 
     def test_sweep_deleting_blocks(self, db_session):
         _insert_job(db_session, 1, status="DELETING")
@@ -1329,7 +1338,7 @@ class TestImageResolution:
         with pytest.raises(HTTPException) as exc_info:
             submit_job(db_session, NS, "alice", req)
         assert exc_info.value.status_code == 400
-        assert "image を解決できません" in exc_info.value.detail
+        assert "Cannot resolve image" in exc_info.value.detail
 
     def test_empty_strings_treated_as_unset(self, db_session, settings):
         patched = _settings_with_flavor_images(settings, cpu="registry/cpu-default:1.0")
@@ -1382,7 +1391,7 @@ class TestImageResolution:
         with pytest.raises(HTTPException) as exc_info:
             submit_sweep(db_session, NS, "alice", req)
         assert exc_info.value.status_code == 400
-        assert "image を解決できません" in exc_info.value.detail
+        assert "Cannot resolve image" in exc_info.value.detail
 
 
 # ── Prometheus metrics ──
@@ -1442,22 +1451,22 @@ class TestResourceLowerBounds:
     @pytest.mark.parametrize(
         "resources, message",
         [
-            ({"cpu": "0"}, "要求 CPU (0) は 0 より大きい値"),
-            ({"cpu": "0m"}, "要求 CPU (0m) は 0 より大きい値"),
-            ({"cpu": "-1"}, "要求 CPU (-1) は 0 より大きい値"),
-            ({"cpu": "-0.0001"}, "要求 CPU (-0.0001) は 0 より大きい値"),
-            ({"cpu": "abc"}, "要求 CPU (abc) の形式が不正です"),
-            ({"cpu": ""}, "要求 CPU () の形式が不正です"),
-            ({"cpu": "nan"}, "要求 CPU (nan) の形式が不正です"),
-            ({"cpu": "inf"}, "要求 CPU (inf) の形式が不正です"),
-            ({"memory": "0"}, "要求メモリ (0) は 0 より大きい値"),
-            ({"memory": "0Gi"}, "要求メモリ (0Gi) は 0 より大きい値"),
-            ({"memory": "-1"}, "要求メモリ (-1) は 0 より大きい値"),
-            ({"memory": "-1Gi"}, "要求メモリ (-1Gi) は 0 より大きい値"),
-            ({"memory": "4GB"}, "要求メモリ (4GB) の形式が不正です"),
-            ({"memory": "nanGi"}, "要求メモリ (nanGi) の形式が不正です"),
-            ({"memory": "infGi"}, "要求メモリ (infGi) の形式が不正です"),
-            ({"gpu": -1}, "要求 GPU (-1) は 0 以上"),
+            ({"cpu": "0"}, "Requested CPU (0) must be greater than 0"),
+            ({"cpu": "0m"}, "Requested CPU (0m) must be greater than 0"),
+            ({"cpu": "-1"}, "Requested CPU (-1) must be greater than 0"),
+            ({"cpu": "-0.0001"}, "Requested CPU (-0.0001) must be greater than 0"),
+            ({"cpu": "abc"}, "Requested CPU (abc) has an invalid format"),
+            ({"cpu": ""}, "Requested CPU () has an invalid format"),
+            ({"cpu": "nan"}, "Requested CPU (nan) has an invalid format"),
+            ({"cpu": "inf"}, "Requested CPU (inf) has an invalid format"),
+            ({"memory": "0"}, "Requested memory (0) must be greater than 0"),
+            ({"memory": "0Gi"}, "Requested memory (0Gi) must be greater than 0"),
+            ({"memory": "-1"}, "Requested memory (-1) must be greater than 0"),
+            ({"memory": "-1Gi"}, "Requested memory (-1Gi) must be greater than 0"),
+            ({"memory": "4GB"}, "Requested memory (4GB) has an invalid format"),
+            ({"memory": "nanGi"}, "Requested memory (nanGi) has an invalid format"),
+            ({"memory": "infGi"}, "Requested memory (infGi) has an invalid format"),
+            ({"gpu": -1}, "Requested GPU (-1) must be 0 or greater"),
         ],
     )
     def test_rejected(self, db_session, request_with, resources, message):
@@ -1477,7 +1486,7 @@ def test_set_rejects_invalid_current_value(db_session):
     with pytest.raises(HTTPException) as exc_info:
         set_single(db_session, NS, 1, **SetParams(memory="2Gi").model_dump())
     assert exc_info.value.status_code == 400
-    assert "要求 CPU (0)" in exc_info.value.detail
+    assert "Requested CPU (0)" in exc_info.value.detail
 
     set_single(db_session, NS, 1, **SetParams(cpu="2").model_dump())
     assert db_session.get(Job, (NS, 1)).cpu_millicores == 2000
@@ -1570,7 +1579,7 @@ class TestSetJob:
         with pytest.raises(HTTPException) as exc_info:
             set_single(db_session, NS, 1, cpu=None, memory=None, gpu=None, flavor="nonexistent", image=None, time_limit_seconds=None)
         assert exc_info.value.status_code == 400
-        assert "存在しません" in exc_info.value.detail
+        assert "does not exist" in exc_info.value.detail
 
     def test_set_gpu_on_cpu_flavor_rejected(self, db_session):
         db_session.execute(
@@ -1584,7 +1593,7 @@ class TestSetJob:
         with pytest.raises(HTTPException) as exc_info:
             set_single(db_session, NS, 1, cpu=None, memory=None, gpu=2, flavor=None, image=None, time_limit_seconds=None)
         assert exc_info.value.status_code == 400
-        assert "GPU をサポートしていません" in exc_info.value.detail
+        assert "does not support GPU" in exc_info.value.detail
 
     def test_set_cpu_exceeds_max_node(self, db_session):
         db_session.execute(
@@ -1677,9 +1686,9 @@ class TestSetJob:
             set_bulk(db_session, NS, [1, 2, 3, 4, 5, 999], cpu=None, memory=None, gpu=None, flavor="cpu", image=None, time_limit_seconds=None)
         assert exc_info.value.status_code == 400
         assert exc_info.value.detail.split("\n") == [
-            "バリデーションエラーのため、どのジョブも変更しませんでした",
-            "ジョブ 2, 4: flavor 'cpu' は GPU をサポートしていません",
-            "ジョブ 3: 要求 CPU (16) が flavor 'cpu' の最大ノード (8000m) を超えています",
+            "No jobs were modified because of validation errors",
+            "Jobs 2, 4: flavor 'cpu' does not support GPU",
+            "Job 3: Requested CPU (16) exceeds the maximum node capacity (8000m) for flavor 'cpu'",
         ]
 
 

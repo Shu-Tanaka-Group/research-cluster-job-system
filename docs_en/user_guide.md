@@ -224,7 +224,7 @@ Submit jobs within the resource range of the node type specified with `--flavor`
 
 ```
 $ cjob add --flavor cpu --gpu 1 -- python train.py
-Error: flavor 'cpu' does not support GPU
+Error: error (400 Bad Request): flavor 'cpu' does not support GPU
 ```
 
 An error also occurs when the CPU or memory request exceeds the **TASK LIMIT** shown by `cjob flavor info`.

@@ -585,7 +585,7 @@ class TestSetWithConcurrentChange:
     def test_validates_combination_with_concurrent_set(self, engine, gpu_node):
         _insert_job(engine, status="QUEUED", flavor="gpu", gpu=0)
 
-        with pytest.raises(HTTPException, match="GPU をサポートしていません"):
+        with pytest.raises(HTTPException, match="does not support GPU"):
             _overlap(engine, _set(flavor="cpu"), _set(gpu=2))
 
         job = _job(engine)
@@ -635,7 +635,7 @@ class TestSetWithConcurrentChange:
             )
 
         assert response.status_code == 400
-        assert "ジョブ 2: " in response.json()["detail"]
+        assert "Job 2: " in response.json()["detail"]
         assert _job(engine, 1).gpu == _job(engine, 3).gpu == 0
         assert _count(engine, JobEvent) == 0
 
