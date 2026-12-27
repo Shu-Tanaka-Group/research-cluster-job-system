@@ -15,7 +15,7 @@ The following errors may occur across all endpoints.
 | 403 | The namespace has no CJob user configuration (`cjob.io/username` annotation) | `{ "detail": "Namespace is not configured as a CJob user namespace" }` |
 | 404 | Non-existent job_id, or another user's job_id | `{ "detail": "Job not found" }` |
 | 409 | Reset in progress (submitting to a namespace that has a `DELETING` job) | `{ "detail": "Cannot submit jobs while reset is in progress. Please wait and try again." }` |
-| 429 | The active job count in the namespace has reached `MAX_QUEUED_JOBS_PER_NAMESPACE` (POST /v1/jobs, POST /v1/sweep) | `{ "detail": "Job submission limit reached (<MAX_QUEUED_JOBS_PER_NAMESPACE> jobs)" }` |
+| 429 | The active job count in the namespace has reached `MAX_QUEUED_JOBS_PER_NAMESPACE` (POST /v1/jobs, POST /v1/sweep) | `{ "detail": "The maximum number of submittable jobs (<MAX_QUEUED_JOBS_PER_NAMESPACE>) has been reached" }` |
 | 500 | Internal error such as namespace read failure | `{ "detail": "Internal server error" }` |
 | 503 | Temporary service unavailability such as DB write failure | `{ "detail": "Service temporarily unavailable" }` |
 
@@ -157,7 +157,7 @@ If `resources.gpu > 0` and the specified flavor has no `gpu_resource_name` confi
 If a value exceeding `MAX_TIME_LIMIT_SECONDS` (default 604800 = 7 days) is specified, returns 400. If a value of 0 or less is specified, also returns 400.
 
 ```json
-{ "detail": "time_limit_seconds must be 604800 seconds (7 days) or less" }
+{ "detail": "time_limit_seconds must be 604800 seconds or less" }
 ```
 
 ```json
@@ -253,7 +253,11 @@ In addition to the validation shared with `POST /v1/jobs` (resource format and l
 ```
 
 ```json
-{ "detail": "parallelism × requested CPU (20000m) exceeds the total CPU (256000m) for flavor 'cpu'" }
+{ "detail": "parallelism × requested CPU (320000m) exceeds the total CPU (256000m) for flavor 'cpu'" }
+```
+
+```json
+{ "detail": "parallelism × requested memory (819200Mi) exceeds the total memory (524288Mi) for flavor 'cpu'" }
 ```
 
 ```json

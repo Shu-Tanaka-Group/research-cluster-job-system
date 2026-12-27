@@ -12,8 +12,8 @@ CLI はこの API を呼ぶ薄いクライアントとして実装する。
 | 401 | JWT が無効・期限切れ・存在しない | `{ "detail": "Unauthorized" }` |
 | 403 | namespace に CJob ユーザー設定（`cjob.io/username` annotation）がない | `{ "detail": "Namespace is not configured as a CJob user namespace" }` |
 | 404 | 存在しない job_id、または他ユーザーの job_id | `{ "detail": "Job not found" }` |
-| 409 | リセット処理中（`DELETING` ジョブが存在する namespace への投入） | `{ "detail": "リセット処理中のためジョブを投入できません。しばらく待ってから再試行してください" }` |
-| 429 | namespace 内の active ジョブ数が `MAX_QUEUED_JOBS_PER_NAMESPACE` に到達（POST /v1/jobs, POST /v1/sweep） | `{ "detail": "投入可能なジョブ数の上限（<MAX_QUEUED_JOBS_PER_NAMESPACE>件）に達しています" }` |
+| 409 | リセット処理中（`DELETING` ジョブが存在する namespace への投入） | `{ "detail": "Cannot submit jobs while reset is in progress. Please wait and try again." }` |
+| 429 | namespace 内の active ジョブ数が `MAX_QUEUED_JOBS_PER_NAMESPACE` に到達（POST /v1/jobs, POST /v1/sweep） | `{ "detail": "The maximum number of submittable jobs (<MAX_QUEUED_JOBS_PER_NAMESPACE>) has been reached" }` |
 | 500 | namespace の読み取り失敗など内部エラー | `{ "detail": "Internal server error" }` |
 | 503 | DB 書き込み失敗など内部サービス一時不可 | `{ "detail": "Service temporarily unavailable" }` |
 
@@ -81,29 +81,29 @@ CLI はこの API を呼ぶ薄いクライアントとして実装する。
 `resources.flavor` が `RESOURCE_FLAVORS` に存在しない場合は 400 を返す。
 
 ```json
-{ "detail": "指定された flavor 'xxx' は存在しません。利用可能な flavor: cpu, gpu-a100" }
+{ "detail": "The specified flavor 'xxx' does not exist. Available flavors: cpu, gpu-a100" }
 ```
 
 `resources.cpu` / `resources.memory` が数量として解釈できない場合（`nan` / `inf` を含む）と、0 以下の場合は 400 を返す。`resources.gpu` が負の場合も 400 を返す（0 は GPU なしを表す）。この検証は、指定 flavor のノードが `node_resources` テーブルに存在しない場合にも行う。
 
 ```json
-{ "detail": "要求 CPU (abc) の形式が不正です（例: 2, 0.5, 500m）" }
+{ "detail": "Requested CPU (abc) has an invalid format (e.g., 2, 0.5, 500m)" }
 ```
 
 ```json
-{ "detail": "要求メモリ (4GB) の形式が不正です（例: 4Gi, 500Mi）" }
+{ "detail": "Requested memory (4GB) has an invalid format (e.g., 4Gi, 500Mi)" }
 ```
 
 ```json
-{ "detail": "要求 CPU (0) は 0 より大きい値で指定してください" }
+{ "detail": "Requested CPU (0) must be greater than 0" }
 ```
 
 ```json
-{ "detail": "要求メモリ (0Gi) は 0 より大きい値で指定してください" }
+{ "detail": "Requested memory (0Gi) must be greater than 0" }
 ```
 
 ```json
-{ "detail": "要求 GPU (-1) は 0 以上で指定してください" }
+{ "detail": "Requested GPU (-1) must be 0 or greater" }
 ```
 
 **下限を検証する理由**：使用量は要求値から計算するため（[database.md](database.md) §5.2 参照）、範囲外の値を受け付けると、リソースの制限と公平性の制御を回避できてしまう。
@@ -118,60 +118,60 @@ CLI はこの API を呼ぶ薄いクライアントとして実装する。
 `flavor_quotas` テーブルにデータがない場合は最大ノード allocatable のみでバリデーションする。
 
 ```json
-{ "detail": "要求 CPU (128) が flavor 'cpu' の最大ノード (64000m) を超えています" }
+{ "detail": "Requested CPU (128) exceeds the maximum node capacity (64000m) for flavor 'cpu'" }
 ```
 
 ```json
-{ "detail": "要求メモリ (2Ti) が flavor 'cpu' の最大ノード (262144Mi) を超えています" }
+{ "detail": "Requested memory (2Ti) exceeds the maximum node capacity (262144Mi) for flavor 'cpu'" }
 ```
 
 ```json
-{ "detail": "要求 CPU (128) が flavor 'cpu' のクォータ (64000m) を超えています" }
+{ "detail": "Requested CPU (128) exceeds the quota (64000m) for flavor 'cpu'" }
 ```
 
 ```json
-{ "detail": "要求メモリ (2Ti) が flavor 'cpu' のクォータ (262144Mi) を超えています" }
+{ "detail": "Requested memory (2Ti) exceeds the quota (262144Mi) for flavor 'cpu'" }
 ```
 
 `resources.gpu > 0` の場合、指定 flavor の `gpu_resource_name` が未設定（GPU なし flavor）なら 400 を返す。GPU ノードが登録されていなければ 400 を返す。要求 GPU が flavor の有効上限（`min(最大ノード GPU, nominalQuota GPU)`）を超える場合も 400 を返す。
 
 ```json
-{ "detail": "flavor 'cpu' は GPU をサポートしていません" }
+{ "detail": "flavor 'cpu' does not support GPU" }
 ```
 
 ```json
-{ "detail": "flavor 'gpu-a100' に GPU ノードが登録されていません" }
+{ "detail": "No GPU nodes registered for flavor 'gpu-a100'" }
 ```
 
 ```json
-{ "detail": "要求 GPU (8) が flavor 'gpu-a100' の最大ノード (4) を超えています" }
+{ "detail": "Requested GPU (8) exceeds the maximum node capacity (4) for flavor 'gpu-a100'" }
 ```
 
 ```json
-{ "detail": "要求 GPU (8) が flavor 'gpu-a100' のクォータ (4) を超えています" }
+{ "detail": "Requested GPU (8) exceeds the quota (4) for flavor 'gpu-a100'" }
 ```
 
 `time_limit_seconds` は省略可能。省略時はサーバ側デフォルト（ConfigMap: `DEFAULT_TIME_LIMIT_SECONDS`、デフォルト 86400 = 24時間）を使用する。
 `MAX_TIME_LIMIT_SECONDS`（デフォルト 604800 = 7日）を超える値を指定した場合は 400 を返す。0 以下の値を指定した場合も 400 を返す。
 
 ```json
-{ "detail": "time_limit_seconds は 604800 秒（7日）以下で指定してください" }
+{ "detail": "time_limit_seconds must be 604800 seconds or less" }
 ```
 
 ```json
-{ "detail": "time_limit_seconds は 1 以上で指定してください" }
+{ "detail": "time_limit_seconds must be 1 or greater" }
 ```
 
 `command` が空文字の場合は 400 を返す。
 
 ```json
-{ "detail": "command は空にできません" }
+{ "detail": "command cannot be empty" }
 ```
 
 `image` / flavor 既定イメージ / `fallback_image` のいずれからも Job Pod のイメージを解決できない場合は 400 を返す（§2.2 参照）。
 
 ```json
-{ "detail": "image を解決できません。--image で指定するか、flavor 'cpu' に既定イメージを設定するか、CJOB_IMAGE / JUPYTER_IMAGE を設定してください" }
+{ "detail": "Cannot resolve image. Specify it with --image, set a default image on flavor 'cpu', or set CJOB_IMAGE / JUPYTER_IMAGE" }
 ```
 
 namespace のジョブ総数（QUEUED / DISPATCHING / DISPATCHED / HELD / CANCELLED の合計）が
@@ -181,13 +181,13 @@ CANCELLED ジョブを含めることで、cancel → 再投入の無制限サ�
 上限に達した場合は `cjob delete` で CANCELLED ジョブを削除してから再投入すること。
 
 ```json
-{ "detail": "投入可能なジョブ数の上限（500件）に達しています" }
+{ "detail": "The maximum number of submittable jobs (500) has been reached" }
 ```
 
 namespace に `DELETING` 状態のジョブが1件でも存在する場合は 409 を返す（リセット処理中）。
 
 ```json
-{ "detail": "リセット処理中のためジョブを投入できません。しばらく待ってから再試行してください" }
+{ "detail": "Cannot submit jobs while reset is in progress. Please wait and try again." }
 ```
 
 ジョブ数と `DELETING` の確認は、namespace のロックを取ってから行う（§14 参照）。
@@ -243,19 +243,23 @@ CLI が受け付ける `_INDEX_` プレースホルダーは CLI クライアン
 - `parallelism × Pod リソース` が指定 flavor の有効上限（`min(allocatable 合計, nominalQuota)`）を超える → 400
 
 ```json
-{ "detail": "completions は 1 以上 1000 以下で指定してください" }
+{ "detail": "completions must be between 1 and 1000" }
 ```
 
 ```json
-{ "detail": "parallelism は 1 以上 completions 以下で指定してください" }
+{ "detail": "parallelism must be between 1 and completions" }
 ```
 
 ```json
-{ "detail": "parallelism × 要求 CPU (20000m) が flavor 'cpu' の CPU 合計 (256000m) を超えています" }
+{ "detail": "parallelism × requested CPU (320000m) exceeds the total CPU (256000m) for flavor 'cpu'" }
 ```
 
 ```json
-{ "detail": "parallelism × 要求 GPU (8) が flavor 'gpu-a100' の GPU 合計 (4) を超えています" }
+{ "detail": "parallelism × requested memory (819200Mi) exceeds the total memory (524288Mi) for flavor 'cpu'" }
+```
+
+```json
+{ "detail": "parallelism × requested GPU (8) exceeds the total GPU (4) for flavor 'gpu-a100'" }
 ```
 
 ## 2.2 image の解決順序
@@ -664,7 +668,7 @@ image が変更された場合、`SET` イベントの `payload_json` にも `im
 バリデーションは指定フィールドと未指定フィールドの現在値をマージした状態に対して行う。バリデーションルールは §2（POST /v1/jobs）と同じ（flavor 存在チェック、リソースの形式と下限、CPU/メモリ上限、GPU 互換性、time_limit 範囲）。未指定フィールドの現在値も検証の対象になる。
 
 ```json
-{ "detail": "変更するパラメータを1つ以上指定してください" }
+{ "detail": "Please specify at least one parameter to modify" }
 ```
 
 ### エラーレスポンス
@@ -729,7 +733,7 @@ FOR NO KEY UPDATE;
 
 ```json
 {
-  "detail": "バリデーションエラーのため、どのジョブも変更しませんでした\nジョブ 3, 7: flavor 'cpu' は GPU をサポートしていません\nジョブ 12: 要求 CPU (64) が flavor 'cpu' の最大ノード (32000m) を超えています"
+  "detail": "No jobs were modified because of validation errors\nJobs 3, 7: flavor 'cpu' does not support GPU\nJob 12: Requested CPU (64) exceeds the maximum node capacity (32000m) for flavor 'cpu'"
 }
 ```
 
@@ -825,7 +829,7 @@ reset と投入（`POST /v1/jobs` / `POST /v1/sweep`）は、どちらも「確�
 
 ```json
 {
-  "message": "完了していないジョブがあるためリセットできません",
+  "message": "Cannot reset because there are incomplete jobs",
   "blocking_job_ids": [3, 7, 12]
 }
 ```
@@ -834,7 +838,7 @@ reset と投入（`POST /v1/jobs` / `POST /v1/sweep`）は、どちらも「確�
 
 ```json
 {
-  "message": "リセット処理が進行中のため再実行できません。しばらく待ってから再試行してください"
+  "message": "Cannot re-run reset because a reset is in progress. Please wait and try again."
 }
 ```
 

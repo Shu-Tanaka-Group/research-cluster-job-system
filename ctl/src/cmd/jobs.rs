@@ -258,7 +258,7 @@ pub async fn status(client: &Client, namespace: &str, job_id: i32) -> Result<()>
         if let Some(sa) = started_at {
             let elapsed = chrono::Utc::now().signed_duration_since(sa).num_seconds() as i32;
             let remaining = (time_limit_seconds - elapsed).max(0);
-            println!("time_limit:    {} (残り {})", time_limit_display, format_duration(remaining));
+            println!("time_limit:    {} ({} remaining)", time_limit_display, format_duration(remaining));
         } else {
             println!("time_limit:    {}", time_limit_display);
         }

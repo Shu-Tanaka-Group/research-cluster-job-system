@@ -222,7 +222,7 @@ cjob sweep -n 10 --parallel 2 --flavor gpu --gpu 1 -- python train.py --trial _I
 
 ```
 $ cjob add --flavor cpu --gpu 1 -- python train.py
-Error: flavor 'cpu' は GPU をサポートしていません
+Error: error (400 Bad Request): flavor 'cpu' does not support GPU
 ```
 
 CPU やメモリの要求量が `cjob flavor info` で表示される **TASK LIMIT** を超える場合もエラーになります。
@@ -426,9 +426,9 @@ cjob set $(cjob list --status QUEUED --flavor cpu --format ids) --flavor cpu-sub
 
 ```
 $ cjob set 1-12 --flavor cpu
-Error: error (400 Bad Request): バリデーションエラーのため、どのジョブも変更しませんでした
-ジョブ 3, 7: flavor 'cpu' は GPU をサポートしていません
-ジョブ 12: 要求 CPU (64) が flavor 'cpu' の最大ノード (32000m) を超えています
+Error: error (400 Bad Request): No jobs were modified because of validation errors
+Jobs 3, 7: flavor 'cpu' does not support GPU
+Job 12: Requested CPU (64) exceeds the maximum node capacity (32000m) for flavor 'cpu'
 ```
 
 ## 6. プログラムが使う CPU コア数と `--cpu` の合わせ方

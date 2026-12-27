@@ -74,12 +74,12 @@ def _parse_positive(
     except (ValueError, OverflowError):  # OverflowError: "inf" and huge numbers
         raise HTTPException(
             status_code=400,
-            detail=f"{label} ({value}) の形式が不正です（例: {examples}）",
+            detail=f"{label} ({value}) has an invalid format (e.g., {examples})",
         ) from None
     if parsed <= 0:
         raise HTTPException(
             status_code=400,
-            detail=f"{label} ({value}) は 0 より大きい値で指定してください",
+            detail=f"{label} ({value}) must be greater than 0",
         )
     return parsed
 
@@ -102,18 +102,18 @@ def _validate_resources(
         available = ", ".join(f.name for f in settings.flavors)
         raise HTTPException(
             status_code=400,
-            detail=f"指定された flavor '{flavor}' は存在しません。利用可能な flavor: {available}",
+            detail=f"The specified flavor '{flavor}' does not exist. Available flavors: {available}",
         )
 
     # Check format and lower bounds. Usage is computed from the requested values, so
     # out-of-range values would bypass resource limits and fair sharing
     # (docs/architecture/api.md section 2).
-    req_cpu = _parse_positive("要求 CPU", cpu, parse_cpu_millicores, "2, 0.5, 500m")
-    req_mem = _parse_positive("要求メモリ", memory, parse_memory_mib, "4Gi, 500Mi")
+    req_cpu = _parse_positive("Requested CPU", cpu, parse_cpu_millicores, "2, 0.5, 500m")
+    req_mem = _parse_positive("Requested memory", memory, parse_memory_mib, "4Gi, 500Mi")
     if gpu < 0:
         raise HTTPException(
             status_code=400,
-            detail=f"要求 GPU ({gpu}) は 0 以上で指定してください",
+            detail=f"Requested GPU ({gpu}) must be 0 or greater",
         )
 
     # Check resource exceeds max node allocatable (per-flavor)
@@ -136,31 +136,31 @@ def _validate_resources(
 
     if max_resources and max_resources["max_cpu"] is not None:
         effective_cpu = max_resources["max_cpu"]
-        cpu_source = "最大ノード"
+        cpu_source = "maximum node capacity"
         effective_memory = max_resources["max_memory"]
-        memory_source = "最大ノード"
+        memory_source = "maximum node capacity"
 
         if quota_row:
             quota_cpu = parse_cpu_millicores(quota_row["cpu"])
             quota_mem = parse_memory_mib(quota_row["memory"])
             if quota_cpu < effective_cpu:
                 effective_cpu = quota_cpu
-                cpu_source = "クォータ"
+                cpu_source = "quota"
             if quota_mem < effective_memory:
                 effective_memory = quota_mem
-                memory_source = "クォータ"
+                memory_source = "quota"
 
         if req_cpu > effective_cpu:
             raise HTTPException(
                 status_code=400,
-                detail=f"要求 CPU ({cpu}) が flavor '{flavor}' の{cpu_source} "
-                       f"({effective_cpu}m) を超えています",
+                detail=f"Requested CPU ({cpu}) exceeds the {cpu_source} "
+                       f"({effective_cpu}m) for flavor '{flavor}'",
             )
         if req_mem > effective_memory:
             raise HTTPException(
                 status_code=400,
-                detail=f"要求メモリ ({memory}) が flavor '{flavor}' の{memory_source} "
-                       f"({effective_memory}Mi) を超えています",
+                detail=f"Requested memory ({memory}) exceeds the {memory_source} "
+                       f"({effective_memory}Mi) for flavor '{flavor}'",
             )
 
     # Check GPU resource
@@ -168,38 +168,38 @@ def _validate_resources(
         if flavor_def.gpu_resource_name is None:
             raise HTTPException(
                 status_code=400,
-                detail=f"flavor '{flavor}' は GPU をサポートしていません",
+                detail=f"flavor '{flavor}' does not support GPU",
             )
         max_gpu = max_resources["max_gpu"] if max_resources and max_resources["max_gpu"] is not None else 0
         if max_gpu == 0:
             raise HTTPException(
                 status_code=400,
-                detail=f"flavor '{flavor}' に GPU ノードが登録されていません",
+                detail=f"No GPU nodes registered for flavor '{flavor}'",
             )
         effective_gpu = max_gpu
-        gpu_source = "最大ノード"
+        gpu_source = "maximum node capacity"
         if quota_row:
             quota_gpu = int(quota_row["gpu"])
             if quota_gpu < effective_gpu:
                 effective_gpu = quota_gpu
-                gpu_source = "クォータ"
+                gpu_source = "quota"
         if gpu > effective_gpu:
             raise HTTPException(
                 status_code=400,
-                detail=f"要求 GPU ({gpu}) が flavor '{flavor}' の{gpu_source} "
-                       f"({effective_gpu}) を超えています",
+                detail=f"Requested GPU ({gpu}) exceeds the {gpu_source} "
+                       f"({effective_gpu}) for flavor '{flavor}'",
             )
 
     # Validate time_limit bounds
     if time_limit_seconds > settings.MAX_TIME_LIMIT_SECONDS:
         raise HTTPException(
             status_code=400,
-            detail=f"time_limit_seconds は {settings.MAX_TIME_LIMIT_SECONDS} 秒（7日）以下で指定してください",
+            detail=f"time_limit_seconds must be {settings.MAX_TIME_LIMIT_SECONDS} seconds or less",
         )
     if time_limit_seconds <= 0:
         raise HTTPException(
             status_code=400,
-            detail="time_limit_seconds は 1 以上で指定してください",
+            detail="time_limit_seconds must be 1 or greater",
         )
 
 
@@ -228,7 +228,7 @@ def _validate_common(
     if deleting_count > 0:
         raise HTTPException(
             status_code=409,
-            detail="リセット処理中のためジョブを投入できません。しばらく待ってから再試行してください",
+            detail="Cannot submit jobs while reset is in progress. Please wait and try again.",
         )
 
     # Check job count limit
@@ -241,7 +241,7 @@ def _validate_common(
     if job_count >= settings.MAX_QUEUED_JOBS_PER_NAMESPACE:
         raise HTTPException(
             status_code=429,
-            detail=f"投入可能なジョブ数の上限（{settings.MAX_QUEUED_JOBS_PER_NAMESPACE}件）に達しています",
+            detail=f"The maximum number of submittable jobs ({settings.MAX_QUEUED_JOBS_PER_NAMESPACE}) has been reached",
         )
 
     # Validate resources, GPU, and time limit
@@ -273,8 +273,8 @@ def _resolve_image(flavor: str, image: str | None, fallback_image: str | None) -
     raise HTTPException(
         status_code=400,
         detail=(
-            f"image を解決できません。--image で指定するか、flavor '{flavor}' に既定イメージを設定するか、"
-            "CJOB_IMAGE / JUPYTER_IMAGE を設定してください"
+            f"Cannot resolve image. Specify it with --image, set a default image on flavor '{flavor}', "
+            "or set CJOB_IMAGE / JUPYTER_IMAGE"
         ),
     )
 
@@ -285,7 +285,7 @@ def submit_job(
     from fastapi import HTTPException
 
     if not req.command:
-        raise HTTPException(status_code=400, detail="command は空にできません")
+        raise HTTPException(status_code=400, detail="command cannot be empty")
 
     settings = get_settings()
     time_limit, flavor = _validate_common(session, namespace, req.resources, req.time_limit_seconds)
@@ -338,7 +338,7 @@ def submit_sweep(
     from fastapi import HTTPException
 
     if not req.command:
-        raise HTTPException(status_code=400, detail="command は空にできません")
+        raise HTTPException(status_code=400, detail="command cannot be empty")
 
     settings = get_settings()
     time_limit, flavor = _validate_common(session, namespace, req.resources, req.time_limit_seconds)
@@ -348,13 +348,13 @@ def submit_sweep(
     if req.completions < 1 or req.completions > settings.MAX_SWEEP_COMPLETIONS:
         raise HTTPException(
             status_code=400,
-            detail=f"completions は 1 以上 {settings.MAX_SWEEP_COMPLETIONS} 以下で指定してください",
+            detail=f"completions must be between 1 and {settings.MAX_SWEEP_COMPLETIONS}",
         )
 
     if req.parallelism < 1 or req.parallelism > req.completions:
         raise HTTPException(
             status_code=400,
-            detail="parallelism は 1 以上 completions 以下で指定してください",
+            detail="parallelism must be between 1 and completions",
         )
 
     # Check parallelism * per_pod_resource <= flavor total (capped by nominalQuota)
@@ -392,14 +392,14 @@ def submit_sweep(
         if total_cpu > effective_total_cpu:
             raise HTTPException(
                 status_code=400,
-                detail=f"parallelism × 要求 CPU ({total_cpu}m) が flavor '{flavor}' の CPU 合計 "
-                       f"({effective_total_cpu}m) を超えています",
+                detail=f"parallelism × requested CPU ({total_cpu}m) exceeds the total CPU "
+                       f"({effective_total_cpu}m) for flavor '{flavor}'",
             )
         if total_mem > effective_total_mem:
             raise HTTPException(
                 status_code=400,
-                detail=f"parallelism × 要求メモリ ({total_mem}Mi) が flavor '{flavor}' のメモリ合計 "
-                       f"({effective_total_mem}Mi) を超えています",
+                detail=f"parallelism × requested memory ({total_mem}Mi) exceeds the total memory "
+                       f"({effective_total_mem}Mi) for flavor '{flavor}'",
             )
 
     if req.resources.gpu > 0 and flavor_totals:
@@ -412,8 +412,8 @@ def submit_sweep(
         if effective_gpu == 0 or total_gpu > effective_gpu:
             raise HTTPException(
                 status_code=400,
-                detail=f"parallelism × 要求 GPU ({total_gpu}) が flavor '{flavor}' の GPU 合計 "
-                       f"({effective_gpu}) を超えています",
+                detail=f"parallelism × requested GPU ({total_gpu}) exceeds the total GPU "
+                       f"({effective_gpu}) for flavor '{flavor}'",
             )
 
     # Allocate job_id
@@ -835,9 +835,10 @@ def set_bulk(
                 new_images.add(result["image"])
 
     if failed:
-        lines = ["バリデーションエラーのため、どのジョブも変更しませんでした"]
+        lines = ["No jobs were modified because of validation errors"]
         for reason, ids in failed.items():
-            lines.append(f"ジョブ {', '.join(map(str, ids))}: {reason}")
+            label = "Job" if len(ids) == 1 else "Jobs"
+            lines.append(f"{label} {', '.join(map(str, ids))}: {reason}")
         raise HTTPException(status_code=400, detail="\n".join(lines))
 
     # Every job receives the same flavor/image, so a change can only produce a
@@ -909,7 +910,7 @@ def reset(session: Session, namespace: str) -> tuple[int, dict]:
     )
     if deleting_count > 0:
         return 409, {
-            "message": "リセット処理が進行中のため再実行できません。しばらく待ってから再試行してください"
+            "message": "Cannot re-run reset because a reset is in progress. Please wait and try again."
         }
 
     # Check for active jobs
@@ -920,7 +921,7 @@ def reset(session: Session, namespace: str) -> tuple[int, dict]:
     )
     if active_jobs:
         return 409, {
-            "message": "完了していないジョブがあるためリセットできません",
+            "message": "Cannot reset because there are incomplete jobs",
             "blocking_job_ids": [j.job_id for j in active_jobs],
         }
 

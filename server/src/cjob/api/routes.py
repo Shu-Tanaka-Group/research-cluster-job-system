@@ -246,7 +246,7 @@ def post_set_single(
         v is None
         for v in [req.cpu, req.memory, req.gpu, req.flavor, req.image, req.time_limit_seconds]
     ):
-        raise HTTPException(status_code=400, detail="変更するパラメータを1つ以上指定してください")
+        raise HTTPException(status_code=400, detail="Please specify at least one parameter to modify")
     result = set_single(
         session, namespace, job_id, req.cpu, req.memory, req.gpu, req.flavor, req.image,
         req.time_limit_seconds,
@@ -268,7 +268,7 @@ def post_set_bulk(
         v is None
         for v in [req.cpu, req.memory, req.gpu, req.flavor, req.image, req.time_limit_seconds]
     ):
-        raise HTTPException(status_code=400, detail="変更するパラメータを1つ以上指定してください")
+        raise HTTPException(status_code=400, detail="Please specify at least one parameter to modify")
     return set_bulk(
         session, namespace, req.job_ids, req.cpu, req.memory, req.gpu, req.flavor, req.image,
         req.time_limit_seconds,
