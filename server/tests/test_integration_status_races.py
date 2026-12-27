@@ -1,16 +1,18 @@
 """Integration tests for concurrent job status changes on real PostgreSQL.
 
 The Watcher and the Submit API must not overwrite a status that another
-connection committed after they read the job (watcher.md §3, api.md §5 and §11), and
-submissions must not slip into a reset (api.md §14). Row locks behave
-differently on SQLite, so these tests need PostgreSQL.
+connection committed after they read the job (watcher.md §3, api.md §5 and §11),
+submissions must not slip into a reset (api.md §14), and the Dispatcher must skip
+jobs deleted during its cycle (dispatcher.md §2.3). Row locks behave differently
+on SQLite, so these tests need PostgreSQL.
 """
 
+import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
@@ -33,6 +35,7 @@ from cjob.api.services import (
     submit_job,
     submit_sweep,
 )
+from cjob.dispatcher import main as dispatcher_main
 from cjob.metrics import JOBS_COMPLETED_TOTAL, JOBS_UNSCHEDULABLE_REQUEUED_TOTAL
 from cjob.models import Base, Job, JobEvent, NamespaceDailyUsage, NodeResource
 from cjob.watcher.reconciler import (
@@ -137,9 +140,11 @@ def _set_status(engine, status, job_id=1):
         )
 
 
-def _delete(engine):
+def _delete(engine, job_id=1):
     with engine.begin() as conn:
-        conn.execute(text("DELETE FROM jobs WHERE job_id = 1"))
+        conn.execute(
+            text("DELETE FROM jobs WHERE job_id = :job_id"), {"job_id": job_id}
+        )
 
 
 @pytest.fixture()
@@ -387,6 +392,77 @@ class TestWatcherRowLocks:
         assert waited == [True]
         delete_k8s_job.assert_called_once()
         assert _job(engine, 1).status == "DELETING"
+
+
+# ── Dispatcher ──
+
+
+class TestDispatcherSkipsDeletedJob:
+    """Job 2 is deleted while the Dispatcher works through jobs 1 to 3."""
+
+    @pytest.fixture(autouse=True)
+    def queued_jobs(self, engine):
+        for job_id in (1, 2, 3):
+            _insert_job(
+                engine, job_id, status="QUEUED", k8s_job_name=None, dispatched_at=None
+            )
+
+    def _run_cycle_and_check(self, engine, settings, caplog, during_job_1):
+        """Run one main loop cycle and check that only job 2 is skipped.
+
+        ``during_job_1`` is called while the K8s Job of job 1 is created.
+        """
+        created = []
+
+        def create_k8s_job(manifest):
+            created.append(manifest.metadata.labels["cjob.io/job-id"])
+            if created == ["1"]:
+                during_job_1()
+            return manifest.metadata.name
+
+        def stop(_seconds):
+            dispatcher_main._shutdown = True
+
+        with (
+            patch.multiple(
+                dispatcher_main,
+                _shutdown=False,
+                LIVENESS_PATH=MagicMock(),
+                get_settings=lambda: settings,
+                k8s_config=MagicMock(),
+                start_http_server=MagicMock(),
+                signal=MagicMock(),
+                create_session=lambda: Session(engine),
+                create_k8s_job=create_k8s_job,
+            ),
+            patch.object(dispatcher_main.time, "sleep", stop),
+        ):
+            dispatcher_main.run()
+
+        assert created == ["1", "3"]
+        assert _job(engine, 1).status == "DISPATCHED"
+        assert _job(engine, 2) is None
+        assert _job(engine, 3).status == "DISPATCHED"
+        # Deleting a job is a normal operation, so it must not look like an error.
+        assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+    def test_deleted_before_cas(self, engine, pg_settings, caplog):
+        self._run_cycle_and_check(
+            engine, pg_settings, caplog, lambda: _delete(engine, 2)
+        )
+
+    def test_deleted_after_cas(self, engine, race, pg_settings, caplog):
+        status_at_deletion = []
+
+        def delete():
+            status_at_deletion.append(_job(engine, 2).status)
+            _delete(engine, 2)
+
+        # The next time the Dispatcher loads a job is after the CAS of job 2.
+        self._run_cycle_and_check(
+            engine, pg_settings, caplog, lambda: race(delete, before="SELECT jobs.")
+        )
+        assert status_at_deletion == ["DISPATCHING"]
 
 
 # ── Submit API ──

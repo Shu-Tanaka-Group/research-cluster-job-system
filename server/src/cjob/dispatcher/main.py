@@ -46,12 +46,10 @@ def _handle_signal(signum, frame):
     _shutdown = True
 
 
-def dispatch_one(session, job, settings):
+def dispatch_one(session, ns, jid, settings):
     """Dispatch a single job: CAS -> create K8s Job -> update DB."""
-    ns, jid = job.namespace, job.job_id
-
     if not cas_update_to_dispatching(session, ns, jid):
-        logger.debug("CAS failed for %s/%d (likely cancelled)", ns, jid)
+        logger.debug("CAS failed for %s/%d (likely cancelled or deleted)", ns, jid)
         session.commit()
         return
     # Commit CAS so that DISPATCHING survives rollback in error handlers.
@@ -61,6 +59,10 @@ def dispatch_one(session, job, settings):
     session.commit()
 
     try:
+        job = session.get(Job, (ns, jid))
+        if job is None:
+            logger.debug("%s/%d was cancelled and deleted after CAS", ns, jid)
+            return
         k8s_job_name = create_k8s_job(build_k8s_job(job, settings))
         mark_dispatched(session, ns, jid, k8s_job_name)
         session.commit()
@@ -146,10 +148,14 @@ def run():
             candidates = candidates[:settings.DISPATCH_BATCH_SIZE]
             if candidates:
                 logger.info("Found %d dispatchable jobs", len(candidates))
-            for job in candidates:
+            # Do not touch the ORM objects in the loop: each commit expires them,
+            # and reloading one whose row was deleted aborts the whole cycle
+            # (dispatcher.md §2.3).
+            keys = [(job.namespace, job.job_id) for job in candidates]
+            for namespace, job_id in keys:
                 if _shutdown:
                     break
-                dispatch_one(session, job, settings)
+                dispatch_one(session, namespace, job_id, settings)
                 # Touch per job so that the probe threshold does not depend on
                 # DISPATCH_BATCH_SIZE (dispatcher.md §2.1).
                 LIVENESS_PATH.touch()
