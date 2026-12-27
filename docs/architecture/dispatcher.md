@@ -277,26 +277,28 @@ class Dispatcher:
             candidates = filter_by_node_capacity(session, candidates, settings)
             # フィルタ通過後の先頭 DISPATCH_BATCH_SIZE 件に絞り込む（1サイクルの dispatch 数上限）
             candidates = candidates[:self.batch_size]
-            for job in candidates:
-                self.dispatch(job)
+            # 行が処理中に削除されても参照できるように、キーだけを先に取り出す
+            keys = [(job.namespace, job.job_id) for job in candidates]
+            for namespace, job_id in keys:
+                self.dispatch(namespace, job_id)
                 touch("/tmp/liveness")   # §2.1 参照
             touch("/tmp/liveness")
             time.sleep(self.check_interval)
 
-    def dispatch(self, job):
+    def dispatch(self, namespace, job_id):
         # WHERE status='QUEUED' 条件付き UPDATE で CAS（Compare And Swap）
-        # スキャン後・UPDATE 前に cancel API が CANCELLED に更新していた場合、
+        # スキャン後・UPDATE 前に cancel API が CANCELLED に更新していた場合や、
+        # 続けて delete API が行を削除していた場合は、
         # WHERE status='QUEUED' にマッチしないため updated_rows=0 となりスキップできる
         updated_rows = db.execute("""
             UPDATE jobs SET status = 'DISPATCHING'
             WHERE namespace = :namespace
               AND job_id    = :job_id
               AND status    = 'QUEUED'
-        """, namespace=job.namespace, job_id=job.job_id)
+        """, namespace=namespace, job_id=job_id)
 
         if updated_rows == 0:
-            # cancel API が先に CANCELLED に更新していた → スキップ
-            return
+            return   # スキップ
 
         # CAS をコミットしてから K8s Job を作成する。
         # これにより、create_job() が例外を投げた際の rollback で
@@ -306,12 +308,17 @@ class Dispatcher:
 
         # DISPATCHING への更新が確定したので続行
         try:
+            # K8s Job の作成に使う行を読み込む
+            job = db.get_job(namespace, job_id)
+            if job is None:
+                # CAS のコミット後にキャンセルと削除が行われた → スキップ
+                return
             k8s.create_job(job)
             # AND status='DISPATCHING' 条件により CANCELLED を上書きしない
             # updated_rows == 0 の場合は status が CANCELLED のまま維持され、
             # Watcher が次のサイクルで CANCELLED ジョブの K8s Job を削除する（watcher.md §3 Step 5）
             db.update_status(
-                job.namespace, job.job_id, "DISPATCHED", condition_status="DISPATCHING"
+                namespace, job_id, "DISPATCHED", condition_status="DISPATCHING"
             )
         except TemporaryK8sError:
             # §2.2 の再試行処理
@@ -320,15 +327,25 @@ class Dispatcher:
             # AND status='DISPATCHING' 条件により CANCELLED を上書きしない
             # updated_rows == 0 は cancel API が CANCELLED に更新済みのためスキップ
             db.update_status(
-                job.namespace, job.job_id, "FAILED", condition_status="DISPATCHING"
+                namespace, job_id, "FAILED", condition_status="DISPATCHING"
             )
         except Exception:
             # build_k8s_job() の ValueError やネットワーク例外等の未捕捉例外でも
             # ジョブを FAILED に遷移させ、DISPATCHING のまま滞留することを防ぐ
             db.update_status(
-                job.namespace, job.job_id, "FAILED", condition_status="DISPATCHING"
+                namespace, job_id, "FAILED", condition_status="DISPATCHING"
             )
 ```
+
+**処理中に行が削除された場合:** dispatch は 1 件ずつコミットしながら進むため、後の候補ほど、取得から処理までの間にユーザーがキャンセルと削除（`cjob cancel` → `cjob delete`）を終えている可能性がある。これはユーザーの正常な操作であるため、エラーとして扱わず、そのジョブだけをスキップして残りの候補の dispatch を続ける。
+
+| 行が削除された時点 | 動作 |
+|---|---|
+| CAS の前 | CAS の更新件数が 0 になり、キャンセルされた場合と同じくスキップする |
+| CAS のコミット後、行の読み込み前 | 行がないため、K8s Job を作成せずにスキップする |
+| 行の読み込み後 | K8s Job は作成されるが、`DISPATCHED` への更新は 0 件になる。残った K8s Job は Watcher が orphan Job として削除する（[watcher.md](watcher.md) §3 ステップ 7） |
+
+候補の ORM オブジェクトをループ内で参照してはならない。SQLAlchemy はコミットのたびに読み込み済みのオブジェクトを無効にし、次の参照時に行を読み直す。行が削除されていると例外（`ObjectDeletedError`）が発生し、サイクル全体が中断して残りの候補が次のサイクルまで dispatch されない。
 
 ### 2.4 隙間充填（Gap Filling）
 

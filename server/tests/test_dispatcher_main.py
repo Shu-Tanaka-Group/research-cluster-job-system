@@ -39,7 +39,7 @@ class TestDispatchOneRetryInterval:
         job = Job(namespace=NS, job_id=JOB_ID, status="DISPATCHING", retry_count=0)
         session = MagicMock()
         session.get.return_value = job
-        main.dispatch_one(session, job, self.SETTINGS)
+        main.dispatch_one(session, NS, JOB_ID, self.SETTINGS)
         return session
 
     def test_quota_race_defers_for_twice_the_sync_interval(self, helpers):
@@ -61,8 +61,8 @@ class TestLivenessTouch:
         """Run one main loop cycle and return the order of dispatches and touches."""
         events = []
 
-        def dispatch(session, job, settings):
-            events.append(f"dispatch {job.job_id}")
+        def dispatch(session, namespace, job_id, settings):
+            events.append(f"dispatch {job_id}")
             if dispatch_error is not None:
                 raise dispatch_error
 

@@ -279,26 +279,28 @@ class Dispatcher:
             candidates = filter_by_node_capacity(session, candidates, settings)
             # Trim to first DISPATCH_BATCH_SIZE after filtering (cap on dispatches per cycle)
             candidates = candidates[:self.batch_size]
-            for job in candidates:
-                self.dispatch(job)
+            # Extract only the keys first, so that they stay usable even if a row is deleted during processing
+            keys = [(job.namespace, job.job_id) for job in candidates]
+            for namespace, job_id in keys:
+                self.dispatch(namespace, job_id)
                 touch("/tmp/liveness")   # See §2.1
             touch("/tmp/liveness")
             time.sleep(self.check_interval)
 
-    def dispatch(self, job):
+    def dispatch(self, namespace, job_id):
         # CAS (Compare And Swap) via conditional UPDATE with WHERE status='QUEUED'
         # If the cancel API updates to CANCELLED between scan and UPDATE,
+        # or the delete API then also deletes the row,
         # WHERE status='QUEUED' will not match, resulting in updated_rows=0, allowing skip
         updated_rows = db.execute("""
             UPDATE jobs SET status = 'DISPATCHING'
             WHERE namespace = :namespace
               AND job_id    = :job_id
               AND status    = 'QUEUED'
-        """, namespace=job.namespace, job_id=job.job_id)
+        """, namespace=namespace, job_id=job_id)
 
         if updated_rows == 0:
-            # cancel API already updated to CANCELLED → skip
-            return
+            return   # skip
 
         # Commit the CAS before creating the K8s Job.
         # This ensures that if create_job() raises an exception, rollback does not
@@ -308,12 +310,17 @@ class Dispatcher:
 
         # Proceed after DISPATCHING update is confirmed
         try:
+            # Load the row used to create the K8s Job
+            job = db.get_job(namespace, job_id)
+            if job is None:
+                # Cancelled and deleted after the CAS commit → skip
+                return
             k8s.create_job(job)
             # AND status='DISPATCHING' condition prevents overwriting CANCELLED
             # If updated_rows == 0, status remains CANCELLED and
             # Watcher deletes the CANCELLED job's K8s Job in the next cycle (watcher.md §3 Step 5)
             db.update_status(
-                job.namespace, job.job_id, "DISPATCHED", condition_status="DISPATCHING"
+                namespace, job_id, "DISPATCHED", condition_status="DISPATCHING"
             )
         except TemporaryK8sError:
             # Retry handling from §2.2
@@ -322,15 +329,25 @@ class Dispatcher:
             # AND status='DISPATCHING' condition prevents overwriting CANCELLED
             # updated_rows == 0 means cancel API already updated to CANCELLED, skip
             db.update_status(
-                job.namespace, job.job_id, "FAILED", condition_status="DISPATCHING"
+                namespace, job_id, "FAILED", condition_status="DISPATCHING"
             )
         except Exception:
             # Even for uncaught exceptions like ValueError in build_k8s_job() or network errors,
             # transition the job to FAILED to prevent it from stalling in DISPATCHING
             db.update_status(
-                job.namespace, job.job_id, "FAILED", condition_status="DISPATCHING"
+                namespace, job_id, "FAILED", condition_status="DISPATCHING"
             )
 ```
+
+**When a row is deleted during processing:** Dispatch commits one job at a time, so the later a candidate is in the list, the more likely it is that the user has finished cancelling and deleting the job (`cjob cancel` → `cjob delete`) between the fetch and the processing. Since this is a normal user operation, it is not treated as an error: only that job is skipped, and dispatch of the remaining candidates continues.
+
+| When the row is deleted | Behavior |
+|---|---|
+| Before the CAS | The CAS updates 0 rows, and the job is skipped in the same way as when it was cancelled |
+| After the CAS commit, before the row is loaded | There is no row, so the job is skipped without creating a K8s Job |
+| After the row is loaded | The K8s Job is created, but the update to `DISPATCHED` affects 0 rows. The Watcher deletes the remaining K8s Job as an orphan Job ([watcher.md](watcher.md) §3 Step 7) |
+
+The ORM objects of the candidates must not be referenced inside the loop. SQLAlchemy expires the loaded objects on every commit and reloads the row on the next reference. If the row has been deleted, an exception (`ObjectDeletedError`) is raised, which aborts the whole cycle and leaves the remaining candidates undispatched until the next cycle.
 
 ### 2.4 Gap Filling
 
