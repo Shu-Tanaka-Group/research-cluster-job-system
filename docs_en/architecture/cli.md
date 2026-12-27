@@ -167,7 +167,7 @@ cjob delete --all
 |---|---|---|
 | `-n <count>` | Required | Total number of tasks (completions). Upper limit is server-side `MAX_SWEEP_COMPLETIONS` (default 1000) |
 | `--parallel <n>` | Optional | Concurrency (parallelism). Default 1 |
-| `--time-limit <duration>` | Optional | Time limit for the **entire** sweep. Server-side default when omitted |
+| `--time-limit <duration>` | Optional | Time limit for the **entire** sweep (from the start of the first task until all tasks finish). Server-side default when omitted |
 | `--cpu <cpu>` | Optional | CPU resource. Default "1" |
 | `--memory <memory>` | Optional | Memory resource. Default "1Gi" |
 | `--gpu <N>` | Optional | Number of GPUs. Default 0 (no GPU) |

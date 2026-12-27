@@ -442,10 +442,12 @@ def _confirmed_unstarted(kj: LightK8sJob, pods: JobPods | None) -> bool:
 def _has_run(kj: LightK8sJob, pods: JobPods | None) -> bool:
     """Whether any task of a job that was never observed as RUNNING has run.
 
-    Decides whether to charge a job whose K8s Job is about to be deleted. The
-    Pods reveal containers that the Job's counts do not reflect yet. If the Pod
-    fetch failed (``pods`` is None), only the counts are used, so that a job that
-    was merely waiting for a node is not charged (watcher.md §3 Step 2).
+    Decides whether a sweep with finished tasks counts as RUNNING, whether to
+    charge a job whose K8s Job is about to be deleted, and whether the stall guard
+    must leave a job alone. The Pods reveal containers that the Job's counts do
+    not reflect yet. If the Pod fetch failed (``pods`` is None), only the counts
+    are used, so that a job that was merely waiting for a node is not charged
+    (watcher.md §3 Step 2).
     """
     if kj.ready or kj.succeeded:
         return True
@@ -735,9 +737,8 @@ def _fail_image_pull_errors(
             )
             continue
 
-        # Short sweep tasks may have finished without RUNNING being observed.
-        # Without this, a sweep in which only some Pods fail to pull would run
-        # tasks that are never accounted for.
+        # A sweep task may have run without the K8s Job reflecting it yet, in
+        # which case the status sync has not charged the job.
         ran_tasks = _has_run(kj, pods)
         last_error = f"image pull failed: {fatal.reason} (image: {fatal.image})"
         if _fail_job(
@@ -775,15 +776,13 @@ def _requeue_stalled_dispatched(
     The detection is purely time based; why a Pod is not placed is not inspected
     (see watcher.md §3 Step 10 for the rationale). Jobs whose Pods show that they
     started after the K8s Jobs were listed are left to the next cycle, which
-    observes them as RUNNING or finished. Two results of Step 11 also modify it:
-    jobs in ``guard_exempt`` are skipped, and jobs in ``pods_unknown`` get
+    observes them as RUNNING or finished. A requeued job has therefore not run,
+    and is not charged. Two results of Step 11 also modify the detection: jobs in
+    ``guard_exempt`` are skipped, and jobs in ``pods_unknown`` get
     ``pods_unknown_extra_sec`` more, because a failed Pod fetch hides whether
     Step 11 is still waiting for them. The K8s Job is deleted first and
     the DB is only updated once the deletion succeeded, so a delete failure
     can never leave a surviving Job running behind a QUEUED DB row.
-
-    Some tasks of a sweep may have run without RUNNING being observed. They are
-    charged here and again when the requeued job reruns them.
 
     ``db_jobs`` is the map reconcile_cycle already loaded for the observed
     K8s Jobs, so this step needs no DB query of its own (watcher.md §5.3).
@@ -815,12 +814,7 @@ def _requeue_stalled_dispatched(
             )
             continue
 
-        pods = pod_resolver.get(ns, kj.uid)
-        ran_tasks = _has_run(kj, pods)
-        if pods is not None and pods.has_ready_pod:
-            continue
-        # A sweep may have finished some tasks and still be stalled on the rest.
-        if ran_tasks and job.completions is None:
+        if _has_run(kj, pod_resolver.get(ns, kj.uid)):
             continue
 
         if not _delete_k8s_job(ns, k8s_job_name):
@@ -852,7 +846,6 @@ def _requeue_stalled_dispatched(
                 "attempt": attempt,
                 "backoff_sec": backoff,
             },
-            usage_job=job if ran_tasks else None,
         ):
             JOBS_UNSCHEDULABLE_REQUEUED_TOTAL.inc()
             logger.info(
@@ -997,6 +990,18 @@ def _run_steps(
         # For sweep: K8s Complete + failed_count > 0 → FAILED
         if db_job.completions is not None and new_status == "SUCCEEDED" and kj.failed:
             new_status = "FAILED"
+
+        # Short sweep tasks can finish between scans without a Ready Pod ever
+        # being observed. Without this, neither the time limit would apply nor
+        # would the stall guard leave the sweep alone (watcher.md §4.3).
+        if (
+            new_status is None
+            and db_job.completions is not None
+            and old_status not in ("RUNNING", "SUCCEEDED", "FAILED")
+            and (kj.succeeded or kj.failed)
+            and _has_run(kj, pod_resolver.get(ns, kj.uid))
+        ):
+            new_status = "RUNNING"
 
         # Defense-in-depth: reject terminal -> RUNNING regressions.
         # The grace period in Step 8 should prevent the race that

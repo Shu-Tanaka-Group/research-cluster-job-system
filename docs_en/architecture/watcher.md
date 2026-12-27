@@ -72,6 +72,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
    | `type: Failed, status: True, reason: DeadlineExceeded` | `FAILED` | Set `last_error` to `"time limit exceeded"`. cjob does not set `activeDeadlineSeconds` on K8s Jobs (the time limit is enforced in §3 Step 9), so this condition only appears for Jobs created before this change or Jobs given an `activeDeadlineSeconds` manually |
    | `type: Failed, status: True` | `FAILED` | Includes Pod exit code non-zero / startup failures |
    | No conditions, `status.active > 0` and `status.ready > 0` | `RUNNING` | On first RUNNING transition, record `started_at`, retrieve `node_name` from all Pods' `spec.nodeName` and record it, and add cumulative consumption to `namespace_daily_usage` (see [database.md](database.md) §5.2) |
+   | No conditions, a sweep that has finished tasks and meets the "has-run check" (described below) | `RUNNING` | Same processing as above. See §4.3 for details of the decision |
 
    **Handling Pending Pods:** A K8s Job's `status.active` is the count of "pending and running pods which are not terminating", so a Job whose Pod stays Pending due to insufficient node resources still reports `active > 0`. To avoid misclassifying a Pending Pod as RUNNING, combine the check with `status.ready` (Pods whose `Ready` condition is True, provided by the `JobReadyPods` feature that reached GA in K8s 1.26) to confirm that at least one Pod actually has its containers running. cjob jobs do not define readiness probes, so the kubelet's default behavior sets Pod Ready to True once all containers are Running; thus `ready > 0` is equivalent to "at least one Pod's containers are Running". `status.ready` is already included in the `list_job_for_all_namespaces()` response, so no additional K8s API / etcd load is incurred (for the minimum K8s version requirement, see [prerequisites.md](prerequisites.md) §1).
 
@@ -85,7 +86,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
      - It shows evidence of a started container (`state.running`, or `state.terminated` with `startedAt` after the Unix epoch). This applies regardless of `status.phase`. The kubelet does not update `status.phase` until the Pod has fully stopped, even after its containers exit, so the phase alone would miss such Pods
      - It has finished (`status.phase` is `Succeeded` or `Failed`) but is not confirmed as never started
 
-   The third condition is needed for image pull failure detection (Step 11). Pods are fetched after the K8s Job list, so they may include never-started Pods not yet counted in `status.failed`. Comparing the numbers alone could misjudge a sweep whose tasks have run as never started.
+   The third condition is needed when the job has not finished yet (the transition of a sweep to `RUNNING`, and Step 11). Pods are fetched after the K8s Job list, so they may include never-started Pods not yet counted in `status.failed`. Comparing the numbers alone could misjudge a sweep whose tasks have run as never started.
 
    A Pod confirmed as never started is one that has `status.phase` of `Failed` and matches either of the following.
 
@@ -103,11 +104,17 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
    - In Step 11, if the Pod of a task that ran has already been deleted and another Pod fails to start after the K8s Job list is fetched, the number of such Pods can satisfy `status.failed`, and usage is not added even though the sweep ran. This is accepted because it must also coincide with an image pull failure and is rare
    - When the container runtime is cri-dockerd, `startedAt` of a container that failed to start is set to its creation time, so startup failures cannot be detected and usage is added
 
-   **Has-run check:** tasks may already have run even though the status is `DISPATCHED`. There is a delay between the start of execution and its observation by the Watcher, and short tasks can finish before `RUNNING` is observed. Therefore, when deleting the K8s Job of a job for which `RUNNING` has not been observed (Steps 5, 6, 10, and 11), the following conditions decide whether the job ran. If any of them is met, the job is treated as having run, and usage is added via the same calculation as the completion fallback.
+   **Has-run check:** tasks may already have run even though the status is `DISPATCHED`. There is a delay between the start of execution and its observation by the Watcher, and short tasks can finish before `RUNNING` is observed. Therefore, a job that meets any of the following conditions is treated as having run.
 
    - `status.ready` or `status.succeeded` of the K8s Job is 1 or more
    - There is a Pod that may have run (same criteria as the third condition of the "never-started check")
    - `status.failed` is 1 or more, and the job does not meet the "never-started check"
+
+   The result is used as follows.
+
+   - **Status sync of sweeps (Step 4)**: a sweep that has finished tasks and meets the check becomes `RUNNING` (§4.3)
+   - **Deletion of the K8s Job (Steps 5, 6, and 11)**: usage is added for a job that meets the check, via the same calculation as the completion fallback
+   - **Stall guard (Step 10)**: a job that meets the check is not requeued
 
    Pods are inspected in addition to the K8s Job values to catch starts and exits that are not yet reflected in those values. When fetching Pods fails, only the K8s Job values are used. If they are all 0, the job is considered not to have run. This is an exception to the principle that usage is also added when whether the job ran cannot be confirmed ([database.md](database.md) §5.2), so that the full amount for the time limit is not added to jobs that were only waiting for placement or an image pull.
 
@@ -182,7 +189,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
    - If the Watcher is stopped for a long period, jobs past their time limit keep running. The liveness probe automatically recovers a stalled loop, but a crash loop is not recovered. The impact is limited to resource occupation; no data loss occurs
    - If the deletion of a particular K8s Job results in a connection error every time, the cycle ends there and the processing after it does not progress
    - If the API server stays reachable but does not respond, or responds very slowly, the liveness probe restarts the Watcher in the middle of the cycle. The updates made so far are already committed, but the remaining processing does not progress. If the K8s Job whose deletion response was being awaited has been deleted, Step 8 of the next cycle marks its job `FAILED`
-   - `started_at` is the time the Watcher observed RUNNING, which lags the container's actual start time by at most one scan cycle. This works in the user's favor, so it is acceptable
+   - `started_at` is the time the Watcher observed RUNNING, which lags the container's actual start time by at most one scan cycle. For a sweep whose first task could not be observed while running, it is the time the end of the task was observed, so it lags further by the time until that end is reflected in the K8s Job. Both work in the user's favor, so they are acceptable
    - K8s Jobs created before this change keep running with their `activeDeadlineSeconds`, so jobs already running at rollout time retain the old behavior (see [migration](../migration.md))
 
 10. Requeue jobs stalled in `DISPATCHED` back to `QUEUED` (guard for unschedulable jobs)
@@ -199,22 +206,19 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
 
     Restricting to jobs whose K8s Job exists is required because a job whose K8s Job has disappeared falls under Step 8 (FAILED transition); requeueing it here would disable that self-healing path.
 
-    **The decision that a job is unschedulable is based purely on elapsed time.** Pod `status.conditions` (`PodScheduled=False` / reason `Unschedulable`) is not inspected. Pod state is used only to exclude jobs that are failing to pull their image (that information is received from Step 11) and to check whether the job ran (to exclude jobs that have started running, and to decide whether to add usage). The decision is based purely on elapsed time for the following reasons.
+    **The decision that a job is unschedulable is based purely on elapsed time.** Pod `status.conditions` (`PodScheduled=False` / reason `Unschedulable`) is not inspected. Pod state is used only to exclude jobs that are failing to pull their image (that information is received from Step 11) and to exclude jobs that have started running. The decision is based purely on elapsed time for the following reasons.
 
     - Stalls where Kueue has not admitted the job (no Pod exists yet) are rescued through the same path. For a last line of defence, catching stalls regardless of cause is more robust
     - A requeue is a harmless operation that never loses the job, so the accuracy requirement on the decision is low. Setting the threshold long enough avoids catching legitimate startup delays such as slow image pulls or PVC attach waits
 
-    **Excluding jobs that have started running:** if a job starts after the Watcher fetches the K8s Job list, its DB status is still `DISPATCHED`. Requeueing it would delete a job that is running or has just finished, run it again from the beginning, and add usage twice. Therefore, Pods are checked before the deletion, and a job that meets either of the following is not requeued in this cycle. It is reflected in the DB as `RUNNING` or finished in a later cycle.
+    **Excluding jobs that have started running:** if a job starts after the Watcher fetches the K8s Job list, its DB status is still `DISPATCHED`. Requeueing it would delete a job that is running or has just finished, run it again from the beginning, and add usage twice. Therefore, Pods are checked before the deletion, and a job that meets the "has-run check" in Step 2 is not requeued in this cycle. It is reflected in the DB as `RUNNING` or finished in a later cycle.
 
-    - It has a Ready Pod
-    - It is a regular job and meets the "has-run check" in Step 2
-
-    The second condition does not apply to sweeps, so that a sweep is still requeued when only some of its tasks have finished and the remaining Pods are not placed.
+    A sweep in which only some tasks have finished and the remaining Pods are not placed is not requeued either. Such a sweep becomes `RUNNING` in Step 4 and waits for the remaining Pods to be placed until its time limit (Step 9) (§4.3).
 
     Expected constraints:
 
-    - A regular job whose Pod has run and remains on a stopped node may stay `DISPATCHED` until the Pod is deleted. It can be cancelled with `cjob cancel`
-    - If this step processes a sweep after its last task finishes but before that is reflected in the K8s Job, the sweep is requeued and run again. This is accepted because the window is very short
+    - A job whose Pod has run and remains on a stopped node may stay `DISPATCHED` until the Pod is deleted. It can be cancelled with `cjob cancel`
+    - A sweep whose containers keep failing to start (e.g. the image has no `/bin/bash`) is not judged to have run even if some of its tasks have finished. If it reaches the threshold before all tasks finish, it is requeued and starts over from the beginning. The interval grows because of the backoff, but this repeats until the user cancels the sweep
 
     **Deferral on cycles where fetching Pods failed:** for a job whose Pods could not be fetched in Step 11, it is unknown whether the job is failing to pull its image or has not been placed. To avoid requeueing the former because of a temporary API error, the requeue is deferred until the time elapsed since `dispatched_at` reaches `WATCHER_DISPATCH_TIMEOUT_SEC + WATCHER_IMAGE_PULL_TIMEOUT_SEC` (default 40 minutes). A job placed within `WATCHER_DISPATCH_TIMEOUT_SEC` reaches the Step 11 threshold by this time at the latest. The limit exists so that this step still works when fetching keeps failing (e.g. a 403 caused by an RBAC misconfiguration). A job whose `status.active` is 0 is known to have no Pod, so its requeue is not deferred.
 
@@ -230,7 +234,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
 
     `retry_count` is not incremented. A stall stems from a lack of free capacity on the cluster side rather than a failure of the job itself, so it must not consume the `DISPATCH_MAX_RETRIES` retry budget (the same reasoning as `DEFERRED` for ResourceQuota races, see [dispatcher.md](dispatcher.md) §2.5). `k8s_job_name` / `dispatched_at` are left as they are (the Dispatcher overwrites them on re-dispatch).
 
-    **Usage:** usage (`namespace_daily_usage`) is not added if the job never ran. However, it is added for jobs that meet the "has-run check" in Step 2, such as a sweep in which some tasks have finished and the remaining Pods are not placed. A requeued job runs again from the beginning, including the tasks that already completed, so usage is added again when it reruns. Usage is added more than once because the job actually ran more than once.
+    **Usage:** usage (`namespace_daily_usage`) is not added, because a job judged to have run is not requeued.
 
     **Suppressing infinite loops:** a requeued job becomes a target of the Dispatcher's candidate query on the next cycle, but `retry_after` excludes it from the candidates while the backoff is in effect ([dispatcher.md](dispatcher.md) §1.2). In structural cases where the per-node bin-packing pre-check keeps judging nodes as free (occupation by non-cjob Pods, PVC node affinity, max-pods, etc.), the job enters a dispatch → timeout → requeue loop, but because the backoff grows exponentially the waste of cycles and resources decays, converging on "wait until the cluster frees up" behavior. The job lives on as `QUEUED`, so it is never abandoned and lost.
 
@@ -248,7 +252,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
 
     When a job specifies a nonexistent tag or a malformed image name, its Pod stays `Pending` without being able to start the container. The K8s Job gets no Complete / Failed condition, so the decision in Step 2 cannot detect this. If left to the stall guard (Step 10), a job that will never recover by waiting repeats requeue and re-dispatch. This step inspects the Pod state and settles these jobs as `FAILED` before the stall guard runs.
 
-    **Targets:** jobs with `status = 'DISPATCHED'` whose K8s Job has `status.active > 0` and `status.ready == 0` (including unset). Jobs waiting for Kueue to admit them have `active` 0 and no Pod, so they are not targeted. `RUNNING` jobs are not targeted either and are left to time-limit enforcement (Step 9). If even one Pod is running, the image name is correct, and an image pull failure on some nodes should not stop the entire sweep.
+    **Targets:** jobs with `status = 'DISPATCHED'` whose K8s Job has `status.active > 0` and `status.ready == 0` (including unset). Jobs waiting for Kueue to admit them have `active` 0 and no Pod, so they are not targeted. `RUNNING` jobs are not targeted either and are left to time-limit enforcement (Step 9). If even one Pod is running, the image name is correct, and an image pull failure on some nodes should not stop the entire sweep. A sweep in which a task that ran has finished is not targeted either, because it becomes `RUNNING` in Step 4.
 
     If a Pod starts running between fetching the K8s Job list and fetching the Pods, `status.ready` in the list is still 0. Therefore, a job that has a fetched Pod whose `Ready` condition is True (excluding Pods being deleted) is removed from the targets, and is also excluded from the stall guard for this cycle. It becomes `RUNNING` in the status sync of the next cycle.
 
@@ -275,7 +279,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
     - Append `FAILED` to `job_events`
     - Increment `cjob_jobs_completed_total{status="failed"}`
 
-    **Usage:** usage (`namespace_daily_usage`) is not added if the job never ran. However, it is added for a sweep that meets the "has-run check" in Step 2. Without this, a sweep in which only some Pods fail to pull the image could be used to run tasks without recording usage.
+    **Usage:** usage (`namespace_daily_usage`) is not added if the job never ran. However, it is added for a sweep that meets the "has-run check" in Step 2. This is because, if this step processes the sweep before the start or end of a task is reflected in the K8s Job, its status is still `DISPATCHED` even though a task has run.
 
     **Relationship with the stall guard:** this step measures from the `PodScheduled` time, while the stall guard measures from `dispatched_at`. If the wait for Kueue admission and for a free node is long, the stall guard would therefore fire before this step's threshold is reached, and the elapsed time would restart from zero on every re-dispatch. To prevent this, the following jobs are excluded from the stall guard.
 
@@ -293,7 +297,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
     **Expected constraints:**
 
     - What is measured is the time since placement, not how long the pull has been failing. If the pull fails after a PVC attach that took longer than the threshold, or after the pull of a large image ran longer than the threshold, the job becomes `FAILED` on a single detection even if the failure is temporary
-    - For a sweep in which only short tasks have completed and `RUNNING` has not been observed, an image pull failure on a particular node that lasts until the threshold makes the entire sweep `FAILED` even if the image name is correct. If such sweeps were not targeted, the stall guard would requeue them and the completed tasks would run again, so `FAILED` is preferred
+    - If the pull failure of another Pod reaches the threshold before the end of a sweep's first task is reflected in the K8s Job, the entire sweep becomes `FAILED` even if the image name is correct. This is accepted because the window is very short
     - If the Watcher crashes or the commit fails after the K8s Job is deleted but before the DB commit, Step 8 of the next cycle marks the job `FAILED`. In that case, `last_error` does not retain the image name and reason, and usage is not added for a sweep whose tasks have run. This is accepted because it is rare (same as Step 9)
 
 **Relationship between the stall guard and gap filling:**
@@ -379,13 +383,28 @@ Follows the K8s Job's `status.conditions` (same logic as regular jobs). The fina
 - When K8s returns `Complete`: **FAILED** if `failed_count > 0`, **SUCCEEDED** if `failed_count == 0`.
 - When K8s returns `Failed`: **FAILED**. For a sweep in which some tasks failed, K8s returns `Failed` (with the reason `FailedIndexes`) after all tasks have finished.
 
-Time limit excess is enforced by the Watcher rather than by K8s `activeDeadlineSeconds` (§3 Step 9). Sweep jobs are handled the same way as regular jobs: a single time limit applies to the whole Job, measured from `started_at` (the time the first Pod entered RUNNING).
+Time limit excess is enforced by the Watcher rather than by K8s `activeDeadlineSeconds` (§3 Step 9). Sweep jobs are handled the same way as regular jobs: a single time limit applies to the whole Job, measured from `started_at` (the time the execution of the first task was observed, §4.3). It is a limit on the elapsed time from the start of the first task until all tasks finish, and includes the time the remaining tasks wait for a free node.
 
 This ensures that sweeps with partially failed tasks are always treated as FAILED.
 
 ### 4.3 Transition to RUNNING
 
-When the first Pod enters RUNNING (K8s Job's `status.active >= 1` and `status.ready >= 1`, same criterion as §3), the DB is updated to RUNNING. `started_at` and `node_name` are recorded, same as for regular jobs.
+The DB is updated to RUNNING when either of the following is observed. `started_at` and `node_name` are recorded and usage is added, same as for regular jobs.
+
+- **A Pod is running**: K8s Job's `status.active >= 1` and `status.ready >= 1` (same criterion as §3)
+- **A task that ran has finished**: K8s Job's `status.succeeded` or `status.failed` is 1 or more, and the job meets the "has-run check" in §3 Step 2
+
+The second condition exists for sweeps made up of very short tasks. If each task finishes before the next scan, no scan may ever observe `status.ready` at 1 or more. If the sweep stayed `DISPATCHED`, the time limit would not apply, and the stall guard (§3 Step 10) would requeue a sweep in progress and run it again from the beginning, including the tasks that already completed.
+
+`status.failed` being 1 or more is not sufficient on its own, because it also counts failures in which no container started, such as Pods rejected by the node. The "has-run check" excludes them so that the time limit does not start and usage is not added while nothing has run. When it cannot be confirmed that the tasks never started, for example because fetching Pods failed, the sweep is treated as having run and transitions.
+
+**When the remaining Pods are not placed:** a sweep in which some tasks have finished and the remaining Pods are not placed also becomes `RUNNING`. It is no longer a target of the stall guard, so if the Pods are never placed, it waits until its time limit and becomes `FAILED` (`time limit exceeded`), occupying ClusterQueue quota and the namespace's ResourceQuota in the meantime. It is not requeued because the time limit is treated as a limit from the start of the first task until all tasks finish (§4.2). Requeueing would run the completed tasks again and restart the measurement.
+
+**Expected constraints:**
+
+- A Pod deleted before its container starts (e.g. by a node drain) is also counted in `status.failed`. It cannot be confirmed as never started, so the sweep becomes `RUNNING` even if nothing has run. If the image name is also wrong, the sweep is no longer a target of image pull failure detection (§3 Step 11) and waits until its time limit. This is accepted because it is limited to cases that coincide with a deletion before startup
+- If fetching Pods fails for a sweep that has only never-started failures, the sweep becomes `RUNNING` even if the failure is temporary, and does not go back when the fetch succeeds in the next cycle. This is accepted to give priority to not letting sweeps that ran escape the addition of usage
+- A `RUNNING` sweep is not treated as a stalled job for gap filling even if its remaining Pods are not placed (see [dispatcher.md](dispatcher.md) §2.4.7)
 
 ### 4.3.1 Recording node_name
 

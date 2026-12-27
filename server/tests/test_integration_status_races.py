@@ -206,8 +206,10 @@ def _counters():
 # ── Watcher ──
 
 
+# One task has run, but the K8s Job does not count it yet.
 IMAGE_PULL_FAILURE = JobPods(
     node_names=["node-1"],
+    has_possibly_run_pod=True,
     image_pull_failures=[
         ImagePullFailure(reason="InvalidImageName", image="bad:", scheduled_at=None)
     ],
@@ -218,6 +220,11 @@ IMAGE_PULL_FAILURE = JobPods(
 WATCHER_CASES = {
     "step4_running": (
         {}, [_k8s_job(active=1, ready=1)], None,
+    ),
+    # Also stalled: Step 10 must not pick the job up in the same cycle.
+    "step4_running_sweep_finished_task": (
+        dict(dispatched_at=LONG_AGO, completions=2, parallelism=1),
+        [_k8s_job(active=1, succeeded=1, completed_indexes="0")], None,
     ),
     "step4_succeeded": (
         {}, [_k8s_job(conditions=COMPLETE)], None,
@@ -242,11 +249,10 @@ WATCHER_CASES = {
     ),
     # Also stalled: Step 10 must not pick the job up after Step 11 gave up on it.
     "step11_image_pull": (
-        dict(dispatched_at=LONG_AGO, completions=2, parallelism=1,
-             succeeded_count=1, failed_count=0, completed_indexes="0",
+        dict(dispatched_at=LONG_AGO, completions=2, parallelism=2,
+             succeeded_count=0, failed_count=0, completed_indexes="",
              failed_indexes=""),
-        [_k8s_job(active=1, succeeded=1, completed_indexes="0")],
-        IMAGE_PULL_FAILURE,
+        [_k8s_job(active=1)], IMAGE_PULL_FAILURE,
     ),
 }
 
