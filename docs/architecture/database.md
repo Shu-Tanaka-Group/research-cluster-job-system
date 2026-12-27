@@ -27,7 +27,7 @@ CREATE TABLE jobs (
     log_dir       TEXT,          -- /home/jovyan/.cjob/logs/<job_id>
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     dispatched_at TIMESTAMPTZ,
-    started_at    TIMESTAMPTZ,             -- Pod が RUNNING に遷移した時刻（Watcher が記録）。RUNNING を観測する前にキャンセルされた実行済みのジョブでは、使用量を加算した時刻
+    started_at    TIMESTAMPTZ,             -- Watcher がジョブを RUNNING に更新した時刻。RUNNING を観測する前にキャンセルされた実行済みのジョブでは、使用量を加算した時刻
     finished_at   TIMESTAMPTZ,
     last_error    TEXT,
     completions       INTEGER,       -- sweep のタスク総数。NULL = 通常ジョブ
@@ -133,7 +133,7 @@ CREATE TABLE job_events (
 | `RETRY`      | Dispatcher が K8s API 一時障害で `DISPATCHING` → `QUEUED` に戻した（`retry_count` が増える） | Dispatcher | `{}` |
 | `DEFERRED`   | Dispatcher が ResourceQuota race で `DISPATCHING` → `QUEUED` に戻した（`retry_count` は増えない、[dispatcher.md](dispatcher.md) §2.5 参照） | Dispatcher | `{}` |
 | `UNSCHEDULABLE` | Watcher が DISPATCHED 滞留ガードで `DISPATCHED` → `QUEUED` に戻した（`retry_count` は増えず `unschedulable_count` が増える、[watcher.md](watcher.md) §3 ステップ 10 参照） | Watcher | `{"waited_sec": 1834, "attempt": 1, "backoff_sec": 1800}` |
-| `RUNNING`    | Watcher が Pod の RUNNING 遷移を検知し DB status を `RUNNING` に更新した | Watcher | `{}` |
+| `RUNNING`    | Watcher が Pod の実行中（sweep では実行済みタスクの終了も含む）を検知し DB status を `RUNNING` に更新した | Watcher | `{}` |
 | `SUCCEEDED`  | Watcher が K8s Job の complete を検知 | Watcher | `{}` |
 | `FAILED`     | Watcher / Dispatcher がジョブを FAILED に遷移させた（permanent error、retry 上限到達、K8s Job 消失、制限時間超過、イメージ pull 失敗など） | Dispatcher / Watcher | `{"error": "..."}`（Dispatcher の mark_failed 経由時） |
 | `CANCELLED`  | API がキャンセル要求を受理した時、または Watcher が CANCELLED ジョブを最終確定した時 | API / Watcher | `{}` |
@@ -190,16 +190,16 @@ CREATE TABLE namespace_daily_usage (
 
 ### 5.2 加算処理
 
-**加算の原則:** 実行されたジョブに加算する。実行の有無を確認できない場合も加算する。確認できないジョブを加算しないと、実行済みのジョブが加算を免れるためである。sweep を滞留ガードが差し戻して再実行した場合は、実行のたびに加算する。
+**加算の原則:** 実行されたジョブに加算する。実行の有無を確認できない場合も加算する。確認できないジョブを加算しないと、実行済みのジョブが加算を免れるためである。
 
 | ジョブの経過 | 加算 | 理由 |
 |---|---|---|
-| RUNNING を観測した | する | 実行されたことが確実である |
+| RUNNING になった | する | 実行中の Pod を観測したか、sweep で実行されたタスクが終了している（[watcher.md](watcher.md) §4.3） |
 | RUNNING を観測せず SUCCEEDED になった | する | 完了したので、実行されている |
 | RUNNING を観測せず FAILED になった | 未起動と確認できた場合だけしない | 短時間で失敗した場合と、コンテナが起動しなかった場合がある |
 | RUNNING を観測する前にキャンセルされた（その後の reset を含む） | 実行されたと判定した場合だけする | 実行が始まっても、Watcher が観測するまで status は DISPATCHED のままである |
 | イメージ pull 失敗で FAILED になった | 実行されたと判定した場合だけする | pull に失敗した Pod は実行されていないが、sweep の他のタスクは実行済みの場合がある |
-| 滞留ガードで QUEUED に差し戻された | 実行されたと判定した場合だけする | 配置されていない Pod は実行されていないが、sweep の他のタスクは実行済みの場合がある |
+| 滞留ガードで QUEUED に差し戻された | しない | 実行されたと判定したジョブは差し戻さない（[watcher.md](watcher.md) §3 ステップ 10） |
 | RUNNING を観測する前にキャンセルされ、直後に `cjob delete` で削除された | しない（原則の例外） | 加算に必要な情報が DB に残らない。1 回あたりの計算が短いため許容する（[watcher.md](watcher.md) §3 ステップ 5） |
 | DISPATCHED のまま K8s Job が消失して FAILED になった | しない（原則の例外） | 実行の有無を確認できないが、発生がまれである（[watcher.md](watcher.md) §3 ステップ 8） |
 
@@ -211,7 +211,7 @@ Watcher がジョブを RUNNING に遷移させる際に、`started_at` の記�
 
 RUNNING を観測した後のキャンセルは、加算済みであり、返却しない。
 
-RUNNING を観測しないまま終了、キャンセル、または差し戻しになったジョブには、上記の表に従って同じ計算で加算する（[watcher.md](watcher.md) §3 ステップ 2 の完了フォールバック、およびステップ 5・6・10・11 参照）。
+RUNNING を観測しないまま終了またはキャンセルになったジョブには、上記の表に従って同じ計算で加算する（[watcher.md](watcher.md) §3 ステップ 2 の完了フォールバック、およびステップ 5・6・11 参照）。
 
 ```sql
 INSERT INTO namespace_daily_usage (namespace, usage_date, flavor, cpu_millicores_seconds, memory_mib_seconds, gpu_seconds)
@@ -535,7 +535,7 @@ QUEUED
        │    ├─ FAILED（イメージ pull 失敗：Watcher がイメージを取得できない Pod を検知し K8s Job 削除後に遷移）
        │    ├─ SUCCEEDED / FAILED（RUNNING を観測する前に K8s Job が完了・失敗した場合）
        │    ├─ FAILED（K8s Job 消失：TTL による自動削除や手動削除で K8s Job が存在しない場合）
-       │    └─ RUNNING（Watcher が Pod 実行中を検知）
+       │    └─ RUNNING（Watcher が Pod 実行中、または sweep の実行済みタスクの終了を検知）
        │         ├─ SUCCEEDED
        │         ├─ FAILED（ジョブの失敗・制限時間超過・K8s Job 消失）
        │         └─ CANCELLED（ユーザーがキャンセル → Watcher が K8s Job を削除）

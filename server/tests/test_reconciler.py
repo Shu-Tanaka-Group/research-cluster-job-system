@@ -2145,9 +2145,7 @@ class TestImagePullFailure:
                       terminating=True),
             _make_pod("cjob-alice-1", "ContainerCreating"),
         )
-        k8s_jobs = [_make_sweep_k8s_job(
-            NS, 1, "cjob-alice-1", active=1, ready=0, failed=1,
-        )]
+        k8s_jobs = [_make_sweep_k8s_job(NS, 1, "cjob-alice-1", active=1, ready=0)]
 
         assert self._run(db_session, k8s_jobs).status == "DISPATCHED"
         mock_delete.assert_not_called()
@@ -2190,6 +2188,23 @@ class TestImagePullFailure:
             _make_pod("cjob-alice-1", "ErrImagePull", scheduled_ago=self.OVER),
         )
         k8s_jobs = [_make_sweep_k8s_job(NS, 1, "cjob-alice-1", active=2, ready=1)]
+
+        assert self._run(db_session, k8s_jobs).status == "RUNNING"
+        mock_delete.assert_not_called()
+
+    @pytest.mark.parametrize("counts", [{"succeeded": 1}, {"failed": 1}])
+    def test_sweep_with_a_finished_task_is_not_inspected(
+        self, mock_delete, core_v1_api, db_session, counts
+    ):
+        """The status sync makes it RUNNING: the image name must be correct."""
+        self._dispatched(db_session, completions=3, parallelism=2)
+        self._pods(
+            core_v1_api,
+            _make_pod("cjob-alice-1", "ErrImagePull", scheduled_ago=self.OVER),
+        )
+        k8s_jobs = [
+            _make_sweep_k8s_job(NS, 1, "cjob-alice-1", active=1, ready=0, **counts)
+        ]
 
         assert self._run(db_session, k8s_jobs).status == "RUNNING"
         mock_delete.assert_not_called()
@@ -2240,27 +2255,6 @@ class TestImagePullFailure:
 
         assert self._run(db_session, k8s_jobs).status == "FAILED"
         assert db_session.query(NamespaceDailyUsage).count() == 0
-
-    @pytest.mark.parametrize("counts", [{"succeeded": 1}, {"failed": 1}])
-    def test_usage_recorded_when_some_tasks_ran(
-        self, mock_delete, core_v1_api, db_session, counts
-    ):
-        """Tasks can finish without RUNNING ever being observed."""
-        self._dispatched(
-            db_session, completions=3, parallelism=2, time_limit_seconds=100
-        )
-        self._pods(
-            core_v1_api,
-            _make_pod("cjob-alice-1", "ErrImagePull", scheduled_ago=self.OVER),
-        )
-        k8s_jobs = [
-            _make_sweep_k8s_job(NS, 1, "cjob-alice-1", active=1, ready=0, **counts)
-        ]
-
-        assert self._run(db_session, k8s_jobs).status == "FAILED"
-        usage = db_session.query(NamespaceDailyUsage).one()
-        assert usage.cpu_millicores_seconds == 100 * 1000 * 2
-        assert usage.memory_mib_seconds == 100 * 1024 * 2
 
     # -- Interaction with the stall guard --
 
@@ -2401,6 +2395,16 @@ def _pod_from_status(status, **metadata):
     )
 
 
+def _set_pods(core_v1_api, statuses):
+    """Set the Pods of the K8s Job; ``None`` makes the Pod fetch fail."""
+    if statuses is None:
+        core_v1_api.list_namespaced_pod.side_effect = ApiException(status=503)
+    else:
+        core_v1_api.list_namespaced_pod.return_value.items = [
+            _pod_from_status(status) for status in statuses
+        ]
+
+
 @patch("cjob.watcher.reconciler._delete_k8s_job", return_value=True)
 class TestUnstartedJobUsage:
     """A job confirmed to have never started is not charged (watcher.md §3 Step 2)."""
@@ -2496,7 +2500,7 @@ class TestUnstartedJobUsage:
         _pod_from_status(RUNNING),
         _pod_from_status(RAN, terminating=True),
     ], ids=["failed", "succeeded", "phase_not_updated", "running", "terminating"])
-    def test_image_pull_failure_with_pod_rejected_after_job_list(
+    def test_finished_task_with_pod_rejected_after_job_list(
         self, mock_delete, core_v1_api, db_session, ran_pod
     ):
         """The rejected Pod must not stand in for the one that ran."""
@@ -2505,21 +2509,20 @@ class TestUnstartedJobUsage:
         core_v1_api.list_namespaced_pod.return_value.items = [
             ran_pod,
             _pod_from_status(REJECTED),
-            _make_pod("cjob-alice-1", "InvalidImageName"),
         ]
-        k8s_job = _make_sweep_k8s_job(NS, 1, "cjob-alice-1", active=2, ready=0, failed=1)
+        k8s_job = _make_sweep_k8s_job(NS, 1, "cjob-alice-1", active=1, ready=0, failed=1)
 
         reconcile_cycle(db_session, [k8s_job])
 
         db_session.expire_all()
-        assert db_session.get(Job, (NS, 1)).last_error.startswith("image pull failed")
+        assert db_session.get(Job, (NS, 1)).status == "RUNNING"
         assert db_session.query(NamespaceDailyUsage).count() == 1
 
 
 @patch("cjob.watcher.reconciler._delete_k8s_job", return_value=True)
 class TestUsageBeforeRunningObserved:
     """Jobs that ran before RUNNING was observed are charged when their K8s Job
-    is deleted (watcher.md §3 Steps 5, 6, 10 and 11)."""
+    is deleted (watcher.md §3 Steps 5, 6 and 11), and are not requeued (Step 10)."""
 
     # (K8s Job counts, Pod statuses, charged); no Pod statuses if the fetch fails
     EVIDENCE = {
@@ -2549,15 +2552,6 @@ class TestUsageBeforeRunningObserved:
         )
 
     @staticmethod
-    def _pods(core_v1_api, statuses):
-        if statuses is None:
-            core_v1_api.list_namespaced_pod.side_effect = ApiException(status=503)
-        else:
-            core_v1_api.list_namespaced_pod.return_value.items = [
-                _pod_from_status(status) for status in statuses
-            ]
-
-    @staticmethod
     def _charges(session):
         """How many times the job inserted by these tests was charged."""
         session.expire_all()
@@ -2578,7 +2572,7 @@ class TestUsageBeforeRunningObserved:
         self, mock_delete, core_v1_api, db_session, counts, pod_statuses, charged
     ):
         self._insert(db_session, status="CANCELLED")
-        self._pods(core_v1_api, pod_statuses)
+        _set_pods(core_v1_api, pod_statuses)
 
         reconcile_cycle(db_session, [self._k8s_job(**counts)])
 
@@ -2627,46 +2621,21 @@ class TestUsageBeforeRunningObserved:
         assert mock_delete.call_count == 2
         assert self._charges(db_session) == 1
 
-    def test_stall_guard_charges_every_run(self, mock_delete, core_v1_api, db_session):
-        """The requeued job runs all of its tasks again, so it is charged again."""
-        self._insert(db_session, **self.STALLED)
-
-        reconcile_cycle(db_session, [self._k8s_job(active=1, succeeded=1)])
-
-        assert self._charges(db_session) == 1
-        job = db_session.get(Job, (NS, 1))
-        assert job.status == "QUEUED"
-        assert job.started_at is None
-
-        job.status = "DISPATCHED"
-        reconcile_cycle(db_session, [self._k8s_job(active=2, ready=2)])
-
-        assert self._charges(db_session) == 2
-
     @pytest.mark.parametrize("completions, active, pod_status", [
-        (None, 0, RUNNING), (None, 1, RUNNING), (None, 1, RAN), (3, 0, READY),
-    ], ids=["admitted", "started", "finished", "sweep_admitted"])
+        (None, 0, RUNNING), (None, 1, RUNNING), (None, 1, RAN),
+        (3, 0, READY), (3, 1, RAN),
+    ], ids=["admitted", "started", "finished", "sweep_admitted", "sweep_finished"])
     def test_stall_guard_leaves_job_started_after_job_list(
         self, mock_delete, core_v1_api, db_session, completions, active, pod_status
     ):
         self._insert(db_session, completions=completions, **self.STALLED)
-        self._pods(core_v1_api, [pod_status])
+        _set_pods(core_v1_api, [pod_status])
 
         reconcile_cycle(db_session, [self._k8s_job(active=active)])
 
         assert self._charges(db_session) == 0
         assert db_session.get(Job, (NS, 1)).status == "DISPATCHED"
         mock_delete.assert_not_called()
-
-    def test_stall_guard_does_not_charge_when_deletion_fails(
-        self, mock_delete, core_v1_api, db_session
-    ):
-        self._insert(db_session, **self.STALLED)
-        mock_delete.return_value = False
-
-        reconcile_cycle(db_session, [self._k8s_job(active=1, succeeded=1)])
-
-        assert self._charges(db_session) == 0
 
     def test_image_pull_failure_with_exit_not_counted_yet(
         self, mock_delete, core_v1_api, db_session
@@ -2681,6 +2650,77 @@ class TestUsageBeforeRunningObserved:
 
         assert self._charges(db_session) == 1
         assert db_session.get(Job, (NS, 1)).status == "FAILED"
+
+
+@patch("cjob.watcher.reconciler._delete_k8s_job", return_value=True)
+class TestSweepRunningOnFinishedTask:
+    """A sweep whose tasks end between scans becomes RUNNING (watcher.md §4.3)."""
+
+    @staticmethod
+    def _run(session, core_v1_api, pod_statuses, *, completions=1000, **counts):
+        """Run a cycle long after the dispatch timeout, with no Ready Pod."""
+        if session.get(Job, (NS, 1)) is None:
+            _insert_job(
+                session, 1, completions=completions, parallelism=1,
+                time_limit_seconds=100, k8s_job_name="cjob-alice-1",
+                dispatched_at=datetime.now(timezone.utc) - timedelta(hours=2),
+            )
+        _set_pods(core_v1_api, pod_statuses)
+        k8s_job = _make_sweep_k8s_job(NS, 1, "cjob-alice-1", active=1, ready=0, **counts)
+        reconcile_cycle(session, [k8s_job])
+        session.expire_all()
+        return session.get(Job, (NS, 1))
+
+    @pytest.mark.parametrize("counts, pod_statuses", [
+        ({"succeeded": 1}, []),
+        ({"failed": 1}, [RAN]),
+        ({"failed": 2}, [REJECTED, RAN]),
+        ({"failed": 1}, []),
+        ({"failed": 1}, None),
+    ], ids=["succeeded", "failed", "one_unstarted", "pod_missing", "fetch_failed"])
+    def test_becomes_running(
+        self, mock_delete, core_v1_api, db_session, counts, pod_statuses
+    ):
+        job = self._run(db_session, core_v1_api, pod_statuses, **counts)
+
+        assert job.status == "RUNNING"
+        assert job.started_at is not None
+        assert job.unschedulable_count == 0
+        assert [e.event_type for e in db_session.query(JobEvent)] == ["RUNNING"]
+        assert db_session.query(NamespaceDailyUsage).one().cpu_millicores_seconds == 100_000
+        mock_delete.assert_not_called()
+
+    def test_time_limit_applies_while_the_rest_is_pending(
+        self, mock_delete, core_v1_api, db_session
+    ):
+        job = self._run(db_session, core_v1_api, [RAN], failed=1)
+        assert self._run(db_session, core_v1_api, [RAN], failed=1).status == "RUNNING"
+
+        job.started_at = datetime.now(timezone.utc) - timedelta(seconds=110)
+        db_session.commit()
+        job = self._run(db_session, core_v1_api, [RAN], failed=1)
+
+        assert job.status == "FAILED"
+        assert job.last_error == "time limit exceeded"
+        mock_delete.assert_called_once_with(NS, "cjob-alice-1")
+        assert db_session.query(NamespaceDailyUsage).one().cpu_millicores_seconds == 100_000
+
+    def test_unstarted_failures_leave_it_to_the_stall_guard(
+        self, mock_delete, core_v1_api, db_session
+    ):
+        job = self._run(db_session, core_v1_api, [REJECTED, START_ERROR], failed=2)
+
+        assert job.status == "QUEUED"
+        assert job.started_at is None
+        assert db_session.query(NamespaceDailyUsage).count() == 0
+
+    def test_regular_job_waits_for_its_final_status(
+        self, mock_delete, core_v1_api, db_session
+    ):
+        job = self._run(db_session, core_v1_api, [RAN], completions=None, failed=1)
+
+        assert job.status == "DISPATCHED"
+        mock_delete.assert_not_called()
 
 
 @pytest.fixture

@@ -123,7 +123,9 @@ The time limit set with `--time-limit` applies to **the total time until all tas
 
 For example, with `-n 100 --parallel 10 --time-limit 2h`, all 100 tasks must complete within 2 hours. After 2 hours, the entire job including remaining tasks is terminated.
 
-When the number of tasks is large or parallelism is low, the time to completion increases accordingly. Set a value with sufficient margin.
+The time is measured **from when the first task starts**. The wait before the first task starts is not included, but the time the remaining tasks wait for free capacity in the cluster after that is included.
+
+When the number of tasks is large or parallelism is low, the time to completion increases accordingly. Starting and finishing each task also takes several seconds, so allow for that time when running many short tasks. Set a value with sufficient margin.
 
 ### 2.6 Checking sweep Logs
 

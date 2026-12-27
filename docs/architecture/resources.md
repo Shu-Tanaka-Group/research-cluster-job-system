@@ -197,5 +197,5 @@ flavor の `name` は Kueue ResourceFlavor の `metadata.name` と一致させ�
 |---|---|---|---|---|---|
 | `DEFAULT_TIME_LIMIT_SECONDS` | ConfigMap | 86400 (24h) | Submit API | ジョブごと | `time_limit_seconds` 省略時に適用されるデフォルト実行時間上限 |
 | `MAX_TIME_LIMIT_SECONDS` | ConfigMap | 604800 (7d) | Submit API | ジョブごと | ユーザーが指定できる `time_limit_seconds` の最大値 |
-| 制限時間の強制 | Watcher（reconcile サイクル） | DB の `time_limit_seconds` | Watcher | ジョブごと | ジョブの `started_at`（Watcher が RUNNING を観測した時刻）からの実行時間上限。超過を検知すると Watcher が K8s Job を削除し、FAILED（`time limit exceeded`）に遷移させる（[watcher.md](watcher.md) §3 ステップ 9 参照）。Kueue の admission 待ち時間（suspend 期間）も、admit 後にノードの空き待ちで Pod が Pending のまま滞留した時間も含まれない |
+| 制限時間の強制 | Watcher（reconcile サイクル） | DB の `time_limit_seconds` | Watcher | ジョブごと | ジョブの `started_at`（Watcher が RUNNING を観測した時刻）からの実行時間上限。超過を検知すると Watcher が K8s Job を削除し、FAILED（`time limit exceeded`）に遷移させる（[watcher.md](watcher.md) §3 ステップ 9 参照）。Kueue の admission 待ち時間（suspend 期間）も、admit 後にノードの空き待ちで Pod が Pending のまま滞留した時間も含まれない。ただし sweep では、最初のタスクの開始後に残りのタスクが空きを待つ時間は含まれる |
 

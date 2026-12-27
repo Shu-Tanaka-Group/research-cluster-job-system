@@ -547,6 +547,7 @@ def apply_gap_filling(
 - **リソース推定の精度**: RUNNING ジョブのみを集計するため、最近 DISPATCHED されて Kueue に admit 済みだがまだ RUNNING に遷移していないジョブのリソース消費は反映されない。結果として利用可能リソースを若干過大評価する場合がある。DRF スコアでは in-flight CTE により DISPATCHING/DISPATCHED ジョブの予測消費量を加算しているが（§1.2 参照）、隙間充填のリソース推定は ClusterQueue の実消費（RUNNING のみ）に基づくため、同様の補正は行わない。Kueue が最終的な admission を判断するため実害はない
 - **ノード配置は考慮しない**: 隙間充填のリソース推定は flavor ごとの合計値で行い、個々のノードの空き状況は考慮しない。合計では収まるが特定ノードに空きがない場合は §2.6 の per-node bin-packing プレチェックでフィルタされる
 - **time_limit_seconds が実行時間と大きく乖離する場合**: ユーザーが time_limit を実際の実行時間より大幅に長く設定すると、T の推定が保守的になりすぎて隙間充填の効果が薄れる。ただしこれは制御が保守的な方向（dispatch を控える）にずれるだけで、starvation を悪化させることはない
+- **残りの Pod が配置されない sweep は保護されない**: 滞留ジョブの検知は DISPATCHED のジョブと差し戻されたジョブだけを対象とする。一部のタスクが実行された sweep は RUNNING になるため（[watcher.md](watcher.md) §4.3 参照）、残りの Pod がノードの空きを待っていても隙間充填は発動しない。同一 `(namespace, flavor)` の小さいジョブが空きを先に使い続けると、残りの Pod が配置されないまま制限時間に達する場合がある
 
 ### 2.5 ResourceQuota プレチェック
 

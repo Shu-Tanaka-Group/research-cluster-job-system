@@ -165,7 +165,7 @@ cjob delete --all
 |---|---|---|
 | `-n <count>` | 必須 | タスク総数（completions）。上限はサーバ側 `MAX_SWEEP_COMPLETIONS`（デフォルト 1000） |
 | `--parallel <n>` | 任意 | 同時実行数（parallelism）。デフォルト 1 |
-| `--time-limit <duration>` | 任意 | sweep **全体**の実行時間上限。省略時はサーバ側デフォルト |
+| `--time-limit <duration>` | 任意 | sweep **全体**の実行時間上限（最初のタスクの開始から全タスクの終了まで）。省略時はサーバ側デフォルト |
 | `--cpu <cpu>` | 任意 | CPU リソース。デフォルト "1" |
 | `--memory <memory>` | 任意 | メモリリソース。デフォルト "1Gi" |
 | `--gpu <N>` | 任意 | GPU 数。デフォルト 0（GPU なし） |

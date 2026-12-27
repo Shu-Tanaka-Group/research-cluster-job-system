@@ -29,7 +29,7 @@ CREATE TABLE jobs (
     log_dir       TEXT,          -- /home/jovyan/.cjob/logs/<job_id>
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     dispatched_at TIMESTAMPTZ,
-    started_at    TIMESTAMPTZ,             -- Time when Pod transitioned to RUNNING (recorded by Watcher). For a job that ran but was cancelled before RUNNING was observed, the time when usage was added
+    started_at    TIMESTAMPTZ,             -- Time when Watcher updated the job to RUNNING. For a job that ran but was cancelled before RUNNING was observed, the time when usage was added
     finished_at   TIMESTAMPTZ,
     last_error    TEXT,
     completions       INTEGER,       -- Total task count for sweep. NULL = regular job
@@ -135,7 +135,7 @@ The following values are treated as canonical for `event_type`. When adding a ne
 | `RETRY`      | When the Dispatcher rolls `DISPATCHING` → `QUEUED` due to a transient K8s API error (`retry_count` is incremented) | Dispatcher | `{}` |
 | `DEFERRED`   | When the Dispatcher rolls `DISPATCHING` → `QUEUED` due to a ResourceQuota race (`retry_count` is left unchanged, see [dispatcher.md](dispatcher.md) §2.5) | Dispatcher | `{}` |
 | `UNSCHEDULABLE` | When the Watcher rolls `DISPATCHED` → `QUEUED` via the DISPATCHED stall guard (`retry_count` is left unchanged and `unschedulable_count` is incremented, see [watcher.md](watcher.md) §3 Step 10) | Watcher | `{"waited_sec": 1834, "attempt": 1, "backoff_sec": 1800}` |
-| `RUNNING`    | When the Watcher detects a Pod RUNNING transition and updates the DB status to `RUNNING` | Watcher | `{}` |
+| `RUNNING`    | When the Watcher detects a running Pod (for a sweep, also the end of a task that ran) and updates the DB status to `RUNNING` | Watcher | `{}` |
 | `SUCCEEDED`  | When the Watcher detects K8s Job completion | Watcher | `{}` |
 | `FAILED`     | When the Watcher / Dispatcher transitions the job to FAILED (permanent error, retry limit exceeded, K8s Job disappeared, time limit exceeded, image pull failure, etc.) | Dispatcher / Watcher | `{"error": "..."}` (via Dispatcher's mark_failed) |
 | `CANCELLED`  | When the API accepts a cancel request, or when the Watcher finalizes a CANCELLED job | API / Watcher | `{}` |
@@ -192,16 +192,16 @@ CREATE TABLE namespace_daily_usage (
 
 ### 5.2 Addition Processing
 
-**Principle of addition:** consumption is added for jobs that ran. It is also added when whether the job ran cannot be confirmed. Otherwise, jobs that did run could escape the addition. When the stall guard requeues a sweep and it runs again, consumption is added for every run.
+**Principle of addition:** consumption is added for jobs that ran. It is also added when whether the job ran cannot be confirmed. Otherwise, jobs that did run could escape the addition.
 
 | Course of the job | Added | Reason |
 |---|---|---|
-| RUNNING was observed | Yes | The job certainly ran |
+| Became RUNNING | Yes | A running Pod was observed, or a task of the sweep that ran has finished ([watcher.md](watcher.md) §4.3) |
 | Became SUCCEEDED without RUNNING being observed | Yes | It completed, so it ran |
 | Became FAILED without RUNNING being observed | No only when confirmed as never started | The job may have failed quickly, or its containers may never have started |
 | Cancelled before RUNNING was observed (including a later reset) | Only when judged to have run | Even after the job starts running, its status stays DISPATCHED until the Watcher observes it |
 | Became FAILED due to an image pull failure | Only when judged to have run | The Pods that failed to pull never ran, but other tasks of the sweep may have |
-| Requeued to QUEUED by the stall guard | Only when judged to have run | The Pods that were not placed never ran, but other tasks of the sweep may have |
+| Requeued to QUEUED by the stall guard | No | A job judged to have run is not requeued ([watcher.md](watcher.md) §3 Step 10) |
 | Became FAILED because the K8s Job disappeared while DISPATCHED | No (exception to the principle) | Whether it ran cannot be confirmed, but this is rare ([watcher.md](watcher.md) §3 Step 8) |
 | Cancelled before RUNNING was observed, then immediately deleted with `cjob delete` | No (exception to the principle) | The information needed for the addition does not remain in the DB. This is accepted because each such run is short ([watcher.md](watcher.md) §3 Step 5) |
 
@@ -213,7 +213,7 @@ Addition calculation: `time_limit_seconds × resource amount` (Method C: reserva
 
 For jobs cancelled after RUNNING was observed, consumption has already been added and is not returned.
 
-For jobs that finished, were cancelled, or were requeued without RUNNING being observed, consumption is added via the same calculation according to the table above (see the completion fallback in [watcher.md](watcher.md) §3 Step 2, and Steps 5, 6, 10, and 11).
+For jobs that finished, or were cancelled without RUNNING being observed, consumption is added via the same calculation according to the table above (see the completion fallback in [watcher.md](watcher.md) §3 Step 2, and Steps 5, 6, and 11).
 
 ```sql
 INSERT INTO namespace_daily_usage (namespace, usage_date, flavor, cpu_millicores_seconds, memory_mib_seconds, gpu_seconds)
@@ -537,7 +537,7 @@ QUEUED
        │    ├─ FAILED (image pull failure: Watcher detects a Pod whose image cannot be pulled and transitions the job after deleting the K8s Job)
        │    ├─ SUCCEEDED / FAILED (when the K8s Job completes or fails before RUNNING is observed)
        │    ├─ FAILED (K8s Job disappeared: the K8s Job no longer exists due to TTL expiration or manual deletion)
-       │    └─ RUNNING (Watcher detects Pod running)
+       │    └─ RUNNING (Watcher detects Pod running, or the end of a sweep task that ran)
        │         ├─ SUCCEEDED
        │         ├─ FAILED (job failure / time limit exceeded / K8s Job disappeared)
        │         └─ CANCELLED (user cancels → Watcher deletes K8s Job)
