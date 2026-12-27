@@ -1,7 +1,8 @@
 {
   "permissions": {
     "deny": [
-      "Bash(kubectl:*)"
+      "Bash(kubectl:*)",
+      "Bash(cjobctl:*)"
     ],
     "allow": [
       "Edit",

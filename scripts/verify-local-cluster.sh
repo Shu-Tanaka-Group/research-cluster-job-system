@@ -2,10 +2,10 @@
 # Start cjob on a disposable local cluster and check that it works.
 # See docs/testing.md section 3.
 #
-# Usage: scripts/verify-local-cluster.sh {all|up|check|down|kubectl <args>}
+# Usage: scripts/verify-local-cluster.sh {all|up|check|down|kubectl <args>|cjobctl <args>}
 #
 # Every kubectl call goes through k(), which only uses the dedicated kubeconfig.
-# Do not call kubectl or colima directly: without KUBECONFIG both of them use
+# Do not call kubectl, colima, or cjobctl directly: without KUBECONFIG they use
 # ~/.kube/config, which may point to a live cluster.
 #
 # Must run on bash 3.2 (macOS default).
@@ -408,6 +408,29 @@ cmd_check() {
     log "All checks passed"
 }
 
+# --- cjobctl ----------------------------------------------------------------
+
+# Run cjobctl from the working tree against the verification cluster.
+cmd_cjobctl() {
+    local config_home="$STATE_DIR/config"
+    local manifest="$REPO_ROOT/ctl/Cargo.toml"
+    command -v cargo >/dev/null || die "cargo not found"
+    assert_verify_cluster
+    # cjobctl has no --context option. This only changes the dedicated kubeconfig.
+    k config use-context "$CONTEXT" >/dev/null
+    mkdir -p "$config_home/cjobctl"
+    printf '[database]\ndatabase = "cjob"\nuser = "cjob"\n' >"$config_home/cjobctl/config.toml"
+    # Build first, because downloading the crates may need the proxy. The kube crate
+    # ignores NO_PROXY and would use the proxy even for 127.0.0.1.
+    cargo build --quiet --locked --manifest-path "$manifest"
+    # The kube crate also lets KUBE_RS_DEBUG_* replace the server and the user of the
+    # kubeconfig. kubectl ignores them, so assert_verify_cluster cannot notice.
+    env -u HTTPS_PROXY -u https_proxy -u KUBE_RS_DEBUG_OVERRIDE_URL \
+        -u KUBE_RS_DEBUG_IMPERSONATE_USER -u KUBE_RS_DEBUG_IMPERSONATE_GROUP \
+        KUBECONFIG="$VERIFY_KUBECONFIG" XDG_CONFIG_HOME="$config_home" \
+        cargo run --quiet --locked --manifest-path "$manifest" -- "$@"
+}
+
 # --- down -------------------------------------------------------------------
 
 cmd_down() {
@@ -440,8 +463,12 @@ case "${1:-}" in
         assert_verify_cluster
         k "$@"
         ;;
+    cjobctl)
+        shift
+        cmd_cjobctl "$@"
+        ;;
     *)
-        echo "usage: $0 {all|up|check|down|kubectl <args>}" >&2
+        echo "usage: $0 {all|up|check|down|kubectl <args>|cjobctl <args>}" >&2
         exit 2
         ;;
 esac

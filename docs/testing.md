@@ -113,7 +113,7 @@ PR で実行するかどうかは、変更したファイルのパスだけで�
 
 ### 前提条件
 
-- macOS に次のコマンドがあること: `colima`（0.10.3 以上）/ `kubectl` / `curl`
+- macOS に次のコマンドがあること: `colima`（0.10.3 以上）/ `kubectl` / `curl`。`cjobctl` の動作を確認する場合は `cargo` も必要である
 - GitHub・Docker Hub・PyPI・Kueue のイメージレジストリ（`registry.k8s.io`）に接続できること
 - 専用の仮想マシンに CPU 4 コア・メモリ 8 GiB を割り当てられること
 
@@ -137,6 +137,7 @@ scripts/verify-local-cluster.sh all
 | `up` | クラスタの作成、イメージのビルド、Kueue と検証用リソースの適用 |
 | `check` | cjob の適用と確認項目の検証。クラスタを残したまま繰り返し実行できる |
 | `kubectl <引数>` | 検証用クラスタに対して `kubectl` を実行する（変更固有の動作の確認と、失敗時の調査用） |
+| `cjobctl <引数>` | 作業ツリーの `ctl/` をビルドし、検証用クラスタに対して実行する（変更固有の動作の確認用） |
 | `down` | クラスタとコンテナデータの削除 |
 
 コードを変更した後は `up` からやり直す。DB スキーマ（`configmap-postgres-schema.yaml`）は PostgreSQL の初回起動時にのみ適用されるため、スキーマを変更した場合は `down` を実行してから `up` を実行する。
@@ -190,7 +191,7 @@ scripts/verify-local-cluster.sh down
 
 `check` は、確認項目 5 で停止したコンポーネントを元に戻し、正常に動くクラスタを残して終了する。`up` と `check` は `all` と同じ確認を含むため、`all` を別に実行する必要はない。`cli/` だけを修正して確認し直す場合は、クラスタと `cli-builder` Pod を残したまま、下記のソースのコピー以降をやり直せばよい。`cjob --version` まで表示されなければ、ビルドかコピーに失敗しており、以前のバイナリが残っている場合がある。
 
-クラスタの操作には、必ず `scripts/verify-local-cluster.sh kubectl` を使う（「稼働中のクラスタへの誤適用の防止」参照）。以下のコマンドは、リポジトリのルートで次の関数を定義してから実行する。`k` のような短い名前にすると、`kubectl` の alias と衝突して稼働中のクラスタを操作するおそれがあるため、名前を変えない。
+クラスタの操作には、必ず `scripts/verify-local-cluster.sh` の `kubectl` と `cjobctl` を使う（「稼働中のクラスタへの誤適用の防止」参照）。以下のコマンドは、リポジトリのルートで次の関数を定義してから実行する。`k` のような短い名前にすると、`kubectl` の alias と衝突して稼働中のクラスタを操作するおそれがあるため、名前を変えない。
 
 ```bash
 verify_kubectl() { scripts/verify-local-cluster.sh kubectl "$@"; }
@@ -215,6 +216,15 @@ COPYFILE_DISABLE=1 tar --no-xattrs --exclude cli/target -cf - cli |
 # 例: ジョブを投入する
 verify_kubectl -n verify-user exec submit-client -- sh -c 'cd /home/jovyan && /tmp/cjob add --cpu 100m --memory 64Mi -- true'
 ```
+
+**`cjobctl` の動作**は、`cjobctl` サブコマンドで確認する。実行のたびに `ctl/` をビルドするため、修正後にビルドし直す必要はない。インストール済みの `cjobctl` や `ctl/target/` のバイナリを直接実行してはならない。管理者の kubeconfig を読み、稼働中のクラスタを操作する。
+
+```bash
+scripts/verify-local-cluster.sh cjobctl jobs list
+scripts/verify-local-cluster.sh cjobctl db migrate
+```
+
+`system stop` と `config set` による変更は、`check` をやり直すと元に戻る。DB と ClusterQueue の変更（`weight set`、`cluster set-quota` など）は残るため、必要に応じて元の値に戻すか、`down` でクラスタを削除する。
 
 **特定の状態のジョブ**が必要な場合は、次のように用意する。
 
@@ -241,8 +251,14 @@ verify_kubectl -n verify-user exec submit-client -- sh -c 'cd /home/jovyan && /t
 ### 稼働中のクラスタへの誤適用の防止
 
 - kubeconfig は `.local-verify/kubeconfig`（Git の管理対象外）のみを使う。`~/.kube/config` は読み書きしない
-- `kubectl` を呼ぶ前に、接続先が `127.0.0.1` であり、ノードが `colima-cjob-verify` の 1 台だけであることを確認し、異なる場合は中断する
+- `kubectl` / `cjobctl` サブコマンドと `check` は、クラスタを操作する前に、接続先が `127.0.0.1` であり、ノードが `colima-cjob-verify` の 1 台だけであることを確認し、異なる場合は中断する
 - Docker と Kubernetes の現在の context は変更しない
+- `cjobctl` は、次の条件で実行する
+  - `KUBECONFIG` に専用の kubeconfig を指定する。`cjobctl` の接続経路は、kube クレート、`kubectl port-forward`（DB 接続）、`kubectl`（`cli` コマンド）の 3 つであり、すべてこの変数に従う
+  - `XDG_CONFIG_HOME` に `.local-verify/config` を指定し、管理者の `~/.config/cjobctl/config.toml` を読ませない
+  - `HTTPS_PROXY` / `https_proxy` を解除する。kube クレートは `NO_PROXY` を見ず、接続先が `127.0.0.1` でもプロキシを使うためである
+  - `KUBE_RS_DEBUG_OVERRIDE_URL` / `KUBE_RS_DEBUG_IMPERSONATE_USER` / `KUBE_RS_DEBUG_IMPERSONATE_GROUP` を解除する。kube クレートは、これらの値で kubeconfig の接続先とユーザーを置き換える。`kubectl` は参照しないため、接続先の確認では検出できない
+- Claude Code による直接の実行は、`.claude/settings.json` の拒否規則（`kubectl` / `cjobctl`）で防ぐ。この規則はコマンド名で判定するため、`ctl/target/debug/cjobctl` のようにパスで指定した実行は防げない
 
 **`colima delete --profile cjob-verify` を直接実行しない。** 専用の `KUBECONFIG` を指定せずに実行すると、Colima が `~/.kube/config` を変更対象にする。削除には必ず `down` を使う。
 
@@ -252,7 +268,7 @@ verify_kubectl -n verify-user exec submit-client -- sh -c 'cd /home/jovyan && /t
 
 - 実環境の overlay の内容、ネットワーク、StorageClass、GPU ノード、Kyverno のポリシー
 - amd64 のイメージ。Apple Silicon の Mac では arm64 のイメージをビルドするため、amd64 に固有の依存パッケージの問題は検出できない
-- `cjobctl` の動作。接続先を kubeconfig で決めるため、専用の `KUBECONFIG` を指定し忘れると稼働中のクラスタを操作するおそれがあり、対象から外している
+- `cjobctl` の、プロキシを経由した接続（[cjobctl.md](architecture/cjobctl.md) §3.3）と、GPU ノードや複数のノードを前提とする表示
 - ノードが Pod の受け入れを拒否した場合の使用量。スケジューラを通さずにノードを指定する必要があり、Submit API からは再現できない
 - `cjob reset` の後に同じ名前の K8s Job が作られた場合の、以前の Pod との区別。以前の Pod の終了処理中に新しいジョブを失敗させる必要があり、安定して再現できない
 - 実環境のデータの量や内容に依存する、スキーマの移行の問題。移行手順の SQL が成功することは、`psql` で変更前のスキーマに戻してから実行すれば確認できる

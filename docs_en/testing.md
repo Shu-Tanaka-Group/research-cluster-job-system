@@ -115,7 +115,7 @@ Whether to verify the behavior altered by the change is decided separately from 
 
 ### Prerequisites
 
-- The following commands must be available on macOS: `colima` (0.10.3 or later) / `kubectl` / `curl`
+- The following commands must be available on macOS: `colima` (0.10.3 or later) / `kubectl` / `curl`. `cargo` is also required to verify the behavior of `cjobctl`
 - GitHub, Docker Hub, PyPI, and the image registry of Kueue (`registry.k8s.io`) must be reachable
 - 4 CPU cores and 8 GiB of memory must be available for a dedicated virtual machine
 
@@ -139,6 +139,7 @@ scripts/verify-local-cluster.sh all
 | `up` | Creates the cluster, builds the images, and applies Kueue and the verification resources |
 | `check` | Applies cjob and verifies the check items. Can be run repeatedly while the cluster is kept |
 | `kubectl <args>` | Runs `kubectl` against the verification cluster (for verifying change-specific behavior and investigating failures) |
+| `cjobctl <args>` | Builds `ctl/` from the working tree and runs it against the verification cluster (for verifying change-specific behavior) |
 | `down` | Deletes the cluster and the container data |
 
 After changing the code, start again from `up`. The DB schema (`configmap-postgres-schema.yaml`) is applied only on the first startup of PostgreSQL, so if the schema was changed, run `down` before `up`.
@@ -192,7 +193,7 @@ scripts/verify-local-cluster.sh down
 
 `check` restores the components stopped by check item 5 and leaves a working cluster when it finishes. `up` and `check` include the same checks as `all`, so there is no need to run `all` separately. To verify again after fixing only `cli/`, keep the cluster and the `cli-builder` Pod, and repeat the steps below from copying the source. If the output does not reach that of `cjob --version`, the build or the copy has failed, and the previous binary may still be in place.
 
-Always use `scripts/verify-local-cluster.sh kubectl` to operate the cluster (see "Preventing Accidental Changes to a Live Cluster"). Run the commands below from the repository root after defining the following function. Do not change its name: a short name such as `k` could collide with an alias of `kubectl` and operate a live cluster.
+Always use the `kubectl` and `cjobctl` subcommands of `scripts/verify-local-cluster.sh` to operate the cluster (see "Preventing Accidental Changes to a Live Cluster"). Run the commands below from the repository root after defining the following function. Do not change its name: a short name such as `k` could collide with an alias of `kubectl` and operate a live cluster.
 
 ```bash
 verify_kubectl() { scripts/verify-local-cluster.sh kubectl "$@"; }
@@ -217,6 +218,15 @@ COPYFILE_DISABLE=1 tar --no-xattrs --exclude cli/target -cf - cli |
 # Example: submit a job
 verify_kubectl -n verify-user exec submit-client -- sh -c 'cd /home/jovyan && /tmp/cjob add --cpu 100m --memory 64Mi -- true'
 ```
+
+**To verify the behavior of `cjobctl`**, use the `cjobctl` subcommand. It builds `ctl/` on every run, so there is no need to rebuild after a fix. Do not run an installed `cjobctl` or a binary in `ctl/target/` directly. They read the administrator's kubeconfig and operate a live cluster.
+
+```bash
+scripts/verify-local-cluster.sh cjobctl jobs list
+scripts/verify-local-cluster.sh cjobctl db migrate
+```
+
+Running `check` again reverts changes made by `system stop` and `config set`. Changes to the DB and the ClusterQueue (`weight set`, `cluster set-quota`, etc.) remain, so restore the original values if necessary, or delete the cluster with `down`.
 
 **If you need jobs in a specific state**, prepare them as follows.
 
@@ -243,8 +253,14 @@ When verifying that an operation results in an error, also verify that the same 
 ### Preventing Accidental Changes to a Live Cluster
 
 - Only `.local-verify/kubeconfig` (not tracked by Git) is used as the kubeconfig. `~/.kube/config` is neither read nor written
-- Before calling `kubectl`, the script checks that the API server is at `127.0.0.1` and that `colima-cjob-verify` is the only node, and aborts otherwise
+- Before operating the cluster, the `kubectl` / `cjobctl` subcommands and `check` verify that the API server is at `127.0.0.1` and that `colima-cjob-verify` is the only node, and abort otherwise
 - The current contexts of Docker and Kubernetes are not changed
+- `cjobctl` runs under the following conditions
+  - `KUBECONFIG` points to the dedicated kubeconfig. `cjobctl` connects in three ways, the kube crate, `kubectl port-forward` (DB connection), and `kubectl` (`cli` commands), and all of them follow this variable
+  - `XDG_CONFIG_HOME` points to `.local-verify/config`, so that the administrator's `~/.config/cjobctl/config.toml` is not read
+  - `HTTPS_PROXY` / `https_proxy` are unset, because the kube crate ignores `NO_PROXY` and uses the proxy even when the target is `127.0.0.1`
+  - `KUBE_RS_DEBUG_OVERRIDE_URL` / `KUBE_RS_DEBUG_IMPERSONATE_USER` / `KUBE_RS_DEBUG_IMPERSONATE_GROUP` are unset, because the kube crate replaces the target and the user of the kubeconfig with their values. `kubectl` ignores them, so the check of the target cannot detect them
+- The deny rules in `.claude/settings.json` (`kubectl` / `cjobctl`) prevent Claude Code from running them directly. The rules match the command name, so they do not prevent running a binary by path, such as `ctl/target/debug/cjobctl`
 
 **Do not run `colima delete --profile cjob-verify` directly.** Without the dedicated `KUBECONFIG`, Colima modifies `~/.kube/config`. Always use `down` for deletion.
 
@@ -254,7 +270,7 @@ The following cannot be verified on this cluster, even by individual verificatio
 
 - The contents of the production overlay, and the network, StorageClass, GPU nodes, and Kyverno policies of the production environment
 - amd64 images. On an Apple Silicon Mac, arm64 images are built, so dependency problems specific to amd64 cannot be detected
-- The behavior of `cjobctl`. It is excluded because it determines its target from the kubeconfig, so forgetting to specify the dedicated `KUBECONFIG` could operate a live cluster
+- For `cjobctl`, connections through a proxy ([cjobctl.md](architecture/cjobctl.md) §3.3) and output that assumes GPU nodes or multiple nodes
 - The usage when a node rejects a Pod. This requires specifying a node without going through the scheduler, which cannot be reproduced from the Submit API
 - The distinction from earlier Pods when a K8s Job with the same name is created after `cjob reset`. This requires a new job to fail while the earlier Pod is still terminating, which cannot be reproduced reliably
 - Schema migration problems that depend on the amount or contents of the production data. Whether the SQL in the migration procedures succeeds can be verified by reverting to the previous schema with `psql` and then running it
