@@ -111,7 +111,7 @@ The tests in §1 do not cover the processing after `load_incluster_config()` in 
 
 For a PR, decide only by the paths of the changed files. Even in changes unrelated to startup, defects such as those in K8s API calls may first be found by this check.
 
-Separately, if the changed behavior needs to be verified on a cluster, perform "Verifying Change-Specific Behavior" regardless of which paths changed.
+Whether to verify the behavior altered by the change is decided separately from the paths (see "Verifying Change-Specific Behavior").
 
 ### Prerequisites
 
@@ -179,7 +179,9 @@ When applying cjob, the script also checks that the restart count of PostgreSQL 
 
 ### Verifying Change-Specific Behavior
 
-The check items of `check` are fixed and do not cover the behavior altered by an individual change. Verify on this cluster first any item you intend to verify after applying the change to the production environment. Leave for after the application only the items that fall under "What Cannot Be Verified".
+The check items of `check` are fixed and do not cover the behavior altered by an individual change. They also do not cover the behavior of `cjob` or the RBAC for deleting K8s Jobs (`cjob cancel`, etc.).
+
+Before creating a PR, individually verify the items you intend to verify after applying the change to the production environment, except those that fall under "What Cannot Be Verified", on the cluster that `check` leaves running.
 
 ```bash
 scripts/verify-local-cluster.sh up
@@ -188,27 +190,32 @@ scripts/verify-local-cluster.sh check
 scripts/verify-local-cluster.sh down
 ```
 
-`check` restores the components stopped by check item 5 and leaves a working cluster when it finishes. `up` and `check` include the same checks as `all`, so there is no need to run `all` separately.
+`check` restores the components stopped by check item 5 and leaves a working cluster when it finishes. `up` and `check` include the same checks as `all`, so there is no need to run `all` separately. To verify again after fixing only `cli/`, keep the cluster and the `cli-builder` Pod, and repeat the steps below from copying the source. If the output does not reach that of `cjob --version`, the build or the copy has failed, and the previous binary may still be in place.
 
-Always use `scripts/verify-local-cluster.sh kubectl` to operate the cluster (see "Preventing Accidental Changes to a Live Cluster").
+Always use `scripts/verify-local-cluster.sh kubectl` to operate the cluster (see "Preventing Accidental Changes to a Live Cluster"). Run the commands below from the repository root after defining the following function. Do not change its name: a short name such as `k` could collide with an alias of `kubectl` and operate a live cluster.
+
+```bash
+verify_kubectl() { scripts/verify-local-cluster.sh kubectl "$@"; }
+```
 
 **For the behavior of the Submit API**, call the API from the `submit-client` Pod. Use Python, because `curl` is not available (example: [`smoke_job.py`](../k8s/overlay-local-verify/smoke_job.py)).
 
 **For the behavior of `cjob`**, build the CLI inside the cluster and copy it to the `submit-client` Pod. The Pod used for the build is created in `default` so that it does not consume the ResourceQuota of the user namespace. crates.io must be reachable.
 
 ```bash
-k() { scripts/verify-local-cluster.sh kubectl "$@"; }
+verify_kubectl -n default run cli-builder --image=rust:1-bookworm --restart=Never --command -- sleep infinity
+verify_kubectl -n default wait --for=condition=Ready pod/cli-builder --timeout=300s
 
-k -n default run cli-builder --image=rust:1-bookworm --restart=Never --command -- sleep infinity
-k -n default wait --for=condition=Ready pod/cli-builder --timeout=300s
+# Copy the source, build it, and copy the binary
 COPYFILE_DISABLE=1 tar --no-xattrs --exclude cli/target -cf - cli |
-  k -n default exec -i cli-builder -- tar -xf - -C /tmp
-k -n default exec cli-builder -- sh -c 'cd /tmp/cli && cargo build --release --locked'
-k -n default exec cli-builder -- cat /tmp/cli/target/release/cjob |
-  k -n verify-user exec -i submit-client -- sh -c 'cat > /tmp/cjob && chmod +x /tmp/cjob'
+  verify_kubectl -n default exec -i cli-builder -- tar -xf - -C /tmp &&
+  verify_kubectl -n default exec cli-builder -- sh -c 'cd /tmp/cli && cargo build --release --locked' &&
+  verify_kubectl -n default exec cli-builder -- cat /tmp/cli/target/release/cjob |
+  verify_kubectl -n verify-user exec -i submit-client -- sh -c 'cat > /tmp/cjob && chmod +x /tmp/cjob' &&
+  verify_kubectl -n verify-user exec submit-client -- /tmp/cjob --version
 
 # Example: submit a job
-k -n verify-user exec submit-client -- sh -c 'cd /home/jovyan && /tmp/cjob add --cpu 100m --memory 64Mi -- true'
+verify_kubectl -n verify-user exec submit-client -- sh -c 'cd /home/jovyan && /tmp/cjob add --cpu 100m --memory 64Mi -- true'
 ```
 
 **If you need jobs in a specific state**, prepare them as follows.
@@ -217,7 +224,7 @@ k -n verify-user exec submit-client -- sh -c 'cd /home/jovyan && /tmp/cjob add -
 - Data created before a fix: To reproduce values that the current API does not accept, update the row of a submitted job with `psql`. Also use this data to verify the SQL to be included in the migration procedures
 
   ```bash
-  scripts/verify-local-cluster.sh kubectl exec -n cjob-system postgres-0 -- psql -U cjob -d cjob -c "<SQL>"
+  verify_kubectl -n cjob-system exec postgres-0 -- psql -U cjob -d cjob -c "<SQL>"
   ```
 
 When verifying that an operation results in an error, also verify that the same operation succeeds with valid values. This distinguishes the error from failures caused by connection or environment problems.
@@ -243,14 +250,14 @@ When verifying that an operation results in an error, also verify that the same 
 
 ### What Cannot Be Verified
 
-The following cannot be verified on this cluster, even by verifying change-specific behavior.
+The following cannot be verified on this cluster, even by individual verification.
 
 - The contents of the production overlay, and the network, StorageClass, GPU nodes, and Kyverno policies of the production environment
 - amd64 images. On an Apple Silicon Mac, arm64 images are built, so dependency problems specific to amd64 cannot be detected
 - The behavior of `cjobctl`. It is excluded because it determines its target from the kubeconfig, so forgetting to specify the dedicated `KUBECONFIG` could operate a live cluster
 - The usage when a node rejects a Pod. This requires specifying a node without going through the scheduler, which cannot be reproduced from the Submit API
 - The distinction from earlier Pods when a K8s Job with the same name is created after `cjob reset`. This requires a new job to fail while the earlier Pod is still terminating, which cannot be reproduced reliably
-- Schema migration of an existing DB
+- Schema migration problems that depend on the amount or contents of the production data. Whether the SQL in the migration procedures succeeds can be verified by reverting to the previous schema with `psql` and then running it
 
 ## 4. Test Coverage
 
