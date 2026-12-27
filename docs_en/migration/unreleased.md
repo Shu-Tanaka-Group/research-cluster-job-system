@@ -125,3 +125,46 @@ Otherwise, change them in the following order. Reflect the same values in `cjob-
    ```
 
 Consumption that has already been deleted is not restored. The DRF scores and the values shown by `cjob usage` remain lower than the actual consumption until `FAIR_SHARE_WINDOW_DAYS` days of consumption have accumulated after the change.
+
+## Confirm That No Jobs with Invalid Resource Requests Remain
+
+> Related: issue #263
+
+The Submit API now rejects CPU and memory of 0 or less and negative GPU counts (see [api.md](../architecture/api.md) §2). Jobs submitted before this change are not validated and are dispatched as they are, so check for them after applying the new Submit API. If you check before applying it, you will miss jobs submitted after the check.
+
+1. Check whether any unfinished jobs are affected
+
+   ```bash
+   kubectl exec -it -n cjob-system postgres-0 -- psql -U cjob -d cjob -c "
+     SELECT namespace, job_id, status, cpu, memory, gpu FROM jobs
+     WHERE status IN ('QUEUED', 'HELD', 'DISPATCHING', 'DISPATCHED', 'RUNNING')
+       AND (cpu_millicores <= 0 OR memory_mib <= 0 OR gpu < 0)
+     ORDER BY namespace, job_id;"
+   ```
+
+   If there are any, handle them according to their status.
+
+   - `HELD`: `cjobctl jobs cancel` does not cover these jobs, so ask the user to correct the values with `cjob set` or to run `cjob cancel`
+   - Others: Notify the user, then cancel the job
+
+     ```bash
+     cjobctl jobs cancel --namespace <namespace> --job-id <job_id>
+     ```
+
+2. Check whether negative GPU counts have reduced any usage
+
+   ```bash
+   kubectl exec -it -n cjob-system postgres-0 -- psql -U cjob -d cjob -c "
+     SELECT namespace, usage_date, flavor, gpu_seconds FROM namespace_daily_usage
+     WHERE gpu_seconds < 0
+     ORDER BY namespace, usage_date;"
+   ```
+
+   Even if there are matching rows, they stop affecting the DRF scores once `FAIR_SHARE_WINDOW_DAYS` days have passed since `usage_date`. To remove the effect immediately, update `gpu_seconds` of those rows to 0.
+
+   ```bash
+   kubectl exec -it -n cjob-system postgres-0 -- psql -U cjob -d cjob -c "
+     UPDATE namespace_daily_usage SET gpu_seconds = 0 WHERE gpu_seconds < 0;"
+   ```
+
+   If normal GPU jobs also ran on the same day and the total is 0 or more, this method cannot detect the reduction in usage.

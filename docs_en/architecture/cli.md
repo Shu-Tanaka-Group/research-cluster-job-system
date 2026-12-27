@@ -127,7 +127,7 @@ cjob set $(cjob list --status QUEUED --flavor cpu --format ids) --flavor cpu-sub
 
 Modifiable statuses are QUEUED / HELD only. Jobs from DISPATCHING onward cannot be modified (skipped) as their K8s Jobs have already been created.
 An error is returned if no options are specified.
-Validation rules are the same as `cjob add` (flavor existence check, resource limits, GPU compatibility, time-limit range).
+Validation rules are the same as `cjob add` (flavor existence check, resource format and range, GPU compatibility, time-limit range).
 
 ### 2.9 Retrieving Logs
 

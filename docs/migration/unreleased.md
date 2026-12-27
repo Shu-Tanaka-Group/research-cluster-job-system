@@ -123,3 +123,46 @@ cjobctl config show | grep -E 'USAGE_RETENTION_DAYS|FAIR_SHARE_WINDOW_DAYS'
    ```
 
 すでに削除された消費量は復元されない。DRF のスコアと `cjob usage` の値は、変更後に消費量が `FAIR_SHARE_WINDOW_DAYS` 日分蓄積されるまで、実際より小さくなる。
+
+## 要求リソースが不正なジョブが残っていないか確認する
+
+> 関連: issue #263
+
+Submit API が、0 以下の CPU・メモリと負の GPU 数を拒否するようになった（[api.md](../architecture/api.md) §2 参照）。これまでに投入されたジョブは検証されず、そのまま dispatch されるため、新しい Submit API の適用後に確認する。適用前に確認すると、確認後に投入されたジョブを見落とす。
+
+1. 未完了のジョブに該当するものがないか確認する
+
+   ```bash
+   kubectl exec -it -n cjob-system postgres-0 -- psql -U cjob -d cjob -c "
+     SELECT namespace, job_id, status, cpu, memory, gpu FROM jobs
+     WHERE status IN ('QUEUED', 'HELD', 'DISPATCHING', 'DISPATCHED', 'RUNNING')
+       AND (cpu_millicores <= 0 OR memory_mib <= 0 OR gpu < 0)
+     ORDER BY namespace, job_id;"
+   ```
+
+   該当するジョブがあれば、状態に応じて対処する。
+
+   - `HELD`: `cjobctl jobs cancel` の対象外のため、ユーザーに `cjob set` での値の修正か `cjob cancel` を依頼する
+   - それ以外: ユーザーに連絡したうえでキャンセルする
+
+     ```bash
+     cjobctl jobs cancel --namespace <namespace> --job-id <job_id>
+     ```
+
+2. 負の GPU 数によって減った使用量がないか確認する
+
+   ```bash
+   kubectl exec -it -n cjob-system postgres-0 -- psql -U cjob -d cjob -c "
+     SELECT namespace, usage_date, flavor, gpu_seconds FROM namespace_daily_usage
+     WHERE gpu_seconds < 0
+     ORDER BY namespace, usage_date;"
+   ```
+
+   該当する行があっても、`usage_date` から `FAIR_SHARE_WINDOW_DAYS` 日が経過すると DRF のスコアに影響しなくなる。すぐに影響をなくす場合は、該当する行の `gpu_seconds` を 0 に更新する。
+
+   ```bash
+   kubectl exec -it -n cjob-system postgres-0 -- psql -U cjob -d cjob -c "
+     UPDATE namespace_daily_usage SET gpu_seconds = 0 WHERE gpu_seconds < 0;"
+   ```
+
+   同じ日に正常な GPU ジョブも実行していて合計が 0 以上の場合、使用量が減っていてもこの方法では検出できない。

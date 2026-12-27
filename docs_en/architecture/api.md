@@ -86,10 +86,37 @@ If `resources.flavor` does not exist in `RESOURCE_FLAVORS`, returns 400.
 { "detail": "The specified flavor 'xxx' does not exist. Available flavors: cpu, gpu-a100" }
 ```
 
+If `resources.cpu` / `resources.memory` cannot be interpreted as a quantity (including `nan` / `inf`), or is 0 or less, returns 400. If `resources.gpu` is negative, also returns 400 (0 means no GPU). This validation is performed even if no node for the specified flavor exists in the `node_resources` table.
+
+```json
+{ "detail": "Requested CPU (abc) has an invalid format (e.g., 2, 0.5, 500m)" }
+```
+
+```json
+{ "detail": "Requested memory (4GB) has an invalid format (e.g., 4Gi, 500Mi)" }
+```
+
+```json
+{ "detail": "Requested CPU (0) must be greater than 0" }
+```
+
+```json
+{ "detail": "Requested memory (0Gi) must be greater than 0" }
+```
+
+```json
+{ "detail": "Requested GPU (-1) must be 0 or greater" }
+```
+
+**Why lower bounds are validated**: Usage is computed from the requested values (see [database.md](database.md) §5.2), so accepting out-of-range values would make it possible to bypass the resource limits and the fairness control.
+
+- CPU or memory is `0`: No limit is set on the container, and the usage is also recorded as 0
+- GPU is negative: The job runs as one that requests no GPU, and the usage already recorded decreases
+
 If the requested resources (CPU / memory) exceed the effective limit for the specified flavor, returns 400.
 The effective limit is determined by `min(max node allocatable, nominalQuota)`.
 This prevents jobs that cannot fit on a single node or exceed the quota from being accepted by Kueue and stalling indefinitely in the DISPATCHED state.
-If no node for the specified flavor exists in the `node_resources` table (e.g., Watcher not running), this validation is skipped.
+If no node for the specified flavor exists in the `node_resources` table (e.g., Watcher not running), this limit validation is skipped.
 If the `flavor_quotas` table has no data, validation is performed using only the max node allocatable.
 
 ```json
@@ -209,7 +236,7 @@ The `_INDEX_` placeholder accepted by the CLI is replaced with `$CJOB_INDEX` on 
 
 ### Validation
 
-In addition to the validation shared with `POST /v1/jobs` (single node resource excess, GPU validation, time_limit, image resolution, job count limit, DELETING check), the following sweep-specific validation is performed.
+In addition to the validation shared with `POST /v1/jobs` (resource format and lower bounds, single node resource excess, GPU validation, time_limit, image resolution, job count limit, DELETING check), the following sweep-specific validation is performed.
 
 - `completions` is less than 1 → 400
 - `completions` exceeds `MAX_SWEEP_COMPLETIONS` (default 1000) → 400
@@ -636,7 +663,7 @@ When the image changes, the before/after values of `image` are also recorded in 
 
 ### Validation
 
-Validation is performed against the merged state of the specified fields and the current values of unspecified fields. Validation rules are the same as §2 (POST /v1/jobs): flavor existence check, CPU/memory limits, GPU compatibility, time_limit range.
+Validation is performed against the merged state of the specified fields and the current values of unspecified fields. Validation rules are the same as §2 (POST /v1/jobs): flavor existence check, resource format and lower bounds, CPU/memory limits, GPU compatibility, time_limit range. The current values of unspecified fields are also subject to validation.
 
 ```json
 { "detail": "Please specify at least one parameter to modify" }
