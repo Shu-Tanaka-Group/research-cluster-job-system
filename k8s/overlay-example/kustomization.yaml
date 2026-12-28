@@ -24,12 +24,12 @@ kind: Kustomization
 # base はリポジトリの Git URL で参照する。overlay を置くマシンにリポジトリを
 # clone しておく必要がなく、?ref= のタグで base のバージョンを固定できる。
 resources:
-  - https://github.com/Shu-Tanaka-Group/research-cluster-job-system.git//k8s/base?ref=1.16.0
+  - https://github.com/Shu-Tanaka-Group/research-cluster-job-system.git//k8s/base?ref=1.17.0
   # Prometheus Operator を使用している場合は以下を追加する
   # （ServiceMonitor / PodMonitor の CRD が必要）。
   # CRD を作り直すと ServiceMonitor / PodMonitor も道連れで消えるため、
   # その場合はこの overlay を再 apply する。
-  - https://github.com/Shu-Tanaka-Group/research-cluster-job-system.git//k8s/base/prometheus-operator?ref=1.16.0
+  - https://github.com/Shu-Tanaka-Group/research-cluster-job-system.git//k8s/base/prometheus-operator?ref=1.17.0
 
   # GitHub に到達できない環境、または base をローカルで改変して試す場合は
   # 相対パスで参照する。この場合は git checkout <VERSION> で base のバージョンを揃える。
@@ -40,13 +40,13 @@ resources:
 images:
   - name: cjob-submit-api
     newName: your-registry/cjob-submit-api
-    newTag: "1.16.0"
+    newTag: "1.17.0"
   - name: cjob-dispatcher
     newName: your-registry/cjob-dispatcher
-    newTag: "1.16.0"
+    newTag: "1.17.0"
   - name: cjob-watcher
     newName: your-registry/cjob-watcher
-    newTag: "1.16.0"
+    newTag: "1.17.0"
 
 patches:
   # StorageClass の指定
