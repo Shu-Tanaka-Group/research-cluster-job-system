@@ -126,7 +126,7 @@ cjobctl config show | grep -E 'USAGE_RETENTION_DAYS|FAIR_SHARE_WINDOW_DAYS'
 
 ## 要求リソースが不正なジョブが残っていないか確認する
 
-> 関連: issue #263
+> 関連: issue #263 / issue #274
 
 Submit API が、0 以下の CPU・メモリと負の GPU 数を拒否するようになった（[api.md](../architecture/api.md) §2 参照）。これまでに投入されたジョブは検証されず、そのまま dispatch されるため、新しい Submit API の適用後に確認する。適用前に確認すると、確認後に投入されたジョブを見落とす。
 
@@ -140,14 +140,11 @@ Submit API が、0 以下の CPU・メモリと負の GPU 数を拒否するよ�
      ORDER BY namespace, job_id;"
    ```
 
-   該当するジョブがあれば、状態に応じて対処する。
+   該当するジョブがあれば、ユーザーに連絡したうえでキャンセルする。`HELD` のジョブをキャンセルするには、`cjobctl` を新しいバージョンに更新しておく必要がある。
 
-   - `HELD`: `cjobctl jobs cancel` の対象外のため、ユーザーに `cjob set` での値の修正か `cjob cancel` を依頼する
-   - それ以外: ユーザーに連絡したうえでキャンセルする
-
-     ```bash
-     cjobctl jobs cancel --namespace <namespace> --job-id <job_id>
-     ```
+   ```bash
+   cjobctl jobs cancel --namespace <namespace> --job-id <job_id>
+   ```
 
 2. 負の GPU 数によって減った使用量がないか確認する
 

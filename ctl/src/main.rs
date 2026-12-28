@@ -121,7 +121,7 @@ enum JobsCommands {
         /// Cancel a specific job by ID
         #[arg(long)]
         job_id: Option<i32>,
-        /// Cancel all jobs with this status (e.g. RUNNING, QUEUED, DISPATCHED)
+        /// Cancel all jobs with this status (e.g. RUNNING, QUEUED, DISPATCHED, HELD)
         #[arg(long)]
         status: Option<String>,
         /// Cancel all active jobs in the namespace

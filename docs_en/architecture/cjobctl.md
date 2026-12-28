@@ -141,6 +141,35 @@ Since `DISPATCHED` and `STARTED` may include NULL, the NULL handling for `--sort
 
 The node name is acquired by Watcher from the Pod's `spec.nodeName` at the RUNNING transition and recorded in the DB. For jobs that complete instantaneously (transitioning directly to SUCCEEDED/FAILED without going through RUNNING), retrieval is attempted from the Pod as a fallback at the completion transition. If the node name could not be recorded, it is fetched again while the K8s Job exists (see [watcher.md](watcher.md) §4.3.1). Unexecuted jobs such as QUEUED / DISPATCHED are displayed as `-`.
 
+#### `cjobctl jobs cancel`
+
+Cancels jobs in the specified namespace. It only updates `status` in the DB to `CANCELLED`; if a K8s Job exists, the Watcher deletes it (see [api.md](api.md) §5).
+
+The cancellable statuses are `QUEUED` / `DISPATCHING` / `DISPATCHED` / `RUNNING` / `HELD`, the same as for cancel in the Submit API.
+
+Specify the target with exactly one of the following.
+
+| Option | Target | Handling of non-cancellable statuses |
+|---|---|---|
+| `--job-id <id>` | The specified job | Displays `Skipping job <id> (status: <status>)` and leaves the job unchanged |
+| `--status <s>` | All jobs in the specified status | Exits with an error |
+| `--all` | All jobs in a cancellable status | Not included in the target |
+
+Before execution, the target jobs are displayed for confirmation. Their statuses are also displayed so that mistakes can be noticed, because `--all` also cancels `HELD` jobs, which users have put on hold.
+
+```
+$ cjobctl jobs cancel --namespace user-bob --all
+Will cancel 2 job(s) in namespace 'user-bob':
+  job_id: 12 (RUNNING)
+  job_id: 15 (HELD)
+Proceed? [y/N] y
+2 job(s) cancelled.
+```
+
+The displayed statuses are those at the time of confirmation. A job whose status changes before you respond is still cancelled if its new status is cancellable.
+
+Unlike cancel in the Submit API, nothing is recorded in `job_events` or the metrics (`cjob_jobs_completed_total`).
+
 ### 5.2 Resource Consumption
 
 | Command | Overview | Target table |

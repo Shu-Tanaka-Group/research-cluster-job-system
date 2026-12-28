@@ -266,7 +266,7 @@ cjobctl user disable --namespace user-alice user-bob
 cjobctl jobs cancel --namespace <namespace> --all
 ```
 
-無効化しても、既に QUEUED / DISPATCHED / RUNNING のジョブはそのまま動き続ける。完全に停止したい場合は `cjobctl jobs cancel --namespace <namespace> --all` で該当 namespace の全アクティブジョブをキャンセルすること。
+無効化しても、既に QUEUED / DISPATCHED / RUNNING のジョブはそのまま動き続ける。HELD のジョブは無効化中には実行されないが、アクセスの再開後にユーザーが release すると実行される。完全に停止したい場合は `cjobctl jobs cancel --namespace <namespace> --all` で、HELD を含む該当 namespace の全アクティブジョブをキャンセルすること。
 
 ### 5.3 ユーザーのアクセスを再開する
 

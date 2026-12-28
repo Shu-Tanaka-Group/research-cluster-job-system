@@ -452,6 +452,10 @@ pub async fn summary(client: &Client) -> Result<()> {
     Ok(())
 }
 
+/// Statuses that can be cancelled. Must match `CANCELLABLE_STATUSES` of the
+/// Submit API (`server/src/cjob/api/services.py`).
+const CANCELLABLE_STATUSES: [&str; 5] = ["QUEUED", "DISPATCHING", "DISPATCHED", "RUNNING", "HELD"];
+
 pub async fn cancel(
     client: &Client,
     namespace: &str,
@@ -468,8 +472,6 @@ pub async fn cancel(
         bail!("Specify exactly one of --job-id, --status, or --all");
     }
 
-    let cancellable_statuses = ["QUEUED", "DISPATCHING", "DISPATCHED", "RUNNING"];
-
     // Find target jobs
     let rows = if let Some(id) = job_id {
         client
@@ -480,11 +482,11 @@ pub async fn cancel(
             )
             .await?
     } else if let Some(s) = status {
-        if !cancellable_statuses.contains(&s) {
+        if !CANCELLABLE_STATUSES.contains(&s) {
             bail!(
                 "Cannot cancel jobs with status '{}'. Cancellable statuses: {}",
                 s,
-                cancellable_statuses.join(", ")
+                CANCELLABLE_STATUSES.join(", ")
             );
         }
         client
@@ -502,7 +504,7 @@ pub async fn cancel(
                 "SELECT job_id, status FROM jobs \
                  WHERE namespace = $1 AND status = ANY($2) \
                  ORDER BY job_id",
-                &[&namespace, &cancellable_statuses.as_slice()],
+                &[&namespace, &CANCELLABLE_STATUSES.as_slice()],
             )
             .await?
     };
@@ -513,12 +515,12 @@ pub async fn cancel(
     }
 
     // Filter to cancellable jobs and report skipped ones
-    let mut targets: Vec<i32> = Vec::new();
+    let mut targets: Vec<(i32, &str)> = Vec::new();
     for row in &rows {
         let id: i32 = row.get(0);
         let st: &str = row.get(1);
-        if cancellable_statuses.contains(&st) {
-            targets.push(id);
+        if CANCELLABLE_STATUSES.contains(&st) {
+            targets.push((id, st));
         } else {
             println!("Skipping job {} (status: {})", id, st);
         }
@@ -535,8 +537,8 @@ pub async fn cancel(
         targets.len(),
         namespace
     );
-    for id in &targets {
-        println!("  job_id: {}", id);
+    for (id, st) in &targets {
+        println!("  job_id: {} ({})", id, st);
     }
     print!("Proceed? [y/N] ");
     io::stdout().flush()?;
@@ -548,12 +550,13 @@ pub async fn cancel(
     }
 
     // Execute cancel
+    let target_ids: Vec<i32> = targets.iter().map(|(id, _)| *id).collect();
     let updated = client
         .execute(
             "UPDATE jobs SET status = 'CANCELLED' \
              WHERE namespace = $1 AND job_id = ANY($2) \
                AND status = ANY($3)",
-            &[&namespace, &targets, &cancellable_statuses.as_slice()],
+            &[&namespace, &target_ids, &CANCELLABLE_STATUSES.as_slice()],
         )
         .await?;
 
@@ -637,6 +640,24 @@ mod tests {
             format_time_limit(DAY, "SUCCEEDED", Some(started_at()), now),
             "1d 0h"
         );
+    }
+
+    #[test]
+    fn cancellable_statuses_match_submit_api() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../server/src/cjob/api/services.py");
+        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {}", path, e));
+        let mut server: Vec<&str> = source
+            .lines()
+            .find_map(|l| l.strip_prefix("CANCELLABLE_STATUSES = {"))
+            .and_then(|l| l.strip_suffix('}'))
+            .expect("CANCELLABLE_STATUSES is not a one-line set in services.py")
+            .split(',')
+            .map(|s| s.trim().trim_matches('"'))
+            .collect();
+        let mut ctl = CANCELLABLE_STATUSES.to_vec();
+        server.sort_unstable();
+        ctl.sort_unstable();
+        assert_eq!(ctl, server);
     }
 
     #[test]
