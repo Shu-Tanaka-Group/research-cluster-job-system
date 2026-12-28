@@ -287,7 +287,7 @@ The resolution is performed by the Submit API rather than the CLI for the follow
 - Because the resolved value is stored in `jobs.image`, `cjob status` shows the actual image, and the value does not shift across retries or re-dispatch
 - Changes to `RESOURCE_FLAVORS` do not apply retroactively to already-submitted jobs
 
-**Backward compatibility**: An old CLI always sends `image`, so it is always adopted at priority 1 and behaves as before. However, an old CLI never applies the flavor default image, so using this feature requires updating the CLI (see [migration/unreleased.md](../migration/unreleased.md)).
+**Backward compatibility**: An old CLI always sends `image`, so it is always adopted at priority 1 and behaves as before. However, an old CLI never applies the flavor default image, so using this feature requires updating the CLI (see [migration/v1.16.0.md](../migration/v1.16.0.md)).
 
 The Submit API holds no list of allowed images. Restricting the usable images is delegated to the Kyverno `restrict-job-image` policy ([deployment.md](../deployment.md) §14), keeping enforcement in a single layer. Consequently, specifying a disallowed image or a nonexistent tag still gets the job accepted, and it becomes FAILED through admission rejection after dispatch or image pull failure detection ([watcher.md](watcher.md) §3 Step 11).
 
