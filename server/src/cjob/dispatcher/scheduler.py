@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from cjob.config import Settings
 from cjob.metrics import JOBS_COMPLETED_TOTAL
 from cjob.models import Job, JobEvent
-from cjob.resource_utils import parse_cpu_millicores, parse_memory_mib
+from cjob.resource_utils import parse_flavor_quota
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +31,8 @@ def _fetch_flavor_caps(
 
     For each flavor, takes MIN(allocatable total, nominalQuota) as capacity
     and stores drf_weight separately.  If flavor_quotas is empty (Watcher not
-    yet synced), falls back to raw allocatable totals with weight 1.0.
+    yet synced), falls back to raw allocatable totals with weight 1.0.  A quota
+    that cannot be parsed is ignored, but its drf_weight is still used.
     Returns empty dict when node_resources is empty (DRF disabled).
     """
     # Per-flavor allocatable from node_resources
@@ -54,36 +55,20 @@ def _fetch_flavor_caps(
         text("SELECT flavor, cpu, memory, gpu, drf_weight FROM flavor_quotas")
     ).mappings().all()
 
-    quotas: dict[str, dict[str, int | float]] = {}
-    for row in quota_rows:
-        quotas[row["flavor"]] = {
-            "cpu": parse_cpu_millicores(row["cpu"]),
-            "mem": parse_memory_mib(row["memory"]),
-            "gpu": int(row["gpu"]),
-            "weight": float(row["drf_weight"]),
-        }
+    quotas = {row["flavor"]: parse_flavor_quota(row) for row in quota_rows}
+    weights = {row["flavor"]: float(row["drf_weight"]) for row in quota_rows}
 
     caps: dict[str, dict[str, float]] = {}
     for row in alloc_rows:
         flavor = row["flavor"]
-        alloc_cpu = row["total_cpu"]
-        alloc_mem = row["total_memory"]
-        alloc_gpu = row["total_gpu"]
-
-        if flavor in quotas:
-            caps[flavor] = {
-                "cpu": float(min(alloc_cpu, quotas[flavor]["cpu"])),
-                "mem": float(min(alloc_mem, quotas[flavor]["mem"])),
-                "gpu": float(min(alloc_gpu, quotas[flavor]["gpu"])),
-                "weight": quotas[flavor]["weight"],
-            }
-        else:
-            caps[flavor] = {
-                "cpu": float(alloc_cpu),
-                "mem": float(alloc_mem),
-                "gpu": float(alloc_gpu),
-                "weight": 1.0,
-            }
+        cap = {
+            "cpu": row["total_cpu"],
+            "mem": row["total_memory"],
+            "gpu": row["total_gpu"],
+        }
+        quota = quotas.get(flavor) or cap
+        caps[flavor] = {res: float(min(cap[res], quota[res])) for res in cap}
+        caps[flavor]["weight"] = weights.get(flavor, 1.0)
 
     return caps
 
@@ -452,7 +437,8 @@ def estimate_available_cluster_resources(
     """Estimate available ClusterQueue resources per flavor.
 
     Returns a dict mapping flavor name to available {cpu, mem, gpu}.
-    Flavors not in flavor_quotas are omitted (treated as unrestricted).
+    Flavors not in flavor_quotas, and flavors whose quota cannot be parsed, are
+    omitted (treated as unrestricted).
     """
     # Load nominalQuota per flavor from flavor_quotas table
     quota_rows = session.execute(
@@ -464,11 +450,9 @@ def estimate_available_cluster_resources(
 
     quotas: dict[str, dict[str, int]] = {}
     for row in quota_rows:
-        quotas[row["flavor"]] = {
-            "cpu": parse_cpu_millicores(row["cpu"]),
-            "mem": parse_memory_mib(row["memory"]),
-            "gpu": int(row["gpu"]),
-        }
+        quota = parse_flavor_quota(row)
+        if quota is not None:
+            quotas[row["flavor"]] = quota
 
     # Sum resources consumed by RUNNING jobs per flavor
     running_rows = session.execute(

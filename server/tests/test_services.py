@@ -445,6 +445,40 @@ class TestSubmitJob:
         resp = submit_job(db_session, NS, "alice", req)
         assert resp.status == "QUEUED"
 
+    @pytest.mark.parametrize("cpu_quota", ["1k", "1Ki"])
+    def test_large_or_unparsable_quota_falls_back_to_node(self, db_session, cpu_quota):
+        """1k is above the node limit. 1Ki cannot be parsed, which must not return 500."""
+        from sqlalchemy import text
+
+        db_session.execute(
+            text(
+                "INSERT INTO node_resources (node_name, cpu_millicores, memory_mib, gpu, flavor) "
+                "VALUES ('node-1', 64000, 262144, 4, 'gpu')"
+            )
+        )
+        db_session.execute(
+            text(
+                "INSERT INTO flavor_quotas (flavor, cpu, memory, gpu) "
+                "VALUES ('gpu', :cpu, '1000Gi', '1k')"
+            ),
+            {"cpu": cpu_quota},
+        )
+        db_session.flush()
+
+        def submit(cpu, gpu):
+            resources = ResourceSpec(cpu=cpu, memory="1Gi", gpu=gpu, flavor="gpu")
+            submit_job(db_session, NS, "alice", _make_request(resources=resources))
+            submit_sweep(
+                db_session, NS, "alice",
+                _make_sweep_request(completions=2, parallelism=1, resources=resources),
+            )
+
+        submit("64", 4)
+        for cpu, gpu in [("65", 0), ("1", 5)]:
+            with pytest.raises(HTTPException) as exc_info:
+                submit(cpu, gpu)
+            assert "exceeds the maximum node capacity" in exc_info.value.detail
+
 
 # ── list_jobs ──
 
@@ -1445,7 +1479,7 @@ def _set_bulk_with(session, **resources):
 
 
 @pytest.mark.parametrize("request_with", [_submit_with, _sweep_with, _set_with, _set_bulk_with])
-class TestResourceLowerBounds:
+class TestResourceRange:
     """No node is registered, so these checks must not depend on node_resources."""
 
     @pytest.mark.parametrize(
@@ -1459,6 +1493,7 @@ class TestResourceLowerBounds:
             ({"cpu": ""}, "Requested CPU () has an invalid format"),
             ({"cpu": "nan"}, "Requested CPU (nan) has an invalid format"),
             ({"cpu": "inf"}, "Requested CPU (inf) has an invalid format"),
+            ({"cpu": "1G"}, "Requested CPU (1G) is too large"),
             ({"memory": "0"}, "Requested memory (0) must be greater than 0"),
             ({"memory": "0Gi"}, "Requested memory (0Gi) must be greater than 0"),
             ({"memory": "-1"}, "Requested memory (-1) must be greater than 0"),
@@ -1466,6 +1501,7 @@ class TestResourceLowerBounds:
             ({"memory": "4GB"}, "Requested memory (4GB) has an invalid format"),
             ({"memory": "nanGi"}, "Requested memory (nanGi) has an invalid format"),
             ({"memory": "infGi"}, "Requested memory (infGi) has an invalid format"),
+            ({"memory": "2Pi"}, "Requested memory (2Pi) is too large"),
             ({"gpu": -1}, "Requested GPU (-1) must be 0 or greater"),
         ],
     )

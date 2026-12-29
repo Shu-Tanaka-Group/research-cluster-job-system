@@ -31,7 +31,7 @@ dominant_share = Σ_f ( GREATEST(consumed_cpu_f / capacity_cpu_f,
 
 この方式により、小さい flavor のリソース消費が大きい flavor の容量に希釈されることなく、flavor 単位の資源逼迫が DRF スコアに正確に反映される。
 
-DRF 正規化に使用する flavor ごとの容量は、`node_resources` テーブル（[database.md](database.md) §6）の allocatable 合計と `flavor_quotas` テーブル（[database.md](database.md) §7）の nominalQuota の小さい方を取る（weight は乗じない。weight は dominant share 計算後に乗じる）。Watcher がノードの `allocatable` と ClusterQueue の nominalQuota を定期的に同期するため、ノードの追加・撤去や quota 変更が自動的に反映される。`flavor_quotas` テーブルが空の場合（Watcher 未同期時）は `node_resources` の allocatable 合計をそのまま使用し（weight 1.0 扱い）、`node_resources` テーブルも空の場合は DRF ソートを無効化して namespace 名順にフォールバックする。
+DRF 正規化に使用する flavor ごとの容量は、`node_resources` テーブル（[database.md](database.md) §6）の allocatable 合計と `flavor_quotas` テーブル（[database.md](database.md) §7）の nominalQuota の小さい方を取る（weight は乗じない。weight は dominant share 計算後に乗じる）。Watcher がノードの `allocatable` と ClusterQueue の nominalQuota を定期的に同期するため、ノードの追加・撤去や quota 変更が自動的に反映される。`flavor_quotas` テーブルが空の場合（Watcher 未同期時）は `node_resources` の allocatable 合計をそのまま使用し（weight 1.0 扱い）、nominalQuota を数値に変換できない flavor も allocatable 合計をそのまま使用し（weight は設定値。[resources.md](resources.md) §3 参照）、`node_resources` テーブルも空の場合は DRF ソートを無効化して namespace 名順にフォールバックする。
 
 **消費量データの保持：** `namespace_daily_usage` の古い行の削除は `USAGE_RETENTION_DAYS`（デフォルト 7）で制御する。DRF 計算ウィンドウ（`FAIR_SHARE_WINDOW_DAYS`）とは別のキーで設定するため、将来 DRF 以外の用途で消費量データを参照する場合に、より長い期間のデータを保持できる。ただし、両キーとも 1 以上であることと、`USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` が必須である（[resources.md](resources.md) §2 参照）。
 
@@ -420,7 +420,7 @@ available[flavor] = flavor_quotas[flavor] - SUM(RUNNING jobs の resource[flavor
 - クラスタ全体の RUNNING ジョブを flavor 別に集計し、消費中のリソースを算出する
 - DISPATCHED ジョブは集計に含めない。滞留ジョブを含む DISPATCHED ジョブは Kueue に admit されていない可能性があり、ClusterQueue のリソースを消費していないため
 - sweep ジョブの場合は `parallelism` 倍のリソースを消費しているものとして計算する
-- `flavor_quotas` テーブルに行がない flavor は制限なしとして扱う
+- `flavor_quotas` テーブルに行がない flavor と、nominalQuota を数値に変換できない flavor（[resources.md](resources.md) §3 参照）は制限なしとして扱う
 
 #### 2.4.4 隙間充填ロジック
 

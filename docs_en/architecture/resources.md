@@ -200,3 +200,31 @@ For details on node resource synchronization, see [watcher.md](watcher.md) §1.1
 | `DEFAULT_TIME_LIMIT_SECONDS` | ConfigMap | 86400 (24h) | Submit API | Per job | Default execution time limit applied when `time_limit_seconds` is omitted. |
 | `MAX_TIME_LIMIT_SECONDS` | ConfigMap | 604800 (7d) | Submit API | Per job | Maximum value of `time_limit_seconds` that a user can specify. |
 | Time limit enforcement | Watcher (reconcile cycle) | DB's `time_limit_seconds` | Watcher | Per job | Execution time limit measured from the job's `started_at` (the time the Watcher observed RUNNING). When the limit is exceeded, the Watcher deletes the K8s Job and transitions it to FAILED (`time limit exceeded`) (see [watcher.md](watcher.md) §3 Step 9). Neither the Kueue admission wait time (suspend period) nor the time a Pod spends Pending waiting for a node after admission is included. For a sweep, however, the time the remaining tasks wait for a free node after the first task has started is included. |
+
+## 3. Quantity Conversion Rules
+
+The Submit API, Dispatcher, Watcher, `cjob`, and `cjobctl` convert Kubernetes quantities to numbers by the same rules. This applies to the values requested at submission, the nominalQuota of the ClusterQueue, `hard` and `used` of the ResourceQuota, the allocatable of nodes, and the requests of DaemonSet Pods.
+
+| Target | Unit after conversion | Supported notations |
+|---|---|---|
+| CPU | Millicores (rounded up) | Number of cores (`64`, `0.5`), `m`, decimal suffixes |
+| Memory | MiB (rounded up) | Number of bytes (`1048576`), `m`, decimal suffixes, binary suffixes |
+| GPU count, `count/jobs.batch` | Count | Count (`4`), decimal suffixes. A value that is not an integer cannot be converted |
+
+- The decimal suffixes are `k` / `M` / `G` / `T` / `P` / `E`, and the binary suffixes are `Ki` / `Mi` / `Gi` / `Ti` / `Pi` / `Ei`
+- Exponent notation (`1e3`, `129e6`) can also be used for values without a suffix
+- `n` / `u`, and the binary suffixes for CPU, GPU count, and `count/jobs.batch`, are valid in Kubernetes but not supported, because there is no use for them with these targets
+
+**Why decimal suffixes are supported for CPU and counts**: Kubernetes normalizes the values of a ResourceQuota when storing them, so even a value that the administrator wrote as `1000` becomes `1k`. The same applies to `used`, which gets a suffix when the usage is exactly a multiple of 1000.
+
+### Handling Values That Cannot Be Converted
+
+A single value that cannot be converted must not stop processing for other flavors or namespaces.
+
+| Value | Handling |
+|---|---|
+| Values requested at submission | Returns 400 ([api.md](api.md) §2) |
+| nominalQuota of the ClusterQueue | The Dispatcher and Submit API treat the flavor as having no nominalQuota (for all of CPU, memory, and GPU) and log an error. Only the allocatable of nodes is used for the flavor's capacity and the limits at submission. The configured `drf_weight` is still used |
+| `hard` / `used` of the ResourceQuota | The Watcher skips the sync of the namespace and logs an error. The row in `namespace_resource_quotas` keeps its previous values ([watcher.md](watcher.md) §1.3) |
+
+**Why dispatching continues for a flavor whose nominalQuota cannot be converted**: Kueue enforces the actual limit at admission, so jobs do not run beyond the quota even if dispatching continues. However, jobs that exceed the quota are also accepted at submission, and they stall in DISPATCHED. The administrator needs to check the error log and change the value in the ClusterQueue to a supported notation.

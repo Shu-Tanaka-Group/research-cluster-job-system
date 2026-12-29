@@ -86,7 +86,7 @@ If `resources.flavor` does not exist in `RESOURCE_FLAVORS`, returns 400.
 { "detail": "The specified flavor 'xxx' does not exist. Available flavors: cpu, gpu-a100" }
 ```
 
-If `resources.cpu` / `resources.memory` cannot be interpreted as a quantity (including `nan` / `inf`), or is 0 or less, returns 400. If `resources.gpu` is negative, also returns 400 (0 means no GPU). This validation is performed even if no node for the specified flavor exists in the `node_resources` table.
+If `resources.cpu` / `resources.memory` cannot be interpreted as a quantity (including `nan` / `inf`), is 0 or less, or is too large to fit in the DB's `INTEGER`, returns 400. If `resources.gpu` is negative, also returns 400 (0 means no GPU). See [resources.md](resources.md) §3 for the supported notations. This validation is performed even if no node for the specified flavor exists in the `node_resources` table.
 
 ```json
 { "detail": "Requested CPU (abc) has an invalid format (e.g., 2, 0.5, 500m)" }
@@ -105,6 +105,10 @@ If `resources.cpu` / `resources.memory` cannot be interpreted as a quantity (inc
 ```
 
 ```json
+{ "detail": "Requested CPU (1G) is too large" }
+```
+
+```json
 { "detail": "Requested GPU (-1) must be 0 or greater" }
 ```
 
@@ -117,7 +121,7 @@ If the requested resources (CPU / memory) exceed the effective limit for the spe
 The effective limit is determined by `min(max node allocatable, nominalQuota)`.
 This prevents jobs that cannot fit on a single node or exceed the quota from being accepted by Kueue and stalling indefinitely in the DISPATCHED state.
 If no node for the specified flavor exists in the `node_resources` table (e.g., Watcher not running), this limit validation is skipped.
-If the `flavor_quotas` table has no data, validation is performed using only the max node allocatable.
+If the `flavor_quotas` table has no data, or if nominalQuota cannot be converted to a number (see [resources.md](resources.md) §3), validation is performed using only the max node allocatable. Likewise, the limit for a sweep (see §2.1) is determined using only the allocatable total.
 
 ```json
 { "detail": "Requested CPU (128) exceeds the maximum node capacity (64000m) for flavor 'cpu'" }

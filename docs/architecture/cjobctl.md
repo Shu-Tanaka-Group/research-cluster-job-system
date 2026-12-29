@@ -232,11 +232,10 @@ DOM_SHARE(ns)         = drf_score(ns) / namespace_weight(ns)
 
 各 flavor の容量 `cap_*` は `node_resources` の allocatable 合計を `flavor_quotas` の nominalQuota で上限クランプした値（`min(allocatable, nominalQuota)`）を使用する。`node_resources` が空、または `flavor_quotas` に該当 flavor が無い場合は fallback として allocatable をそのまま用いる。`node_resources` 自体が空の場合は DRF セクション全体を `No node_resources data. DRF disabled.` に置き換える（Dispatcher は DRF ソートを無効化して namespace 名順にフォールバックするが、cjobctl は計算不能であることを明示する）。
 
-nominalQuota は、Dispatcher と同じ規則で数値に変換する（CPU の `m` と、メモリの 2 進・10 進の接尾辞に対応する）。変換できない値がある場合は、該当する flavor と値を次のように警告し、DRF セクションの表を表示しない。0 とみなすと、そのリソースの消費が DRF スコアに反映されず、Dispatcher と異なる値と並び順を表示するためである。
+nominalQuota は、Dispatcher と同じ規則（[resources.md](resources.md) §3）で数値に変換する。変換できない値がある flavor は、該当する値を次のように標準エラー出力へ警告し、Dispatcher と同じく allocatable をそのまま容量とする。
 
 ```
-Warning: Cannot parse the memory quota '500X' of flavor 'cpu'.
-DRF dominant share cannot be computed.
+Warning: Cannot parse the memory quota '500X' of flavor 'cpu'. Using node allocatable as its capacity, as the Dispatcher does.
 ```
 
 行の並び順は `DOM_SHARE` 昇順（=消費の少ない namespace が上）。`WEIGHT = 0` の namespace は `DOM_SHARE` を `inf` 相当として末尾に配置する。

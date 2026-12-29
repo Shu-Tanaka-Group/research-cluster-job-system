@@ -6,7 +6,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from cjob.config import Settings
-from cjob.resource_utils import parse_cpu_millicores, parse_memory_mib
+from cjob.resource_utils import parse_count, parse_cpu_millicores, parse_memory_mib
 
 logger = logging.getLogger(__name__)
 
@@ -119,7 +119,7 @@ def sync_node_resources(session: Session, settings: Settings):
         cpu = max(0, cpu_raw - ds_cpu)
         mem = max(0, mem_raw - ds_mem)
         gpu_resource = flavor_def.gpu_resource_name
-        gpu = int(alloc.get(gpu_resource, "0")) if gpu_resource else 0
+        gpu = parse_count(alloc.get(gpu_resource, "0")) if gpu_resource else 0
         current_nodes.add(name)
 
         session.execute(

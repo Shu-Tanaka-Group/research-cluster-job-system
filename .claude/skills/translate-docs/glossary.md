@@ -95,6 +95,8 @@
 | 構造バリデーション / 構造チェック | structural validation / structural check | 日本語側の使い分けに従う。`structure validation` とは綴らない |
 | 突き合わせる | cross-check | 他キーの現在値との照合 |
 | 整合（設定値どうしの） | consistency | 「整合チェック」は `consistency check` |
+| 数量（Kubernetes の） | quantity | 「数値に変換する」は `convert to a number` |
+| 10 進の接尾辞 / 2 進の接尾辞 | decimal suffix / binary suffix | **`decimal prefix` は使わない** |
 
 ## コンポーネントと運用
 

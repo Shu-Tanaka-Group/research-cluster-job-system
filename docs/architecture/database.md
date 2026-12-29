@@ -329,7 +329,7 @@ GROUP BY flavor;
 SELECT flavor, cpu, memory, gpu FROM flavor_quotas;
 ```
 
-Python 側で flavor ごとに `MIN(allocatable, nominalQuota)` を計算し、`drf_weight` と合わせて per-flavor 容量として保持する（`_fetch_flavor_caps()` 関数）。nominalQuota の TEXT 値は `parse_cpu_millicores()` / `parse_memory_mib()` でパースする。
+Python 側で flavor ごとに `MIN(allocatable, nominalQuota)` を計算し、`drf_weight` と合わせて per-flavor 容量として保持する（`_fetch_flavor_caps()` 関数）。nominalQuota の TEXT 値は `parse_cpu_millicores()` / `parse_memory_mib()` / `parse_count()` でパースする。変換できない場合は allocatable をそのまま容量とする（[resources.md](resources.md) §3 参照）。
 
 **cjobctl（flavor 別 allocatable 合計）**: `set-quota` のバリデーションで、指定 flavor に対応するノード群の allocatable 合計を取得する。flavor 名は Kueue ResourceFlavor 名と統一されているため、変換処理なしでそのままクエリに使用する。
 
@@ -469,7 +469,7 @@ ON CONFLICT (namespace) DO UPDATE SET
 DELETE FROM namespace_resource_quotas WHERE namespace NOT IN (:active_namespaces);
 ```
 
-ResourceQuota が存在しない namespace（K8s API が 404 を返す場合）は行を DELETE する。これにより Dispatcher はその namespace に制限なしとして扱う。K8s API の一時的なエラー（500 等）の場合は既存データを保持し、次回サイクルで再試行する。
+ResourceQuota が存在しない namespace（K8s API が 404 を返す場合）は行を DELETE する。これにより Dispatcher はその namespace に制限なしとして扱う。K8s API の一時的なエラー（500 等）の場合は既存データを保持し、次回サイクルで再試行する。数値に変換できない値や `INTEGER` に収まらない値がある namespace も、その行だけを更新せずに残す（[watcher.md](watcher.md) §1.3 参照）。
 
 GPU の値は `RESOURCE_FLAVORS` 設定（[resources.md](resources.md) 参照）の各 flavor 定義の `gpu_resource_name` を使用して ResourceQuota から `requests.{gpu_resource_name}` を取得する。複数の GPU リソース名が設定されている場合は、最初に見つかった非ゼロの値を使用する。
 

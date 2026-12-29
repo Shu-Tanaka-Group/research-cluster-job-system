@@ -1,4 +1,6 @@
-from cjob.resource_utils import parse_cpu_millicores, parse_memory_mib
+import pytest
+
+from cjob.resource_utils import parse_count, parse_cpu_millicores, parse_memory_mib
 
 
 class TestParseCpuMillicores:
@@ -19,6 +21,42 @@ class TestParseCpuMillicores:
 
     def test_small_millicores(self):
         assert parse_cpu_millicores("100m") == 100
+
+    @pytest.mark.parametrize(("value", "expected"), [
+        ("1k", 1_000_000),  # Kubernetes stores 1000 in a ResourceQuota as 1k
+        ("1.5k", 1_500_000),
+        ("1e3", 1_000_000),
+        ("1M", 10**9),
+        ("1G", 10**12),
+        ("1T", 10**15),
+        ("1P", 10**18),
+        ("1E", 10**21),
+    ])
+    def test_decimal_suffixes_and_exponent(self, value, expected):
+        assert parse_cpu_millicores(value) == expected
+
+    @pytest.mark.parametrize(
+        "value", ["", "m", "k", "abc", "1.5m", "1Ki", "1K", "100u", "inf", "nan"]
+    )
+    def test_invalid(self, value):
+        with pytest.raises((ValueError, OverflowError)):
+            parse_cpu_millicores(value)
+
+
+class TestParseCount:
+    @pytest.mark.parametrize(("value", "expected"), [
+        ("0", 0), ("4", 4), ("1k", 1000), ("1.5k", 1500), ("1e3", 1000),
+        ("2.01k", 2010), ("16.1k", 16100),  # not exact in floating point
+    ])
+    def test_valid(self, value, expected):
+        assert parse_count(value) == expected
+
+    @pytest.mark.parametrize(
+        "value", ["", "k", "abc", "1.5", "0.0001k", "1Ki", "500m", "inf", "nan"]
+    )
+    def test_invalid(self, value):
+        with pytest.raises((ValueError, OverflowError)):
+            parse_count(value)
 
 
 class TestParseMemoryMib:
@@ -62,3 +100,14 @@ class TestParseMemoryMib:
     def test_decimal_T_suffix(self):
         # 1T = 10^12 bytes ≈ 953674 MiB
         assert parse_memory_mib("1T") == 953675
+
+    def test_plain_bytes_with_exponent_or_fraction(self):
+        assert parse_memory_mib("129e6") == 124
+        assert parse_memory_mib("1.5") == 1
+
+    @pytest.mark.parametrize(
+        "value", ["", "Gi", "abc", "1.5m", "1Zi", "4K", "infGi", "inf", "nan"]
+    )
+    def test_invalid(self, value):
+        with pytest.raises((ValueError, OverflowError)):
+            parse_memory_mib(value)

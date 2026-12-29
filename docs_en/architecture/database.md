@@ -331,7 +331,7 @@ GROUP BY flavor;
 SELECT flavor, cpu, memory, gpu FROM flavor_quotas;
 ```
 
-On the Python side, `MIN(allocatable, nominalQuota)` is calculated per flavor and maintained as per-flavor capacity along with `drf_weight` (via the `_fetch_flavor_caps()` function). TEXT values for nominalQuota are parsed using `parse_cpu_millicores()` / `parse_memory_mib()`.
+On the Python side, `MIN(allocatable, nominalQuota)` is calculated per flavor and maintained as per-flavor capacity along with `drf_weight` (via the `_fetch_flavor_caps()` function). TEXT values for nominalQuota are parsed using `parse_cpu_millicores()` / `parse_memory_mib()` / `parse_count()`. If they cannot be converted, allocatable is used as the capacity as-is (see [resources.md](resources.md) §3).
 
 **cjobctl (total allocatable per flavor)**: In `set-quota` validation, fetches the total allocatable for the node group corresponding to the specified flavor. Since the flavor name is unified with the Kueue ResourceFlavor name, it can be used directly in queries without conversion.
 
@@ -471,7 +471,7 @@ ON CONFLICT (namespace) DO UPDATE SET
 DELETE FROM namespace_resource_quotas WHERE namespace NOT IN (:active_namespaces);
 ```
 
-Namespaces for which no ResourceQuota exists (K8s API returns 404) have their rows DELETEd. This causes the Dispatcher to treat that namespace as having no limits. For transient K8s API errors (500, etc.), existing data is retained and retried in the next cycle.
+Namespaces for which no ResourceQuota exists (K8s API returns 404) have their rows DELETEd. This causes the Dispatcher to treat that namespace as having no limits. For transient K8s API errors (500, etc.), existing data is retained and retried in the next cycle. For a namespace with a value that cannot be converted to a number or does not fit in `INTEGER`, only its row is left without being updated (see [watcher.md](watcher.md) §1.3).
 
 GPU values are fetched from ResourceQuota as `requests.{gpu_resource_name}` using the `gpu_resource_name` from each flavor definition in the `RESOURCE_FLAVORS` config (see [resources.md](resources.md)). When multiple GPU resource names are configured, the first non-zero value found is used.
 

@@ -84,7 +84,7 @@ CLI はこの API を呼ぶ薄いクライアントとして実装する。
 { "detail": "The specified flavor 'xxx' does not exist. Available flavors: cpu, gpu-a100" }
 ```
 
-`resources.cpu` / `resources.memory` が数量として解釈できない場合（`nan` / `inf` を含む）と、0 以下の場合は 400 を返す。`resources.gpu` が負の場合も 400 を返す（0 は GPU なしを表す）。この検証は、指定 flavor のノードが `node_resources` テーブルに存在しない場合にも行う。
+`resources.cpu` / `resources.memory` が数量として解釈できない場合（`nan` / `inf` を含む）、0 以下の場合、大きすぎて DB の `INTEGER` に収まらない場合は 400 を返す。`resources.gpu` が負の場合も 400 を返す（0 は GPU なしを表す）。対応する表記は [resources.md](resources.md) §3 を参照。この検証は、指定 flavor のノードが `node_resources` テーブルに存在しない場合にも行う。
 
 ```json
 { "detail": "Requested CPU (abc) has an invalid format (e.g., 2, 0.5, 500m)" }
@@ -103,6 +103,10 @@ CLI はこの API を呼ぶ薄いクライアントとして実装する。
 ```
 
 ```json
+{ "detail": "Requested CPU (1G) is too large" }
+```
+
+```json
 { "detail": "Requested GPU (-1) must be 0 or greater" }
 ```
 
@@ -115,7 +119,7 @@ CLI はこの API を呼ぶ薄いクライアントとして実装する。
 有効上限は `min(最大ノード allocatable, nominalQuota)` で決定される。
 単一ノードに収まらないジョブ、またはクォータを超えるジョブは Kueue が受理できず、DISPATCHED 状態のまま無期限に滞留することを防ぐ。
 指定 flavor のノードが `node_resources` テーブルに存在しない場合（Watcher 未起動等）は、この上限のバリデーションをスキップする。
-`flavor_quotas` テーブルにデータがない場合は最大ノード allocatable のみでバリデーションする。
+`flavor_quotas` テーブルにデータがない場合と、nominalQuota を数値に変換できない場合（[resources.md](resources.md) §3 参照）は、最大ノード allocatable のみでバリデーションする。sweep の上限（§2.1 参照）も同様に、allocatable 合計のみで判定する。
 
 ```json
 { "detail": "Requested CPU (128) exceeds the maximum node capacity (64000m) for flavor 'cpu'" }
