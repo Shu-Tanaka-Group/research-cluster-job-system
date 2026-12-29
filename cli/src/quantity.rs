@@ -1,4 +1,7 @@
 //! Parsing of Kubernetes resource quantities.
+//!
+//! cli/src/quantity.rs and ctl/src/quantity.rs must be identical (checked by the
+//! tests below). The crates do not share a library, so apply changes to both.
 
 /// Parse a K8s CPU quantity string (e.g. "64", "0.5", "1500m") to millicores.
 ///
@@ -52,6 +55,14 @@ fn ceil_to_i64(v: f64) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::{parse_cpu_to_millicores, parse_memory_to_mib};
+
+    #[test]
+    fn test_cli_and_ctl_copies_are_identical() {
+        assert!(
+            include_str!("../../cli/src/quantity.rs") == include_str!("../../ctl/src/quantity.rs"),
+            "copy the change to the other crate"
+        );
+    }
 
     #[test]
     fn test_parse_cpu_to_millicores() {

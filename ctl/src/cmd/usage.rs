@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use k8s_openapi::api::core::v1::ConfigMap;
 use kube::Api;
 use tokio_postgres::Client;
 
-use super::cluster::parse_resource_quantity;
 use super::config::set::DEFAULT_FAIR_SHARE_WINDOW_DAYS;
+use crate::quantity::{parse_cpu_to_millicores, parse_memory_to_mib};
 
 struct FlavorCap {
     cpu: f64,
@@ -15,7 +15,22 @@ struct FlavorCap {
     weight: f64,
 }
 
-async fn fetch_flavor_caps(client: &Client) -> HashMap<String, FlavorCap> {
+/// Parse the nominalQuota of a flavor to (CPU millicores, memory MiB, GPU count).
+///
+/// Fails instead of treating an invalid value as 0, which would drop the resource
+/// from the DRF score.
+fn parse_quota(flavor: &str, cpu: &str, memory: &str, gpu: &str) -> Result<(i64, i64, i64)> {
+    let error = |resource: &str, value: &str| {
+        anyhow!("Cannot parse the {} quota '{}' of flavor '{}'.", resource, value, flavor)
+    };
+    let cpu = parse_cpu_to_millicores(cpu).ok_or_else(|| error("CPU", cpu))?;
+    let memory = parse_memory_to_mib(memory).ok_or_else(|| error("memory", memory))?;
+    let gpu = gpu.parse().map_err(|_| error("GPU", gpu))?;
+    Ok((cpu, memory, gpu))
+}
+
+/// Fails only if a nominalQuota cannot be parsed.
+async fn fetch_flavor_caps(client: &Client) -> Result<HashMap<String, FlavorCap>> {
     let alloc_rows = match client
         .query(
             "SELECT flavor, \
@@ -30,12 +45,12 @@ async fn fetch_flavor_caps(client: &Client) -> HashMap<String, FlavorCap> {
         Ok(rows) => rows,
         Err(e) => {
             eprintln!("Warning: Could not query node_resources ({}). DRF disabled.", e);
-            return HashMap::new();
+            return Ok(HashMap::new());
         }
     };
 
     if alloc_rows.is_empty() {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
 
     // Per-flavor nominalQuota and drf_weight
@@ -47,22 +62,15 @@ async fn fetch_flavor_caps(client: &Client) -> HashMap<String, FlavorCap> {
         Err(_) => Vec::new(),
     };
 
-    let mut quotas: HashMap<String, (f64, f64, f64, f64)> = HashMap::new();
+    let mut quotas: HashMap<String, (i64, i64, i64, f64)> = HashMap::new();
     for row in &quota_rows {
         let flavor: &str = row.get(0);
         let cpu_str: &str = row.get(1);
         let mem_str: &str = row.get(2);
         let gpu_str: &str = row.get(3);
         let weight: f32 = row.get(4);
-        quotas.insert(
-            flavor.to_string(),
-            (
-                parse_resource_quantity(cpu_str) * 1000.0,    // cores → millicores
-                parse_resource_quantity(mem_str) / 1048576.0,  // bytes → MiB
-                parse_resource_quantity(gpu_str),
-                weight as f64,
-            ),
-        );
+        let (cpu, mem, gpu) = parse_quota(flavor, cpu_str, mem_str, gpu_str)?;
+        quotas.insert(flavor.to_string(), (cpu, mem, gpu, weight as f64));
     }
 
     let mut caps = HashMap::new();
@@ -76,9 +84,9 @@ async fn fetch_flavor_caps(client: &Client) -> HashMap<String, FlavorCap> {
             caps.insert(
                 flavor.to_string(),
                 FlavorCap {
-                    cpu: (alloc_cpu as f64).min(*q_cpu),
-                    mem: (alloc_mem as f64).min(*q_mem),
-                    gpu: (alloc_gpu as f64).min(*q_gpu),
+                    cpu: alloc_cpu.min(*q_cpu) as f64,
+                    mem: alloc_mem.min(*q_mem) as f64,
+                    gpu: alloc_gpu.min(*q_gpu) as f64,
                     weight: *weight,
                 },
             );
@@ -95,7 +103,7 @@ async fn fetch_flavor_caps(client: &Client) -> HashMap<String, FlavorCap> {
         }
     }
 
-    caps
+    Ok(caps)
 }
 
 async fn fetch_window_days(k8s_client: &kube::Client, system_ns: &str) -> i32 {
@@ -238,7 +246,14 @@ pub async fn list(
     }
     println!("=== DRF Dominant Share ===");
 
-    let flavor_caps = fetch_flavor_caps(client).await;
+    let flavor_caps = match fetch_flavor_caps(client).await {
+        Ok(caps) => caps,
+        Err(e) => {
+            eprintln!("Warning: {}", e);
+            println!("DRF dominant share cannot be computed.");
+            return Ok(());
+        }
+    };
     if flavor_caps.is_empty() {
         println!("No node_resources data. DRF disabled.");
         return Ok(());
@@ -616,6 +631,29 @@ impl ClusterTotals {
                 );
                 Self::from_db(client).await
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_quota;
+
+    #[test]
+    fn parse_quota_converts_units() {
+        assert_eq!(parse_quota("cpu", "256", "1000Gi", "0").unwrap(), (256000, 1024000, 0));
+        // Same MiB value as the Dispatcher, which rounds up
+        assert_eq!(parse_quota("cpu", "1500m", "2G", "4").unwrap(), (1500, 1908, 4));
+    }
+
+    #[test]
+    fn parse_quota_rejects_invalid_values() {
+        for (cpu, memory, gpu, expected) in [
+            ("abc", "1Gi", "0", "Cannot parse the CPU quota 'abc' of flavor 'cpu'."),
+            ("1", "500X", "0", "Cannot parse the memory quota '500X' of flavor 'cpu'."),
+            ("1", "1Gi", "x", "Cannot parse the GPU quota 'x' of flavor 'cpu'."),
+        ] {
+            assert_eq!(parse_quota("cpu", cpu, memory, gpu).unwrap_err().to_string(), expected);
         }
     }
 }

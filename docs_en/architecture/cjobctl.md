@@ -234,6 +234,13 @@ DOM_SHARE(ns)         = drf_score(ns) / namespace_weight(ns)
 
 The capacity `cap_*` of each flavor uses the value of `node_resources` allocatable total clamped from above by the `flavor_quotas` nominalQuota (`min(allocatable, nominalQuota)`). When `node_resources` is empty or `flavor_quotas` has no corresponding flavor, allocatable is used as-is as a fallback. When `node_resources` itself is empty, the entire DRF section is replaced with `No node_resources data. DRF disabled.` (the Dispatcher disables DRF sorting and falls back to namespace-name order, but cjobctl explicitly indicates that computation is impossible).
 
+nominalQuota is converted to a number by the same rules as the Dispatcher (the `m` suffix is supported for CPU, and the binary and decimal suffixes are supported for memory). If there is a value that cannot be converted, a warning with the flavor and the value is displayed as follows, and the table of the DRF section is not displayed. This is because, if the value were treated as 0, consumption of that resource would not be reflected in the DRF score, and the displayed values and order would differ from those of the Dispatcher.
+
+```
+Warning: Cannot parse the memory quota '500X' of flavor 'cpu'.
+DRF dominant share cannot be computed.
+```
+
 The row order is ascending by `DOM_SHARE` (= namespaces with less consumption at the top). Namespaces with `WEIGHT = 0` have their `DOM_SHARE` treated as equivalent to `inf` and are placed at the end.
 
 When `--flavor <name>` is specified, the DRF Dominant Share section is completely skipped (no computation or output). DRF by definition is a score that performs weighted summation across flavors, and limiting to a single flavor loses the purpose of DRF (fairness across multiple resource dimensions) (the result would simply be a single flavor's dominant share × `drf_weight`, which is misleading). In place of the DRF section, a one-line note `DRF Dominant Share is computed across all flavors; pass no --flavor to see it.` is output.
@@ -345,6 +352,8 @@ gpu-a100          32         128.0          4
 
 For each ResourceFlavor in the ClusterQueue, displays the usage rate of the currently reserved resources (`status.flavorsReservation`) relative to nominalQuota.
 
+The conversion rules are the same as for the DRF computation of `usage list`. `USAGE` displays `∞` when nominalQuota is 0 and there are reserved resources, and `-` when both are 0 or when either value cannot be converted.
+
 Output example:
 
 ```
@@ -393,6 +402,8 @@ cjobctl cluster set-quota --flavor gpu-a100 --gpu 4
 The specified values are validated against the allocatable totals of the `node_resources` table (only for nodes of the specified flavor). If they exceed the allocatable amount, an error is raised, but it can be overridden with `--force`. The name passed to `--flavor` must match the `metadata.name` of the Kueue ResourceFlavor (also consistent with the value of the DB `node_resources.flavor` column).
 
 The CPU allocatable total is calculated by flooring each node's `cpu_millicores` to integer cores before summing (`SUM((cpu_millicores / 1000) * 1000)`). This is based on the idea that since fractional cores per node (e.g., 0.633 cores left over after subtracting DaemonSet Pods) cannot be used due to bin-packing constraints of integer-core jobs, the nominalQuota must be kept at or below "the sum of integer-core portions of each node". Memory and GPU are summed without flooring.
+
+`--memory` accepts only an integer with a binary suffix (`Ki` / `Mi` / `Gi` / `Ti`), or a number of bytes without a suffix. Decimal suffixes (`G` / `T`, etc.) are rejected to prevent confusion with the binary ones (`500G` is about 7% less than `500Gi`). The conversion rules for the comparison are the same as for the DRF computation of `usage list`, and a fraction smaller than 1 MiB is rounded up.
 
 #### `cjobctl cluster set-drf-weight`
 
@@ -881,6 +892,7 @@ ctl/
     ├── config.rs          # Configuration file loading
     ├── db.rs              # port-forward auto-start + DB connection
     ├── k8s.rs             # K8s client initialization
+    ├── quantity.rs        # K8s quantity conversion (identical to cli/src/quantity.rs; checked by a test)
     └── cmd/
         ├── mod.rs
         ├── cli/
