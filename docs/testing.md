@@ -328,7 +328,8 @@ scripts/verify-local-cluster.sh cjobctl db migrate
 | **Rust** | | | |
 | `src/job_ids.rs` | `parse_job_ids` | 7 | ジョブ ID 式のパース（単体 / 範囲 / リスト / 組み合わせ / 重複除去 / エラー） |
 | `src/config.rs` | ユーザー設定ファイル | 10 | 設定ファイルの読み書き・環境変数除外リストの操作 |
-| `src/main.rs` | `parse_duration` / `parse_time_limit_range` / `shell_quote` / `pick_fallback_image` 等 | 39 | 時間指定のパース（秒数 / s / m / h / d サフィックス / 空白 / 不正値 / オーバーフロー）/ time_limit 範囲指定のパース（h / m / d / 混合単位 / 秒数 / 片端省略 / コロンなし / 空範囲 / 不正値 / 下限≧上限エラー）/ 投入 Pod イメージの取得（`CJOB_IMAGE` 優先 / `JUPYTER_IMAGE` フォールバック / 空文字の未設定扱い / 両方未設定時の None） |
+| `src/main.rs` | `parse_duration` / `parse_time_limit_range` / `shell_quote` / `pick_fallback_image` / `task_limit_cpu` 等 | 44 | 時間指定のパース（秒数 / s / m / h / d サフィックス / 空白 / 不正値 / オーバーフロー）/ time_limit 範囲指定のパース（h / m / d / 混合単位 / 秒数 / 片端省略 / コロンなし / 空範囲 / 不正値 / 下限≧上限エラー）/ 投入 Pod イメージの取得（`CJOB_IMAGE` 優先 / `JUPYTER_IMAGE` フォールバック / 空文字の未設定扱い / 両方未設定時の None）/ `cjob flavor info` の TASK LIMIT（ノードの上限とクォータの小さい方の選択・整数コアとミリコアの表示・メモリの切り捨て・表示した値が上限を超えないこと・変換できないクォータとノード情報なしの `-` 表示） |
+| `src/quantity.rs` | `parse_cpu_to_millicores` / `parse_memory_to_mib` | 2 | Submit API と同じ規則による CPU・メモリの数量の変換（整数・小数・全接尾辞・切り上げ）/ 変換できない値 |
 | `src/display.rs` | `format_duration` / `format_time_limit` | 16 | 時間表示フォーマット（日 / 時間 / 分）/ RUNNING 時の残り時間計算 / 非 RUNNING / 不正日付のフォールバック |
 | **Rust (cjobctl)** | | | |
 | `src/config.rs` | `DatabaseConfig` の読み込み | 2 | `password` ありの設定ファイル（後方互換）/ `password` を省略した設定ファイル |
@@ -338,7 +339,7 @@ scripts/verify-local-cluster.sh cjobctl db migrate
 | `src/cmd/jobs.rs` | `parse_sort_field` / `format_time_limit` / `CANCELLABLE_STATUSES` | 15 | ソートフィールドの解析（有効な値・大文字と小文字の区別なし・不明な値・コマンドで使えない値）/ `time_limit` の表示（RUNNING の残り時間・上限の超過・`started_at` なし・RUNNING 以外）/ キャンセルできる状態が Submit API の定義と一致すること |
 | `src/cmd/config/set.rs` | `validate_resource_flavors` / `validate_against_configmap` / `CONFIG_KEYS` | 44 | `RESOURCE_FLAVORS` の構造バリデーション。正常系（名前順の返却・`gpu_resource_name` 省略/null・`image` 指定/省略/null・ConfigMap の複数行値）/ 不正 JSON / 非配列 / 空配列 / 非オブジェクト要素 / 必須フィールド欠落・空文字・非文字列 / `gpu_resource_name` 空文字 / `image` 空文字・非文字列 / 未知フィールド / `name` 重複 / `label_selector` 形式（`=` なし・`=` 2 個・片辺が空）/ 全違反のまとめ報告。`DEFAULT_FLAVOR` との整合（`RESOURCE_FLAVORS` 設定時の一致・不一致・未設定時の警告・前後空白の無視、`DEFAULT_FLAVOR` 設定時の一致・不一致・`RESOURCE_FLAVORS` 未設定/破損時の警告スキップ）/ `USAGE_RETENTION_DAYS` と `FAIR_SHARE_WINDOW_DAYS` が 1 以上であることの検証（相手キーの状態によらない拒否・下限値 1 の許可・両キーとも 0 以下の状態からの修復）/ `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` の検証（両キーそれぞれの設定時の許可（等号含む）・拒否、相手キー未設定時のコード既定値との比較・パース不能時の警告スキップ・前後空白の無視・保持日数が 0 以下のときに値の範囲を案内しないこと、cjobctl 側の既定値と base ConfigMap の一致）/ 対象外キーの素通り / `CONFIG_KEYS` と `k8s/base` の整合（base ConfigMap の全キーが登録済みであること・再起動対象の Deployment が実際にそのキーを注入していること） |
 
-**合計: Python 743 + Python 統合 105 + Rust (cli) 72 + Rust (cjobctl) 79 = 999 テスト**
+**合計: Python 743 + Python 統合 105 + Rust (cli) 79 + Rust (cjobctl) 79 = 1006 テスト**
 
 ### 未テスト
 

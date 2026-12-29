@@ -1049,6 +1049,13 @@ Displays resource limits and per-task limits for the specified flavor.
 
 QUOTA is the ClusterQueue's nominalQuota (total resource amount shared across the entire flavor). TASK LIMIT is the per-task resource limit, calculated as `min(max_node_allocatable, nominalQuota)`. The GPU row is omitted for non-GPU flavors.
 
+TASK LIMIT is displayed according to the following rules so that the displayed values can be passed as is to `--cpu` / `--memory` / `--gpu` when submitting a job.
+
+- CPU: Displayed in cores (`64`) when it is a whole number of cores, and in millicores (`63750m`) otherwise. Because the allocatable of the largest node is the value after subtracting DaemonSet Pod requests, it may be fractional even when nominalQuota is an integer
+- Memory: When nominalQuota is the limit, its configured value is displayed as is. When the allocatable of the largest node is the limit, it is displayed in GiB, rounded down to one decimal place (as an integer when there is no fraction). This is because, if it were rounded up, a job submitted with the displayed value would be rejected for exceeding the limit
+- nominalQuota is converted to a number by the same rules as the Submit API's validation ([api.md](api.md) §2). The `m` suffix is supported for CPU, and the binary (`Ki` / `Mi` / `Gi`, etc.) and decimal (`k` / `M` / `G`, etc.) suffixes are supported for memory
+- `-` is displayed when nominalQuota cannot be converted to a number or when there is no node information
+
 ```
 $ cjob flavor info cpu
 name:   cpu
@@ -1057,7 +1064,7 @@ image:  -
 
 RESOURCE      QUOTA    TASK LIMIT
 CPU             256           128
-Memory       1000Gi       503.4Gi
+Memory       1000Gi       503.3Gi
 ```
 
 For GPU-capable flavors, the GPU row is also displayed.
