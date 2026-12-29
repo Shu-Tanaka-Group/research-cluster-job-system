@@ -1051,7 +1051,7 @@ TASK LIMIT は、表示された値をそのまま `--cpu` / `--memory` / `--gpu
 
 - CPU: 整数コアの場合はコア数（`64`）、それ以外はミリコア（`63750m`）で表示する。最大ノードの allocatable は DaemonSet Pod の要求量を差し引いた値のため、nominalQuota が整数でも端数が出る場合がある
 - メモリ: nominalQuota が上限になる場合は、その設定値をそのまま表示する。最大ノードの allocatable が上限になる場合は、GiB 単位で小数 1 桁に切り捨てる（割り切れる場合は整数）。切り上げると、表示どおりに指定したジョブが上限の超過で拒否されるためである
-- nominalQuota は、Submit API のバリデーション（[api.md](api.md) §2）と同じ規則で数値に変換する。CPU の `m` と、メモリの 2 進（`Ki` / `Mi` / `Gi` 等）・10 進（`k` / `M` / `G` 等）の接尾辞に対応する
+- nominalQuota は、Submit API のバリデーションと同じ規則（[resources.md](resources.md) §3）で数値に変換する
 - nominalQuota を数値に変換できない場合と、ノードの情報がない場合は `-` を表示する
 
 ```

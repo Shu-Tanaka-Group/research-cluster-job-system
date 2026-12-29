@@ -84,7 +84,7 @@ CLI はこの API を呼ぶ薄いクライアントとして実装する。
 { "detail": "The specified flavor 'xxx' does not exist. Available flavors: cpu, gpu-a100" }
 ```
 
-`resources.cpu` / `resources.memory` が数量として解釈できない場合（`nan` / `inf` を含む）と、0 以下の場合は 400 を返す。`resources.gpu` が負の場合も 400 を返す（0 は GPU なしを表す）。この検証は、指定 flavor のノードが `node_resources` テーブルに存在しない場合にも行う。
+`resources.cpu` / `resources.memory` が数量として解釈できない場合（`nan` / `inf` を含む）と、0 以下の場合は 400 を返す。`resources.gpu` が負の場合も 400 を返す（0 は GPU なしを表す）。対応する表記は [resources.md](resources.md) §3 を参照。この検証は、指定 flavor のノードが `node_resources` テーブルに存在しない場合にも行う。
 
 ```json
 { "detail": "Requested CPU (abc) has an invalid format (e.g., 2, 0.5, 500m)" }

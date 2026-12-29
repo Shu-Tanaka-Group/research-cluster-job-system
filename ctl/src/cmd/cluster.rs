@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use tokio_postgres::Client;
 
 use super::usage::ClusterTotals;
-use crate::quantity::{parse_cpu_to_millicores, parse_memory_to_mib};
+use crate::quantity::{parse_count, parse_cpu_to_millicores, parse_memory_to_mib};
 
 /// Fallback when the ConfigMap cannot be read or the key is absent. Matches the
 /// base ConfigMap and `Settings.CLUSTER_QUEUE_NAME` on the server side.
@@ -627,7 +627,7 @@ fn format_quota_usage(resource: &str, reserved: &str, nominal: &str) -> String {
     let parse = |s: &str| match resource {
         "cpu" => parse_cpu_to_millicores(s),
         "memory" => parse_memory_to_mib(s),
-        _ => s.parse().ok(), // GPU count
+        _ => parse_count(s), // GPUs
     };
     match (parse(reserved), parse(nominal)) {
         (Some(reserved), Some(nominal)) if nominal > 0 => {
@@ -676,6 +676,7 @@ mod tests {
         for (resource, reserved, nominal, expected) in [
             ("cpu", "48", "256", "18.8%"),
             ("cpu", "500m", "2", "25.0%"),
+            ("cpu", "512", "1k", "51.2%"),
             ("memory", "192Gi", "1000Gi", "19.2%"),
             ("memory", "512Mi", "2G", "26.8%"),
             ("nvidia.com/gpu", "2", "4", "50.0%"),

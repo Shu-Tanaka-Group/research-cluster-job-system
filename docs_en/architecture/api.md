@@ -86,7 +86,7 @@ If `resources.flavor` does not exist in `RESOURCE_FLAVORS`, returns 400.
 { "detail": "The specified flavor 'xxx' does not exist. Available flavors: cpu, gpu-a100" }
 ```
 
-If `resources.cpu` / `resources.memory` cannot be interpreted as a quantity (including `nan` / `inf`), or is 0 or less, returns 400. If `resources.gpu` is negative, also returns 400 (0 means no GPU). This validation is performed even if no node for the specified flavor exists in the `node_resources` table.
+If `resources.cpu` / `resources.memory` cannot be interpreted as a quantity (including `nan` / `inf`), or is 0 or less, returns 400. If `resources.gpu` is negative, also returns 400 (0 means no GPU). See [resources.md](resources.md) §3 for the supported notations. This validation is performed even if no node for the specified flavor exists in the `node_resources` table.
 
 ```json
 { "detail": "Requested CPU (abc) has an invalid format (e.g., 2, 0.5, 500m)" }

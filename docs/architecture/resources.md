@@ -199,3 +199,18 @@ flavor の `name` は Kueue ResourceFlavor の `metadata.name` と一致させ�
 | `MAX_TIME_LIMIT_SECONDS` | ConfigMap | 604800 (7d) | Submit API | ジョブごと | ユーザーが指定できる `time_limit_seconds` の最大値 |
 | 制限時間の強制 | Watcher（reconcile サイクル） | DB の `time_limit_seconds` | Watcher | ジョブごと | ジョブの `started_at`（Watcher が RUNNING を観測した時刻）からの実行時間上限。超過を検知すると Watcher が K8s Job を削除し、FAILED（`time limit exceeded`）に遷移させる（[watcher.md](watcher.md) §3 ステップ 9 参照）。Kueue の admission 待ち時間（suspend 期間）も、admit 後にノードの空き待ちで Pod が Pending のまま滞留した時間も含まれない。ただし sweep では、最初のタスクの開始後に残りのタスクが空きを待つ時間は含まれる |
 
+## 3. 数量の変換規則
+
+Kubernetes の数量は、Submit API・Dispatcher・Watcher・`cjob`・`cjobctl` で同じ規則により数値に変換する。対象は、投入時の要求値、ClusterQueue の nominalQuota、ResourceQuota の `hard` と `used`、ノードの allocatable、DaemonSet Pod の要求量である。
+
+| 対象 | 変換後の単位 | 対応する表記 |
+|---|---|---|
+| CPU | ミリコア（切り上げ） | コア数（`64`、`0.5`）、`m`、10 進の接尾辞 |
+| メモリ | MiB（切り上げ） | バイト数（`1048576`）、`m`、10 進の接尾辞、2 進の接尾辞 |
+| GPU 数、`count/jobs.batch` | 個数 | 個数（`4`）、10 進の接尾辞。整数にならない値は変換できない |
+
+- 10 進の接尾辞は `k` / `M` / `G` / `T` / `P` / `E`、2 進の接尾辞は `Ki` / `Mi` / `Gi` / `Ti` / `Pi` / `Ei` である
+- 接尾辞のない値には、指数表記（`1e3`、`129e6`）も使用できる
+- `n` / `u` と、CPU・GPU 数・`count/jobs.batch` の 2 進の接尾辞は Kubernetes では有効だが、これらの対象に使う場面がないため対応しない
+
+**CPU と個数で 10 進の接尾辞に対応する理由**：Kubernetes は ResourceQuota の値を正規化して保存するため、管理者が `1000` と書いた値も `1k` になる。`used` も同様で、使用量がちょうど 1000 の倍数になると接尾辞が付く。

@@ -329,7 +329,7 @@ GROUP BY flavor;
 SELECT flavor, cpu, memory, gpu FROM flavor_quotas;
 ```
 
-Python 側で flavor ごとに `MIN(allocatable, nominalQuota)` を計算し、`drf_weight` と合わせて per-flavor 容量として保持する（`_fetch_flavor_caps()` 関数）。nominalQuota の TEXT 値は `parse_cpu_millicores()` / `parse_memory_mib()` でパースする。
+Python 側で flavor ごとに `MIN(allocatable, nominalQuota)` を計算し、`drf_weight` と合わせて per-flavor 容量として保持する（`_fetch_flavor_caps()` 関数）。nominalQuota の TEXT 値は `parse_cpu_millicores()` / `parse_memory_mib()` / `parse_count()` でパースする（[resources.md](resources.md) §3 参照）。
 
 **cjobctl（flavor 別 allocatable 合計）**: `set-quota` のバリデーションで、指定 flavor に対応するノード群の allocatable 合計を取得する。flavor 名は Kueue ResourceFlavor 名と統一されているため、変換処理なしでそのままクエリに使用する。
 

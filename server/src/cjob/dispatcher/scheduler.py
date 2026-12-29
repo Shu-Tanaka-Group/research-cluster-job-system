@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from cjob.config import Settings
 from cjob.metrics import JOBS_COMPLETED_TOTAL
 from cjob.models import Job, JobEvent
-from cjob.resource_utils import parse_cpu_millicores, parse_memory_mib
+from cjob.resource_utils import parse_count, parse_cpu_millicores, parse_memory_mib
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +59,7 @@ def _fetch_flavor_caps(
         quotas[row["flavor"]] = {
             "cpu": parse_cpu_millicores(row["cpu"]),
             "mem": parse_memory_mib(row["memory"]),
-            "gpu": int(row["gpu"]),
+            "gpu": parse_count(row["gpu"]),
             "weight": float(row["drf_weight"]),
         }
 
@@ -467,7 +467,7 @@ def estimate_available_cluster_resources(
         quotas[row["flavor"]] = {
             "cpu": parse_cpu_millicores(row["cpu"]),
             "mem": parse_memory_mib(row["memory"]),
-            "gpu": int(row["gpu"]),
+            "gpu": parse_count(row["gpu"]),
         }
 
     # Sum resources consumed by RUNNING jobs per flavor

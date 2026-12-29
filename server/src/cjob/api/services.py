@@ -8,7 +8,7 @@ from cjob.config import get_settings
 from cjob.db import lock_namespace
 from cjob.metrics import JOBS_COMPLETED_TOTAL, JOBS_SUBMITTED_TOTAL
 from cjob.models import Job, JobEvent, UserJobCounter
-from cjob.resource_utils import parse_cpu_millicores, parse_memory_mib
+from cjob.resource_utils import parse_count, parse_cpu_millicores, parse_memory_mib
 
 from .schemas import (
     CancelResponse,
@@ -179,7 +179,7 @@ def _validate_resources(
         effective_gpu = max_gpu
         gpu_source = "maximum node capacity"
         if quota_row:
-            quota_gpu = int(quota_row["gpu"])
+            quota_gpu = parse_count(quota_row["gpu"])
             if quota_gpu < effective_gpu:
                 effective_gpu = quota_gpu
                 gpu_source = "quota"
@@ -407,7 +407,7 @@ def submit_sweep(
         flavor_gpu = flavor_totals["total_gpu"]
         effective_gpu = flavor_gpu
         if quota_row:
-            quota_gpu = int(quota_row["gpu"])
+            quota_gpu = parse_count(quota_row["gpu"])
             effective_gpu = min(effective_gpu, quota_gpu)
         if effective_gpu == 0 or total_gpu > effective_gpu:
             raise HTTPException(

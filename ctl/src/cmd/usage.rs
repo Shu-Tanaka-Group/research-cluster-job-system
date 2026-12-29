@@ -6,7 +6,7 @@ use kube::Api;
 use tokio_postgres::Client;
 
 use super::config::set::DEFAULT_FAIR_SHARE_WINDOW_DAYS;
-use crate::quantity::{parse_cpu_to_millicores, parse_memory_to_mib};
+use crate::quantity::{parse_count, parse_cpu_to_millicores, parse_memory_to_mib};
 
 struct FlavorCap {
     cpu: f64,
@@ -25,7 +25,7 @@ fn parse_quota(flavor: &str, cpu: &str, memory: &str, gpu: &str) -> Result<(i64,
     };
     let cpu = parse_cpu_to_millicores(cpu).ok_or_else(|| error("CPU", cpu))?;
     let memory = parse_memory_to_mib(memory).ok_or_else(|| error("memory", memory))?;
-    let gpu = gpu.parse().map_err(|_| error("GPU", gpu))?;
+    let gpu = parse_count(gpu).ok_or_else(|| error("GPU", gpu))?;
     Ok((cpu, memory, gpu))
 }
 
@@ -642,6 +642,7 @@ mod tests {
     #[test]
     fn parse_quota_converts_units() {
         assert_eq!(parse_quota("cpu", "256", "1000Gi", "0").unwrap(), (256000, 1024000, 0));
+        assert_eq!(parse_quota("cpu", "1k", "1000Gi", "1k").unwrap(), (1000000, 1024000, 1000));
         // Same MiB value as the Dispatcher, which rounds up
         assert_eq!(parse_quota("cpu", "1500m", "2G", "4").unwrap(), (1500, 1908, 4));
     }

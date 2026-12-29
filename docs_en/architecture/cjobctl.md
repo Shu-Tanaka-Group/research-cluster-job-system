@@ -234,7 +234,7 @@ DOM_SHARE(ns)         = drf_score(ns) / namespace_weight(ns)
 
 The capacity `cap_*` of each flavor uses the value of `node_resources` allocatable total clamped from above by the `flavor_quotas` nominalQuota (`min(allocatable, nominalQuota)`). When `node_resources` is empty or `flavor_quotas` has no corresponding flavor, allocatable is used as-is as a fallback. When `node_resources` itself is empty, the entire DRF section is replaced with `No node_resources data. DRF disabled.` (the Dispatcher disables DRF sorting and falls back to namespace-name order, but cjobctl explicitly indicates that computation is impossible).
 
-nominalQuota is converted to a number by the same rules as the Dispatcher (the `m` suffix is supported for CPU, and the binary and decimal suffixes are supported for memory). If there is a value that cannot be converted, a warning with the flavor and the value is displayed as follows, and the table of the DRF section is not displayed. This is because, if the value were treated as 0, consumption of that resource would not be reflected in the DRF score, and the displayed values and order would differ from those of the Dispatcher.
+nominalQuota is converted to a number by the same rules as the Dispatcher ([resources.md](resources.md) §3). If there is a value that cannot be converted, a warning with the flavor and the value is displayed as follows, and the table of the DRF section is not displayed. This is because, if the value were treated as 0, consumption of that resource would not be reflected in the DRF score, and the displayed values and order would differ from those of the Dispatcher.
 
 ```
 Warning: Cannot parse the memory quota '500X' of flavor 'cpu'.

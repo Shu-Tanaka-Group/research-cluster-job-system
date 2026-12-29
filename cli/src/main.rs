@@ -8,7 +8,7 @@ mod quantity;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use quantity::{parse_cpu_to_millicores, parse_memory_to_mib};
+use quantity::{parse_count, parse_cpu_to_millicores, parse_memory_to_mib};
 
 #[derive(Parser)]
 #[command(name = "cjob", about = "CJob - Job queue system CLI", version)]
@@ -1160,8 +1160,8 @@ fn task_limit_memory(quota: &str, max_node_mib: Option<i64>) -> String {
 }
 
 fn task_limit_gpu(quota: &str, max_node_gpu: Option<i64>) -> String {
-    match (quota.parse::<i64>(), max_node_gpu) {
-        (Ok(quota), Some(max_node)) => quota.min(max_node).to_string(),
+    match (parse_count(quota), max_node_gpu) {
+        (Some(quota), Some(max_node)) => quota.min(max_node).to_string(),
         _ => "-".to_string(),
     }
 }
@@ -1377,6 +1377,7 @@ mod tests {
         assert_eq!(task_limit_gpu("4", Some(8)), "4");
         assert_eq!(task_limit_gpu("16", Some(8)), "8");
         assert_eq!(task_limit_gpu("0", Some(8)), "0");
+        assert_eq!(task_limit_gpu("1k", Some(8)), "8");
         assert_eq!(task_limit_gpu("abc", Some(8)), "-");
         assert_eq!(task_limit_gpu("4", None), "-");
     }

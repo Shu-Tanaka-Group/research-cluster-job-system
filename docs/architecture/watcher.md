@@ -49,7 +49,7 @@ Watcher は K8s API から各 user namespace の ResourceQuota 使用状況を�
 - `RESOURCE_QUOTA_SYNC_INTERVAL_SEC`（デフォルト 10 秒）の間隔で実行する。ノードリソース同期（§1.1）や nominalQuota 同期（§1.2）とは独立したサイクルで動作する
 - `CoreV1Api.list_namespace(label_selector=USER_NAMESPACE_LABEL)` で全ユーザー namespace を取得する。ジョブの有無に関わらず全ユーザー namespace を追跡対象とする（JupyterHub 等の User Pod によるリソース消費をジョブ投入前から把握するため）
 - `CoreV1Api.list_resource_quota_for_all_namespaces(field_selector="metadata.name=RESOURCE_QUOTA_NAME")` で全 namespace の ResourceQuota を 1 回の API コールで取得する
-- 取得結果からユーザー namespace に該当するもののみを処理し、`spec.hard` と `status.used` から `requests.cpu`、`requests.memory`、GPU リソース（`RESOURCE_FLAVORS` 設定の `gpu_resource_name` を使用）、および `count/jobs.batch` を取得する。CPU / memory は `parse_cpu_millicores()` / `parse_memory_mib()` でパースする。`count/jobs.batch` は `spec.hard` に含まれている場合のみ整数値を取得し、含まれていない場合は `NULL` として UPSERT する
+- 取得結果からユーザー namespace に該当するもののみを処理し、`spec.hard` と `status.used` から `requests.cpu`、`requests.memory`、GPU リソース（`RESOURCE_FLAVORS` 設定の `gpu_resource_name` を使用）、および `count/jobs.batch` を取得する。CPU / memory / GPU 数・Job 数は、それぞれ `parse_cpu_millicores()` / `parse_memory_mib()` / `parse_count()` でパースする（[resources.md](resources.md) §3 参照）。`count/jobs.batch` は `spec.hard` に含まれている場合のみ整数値を取得し、含まれていない場合は `NULL` として UPSERT する
 - ユーザー namespace に該当する ResourceQuota が取得結果に含まれない場合は DB の該当行を DELETE する。Dispatcher はその namespace に対して制限なしとして扱う
 - K8s API エラーの場合はログを出力して処理をスキップし、DB の既存データを維持する
 - ユーザー namespace でなくなった namespace（ラベル除去）の行を DELETE する

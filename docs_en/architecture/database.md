@@ -331,7 +331,7 @@ GROUP BY flavor;
 SELECT flavor, cpu, memory, gpu FROM flavor_quotas;
 ```
 
-On the Python side, `MIN(allocatable, nominalQuota)` is calculated per flavor and maintained as per-flavor capacity along with `drf_weight` (via the `_fetch_flavor_caps()` function). TEXT values for nominalQuota are parsed using `parse_cpu_millicores()` / `parse_memory_mib()`.
+On the Python side, `MIN(allocatable, nominalQuota)` is calculated per flavor and maintained as per-flavor capacity along with `drf_weight` (via the `_fetch_flavor_caps()` function). TEXT values for nominalQuota are parsed using `parse_cpu_millicores()` / `parse_memory_mib()` / `parse_count()` (see [resources.md](resources.md) §3).
 
 **cjobctl (total allocatable per flavor)**: In `set-quota` validation, fetches the total allocatable for the node group corresponding to the specified flavor. Since the flavor name is unified with the Kueue ResourceFlavor name, it can be used directly in queries without conversion.
 

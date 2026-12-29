@@ -1053,7 +1053,7 @@ TASK LIMIT is displayed according to the following rules so that the displayed v
 
 - CPU: Displayed in cores (`64`) when it is a whole number of cores, and in millicores (`63750m`) otherwise. Because the allocatable of the largest node is the value after subtracting DaemonSet Pod requests, it may be fractional even when nominalQuota is an integer
 - Memory: When nominalQuota is the limit, its configured value is displayed as is. When the allocatable of the largest node is the limit, it is displayed in GiB, rounded down to one decimal place (as an integer when there is no fraction). This is because, if it were rounded up, a job submitted with the displayed value would be rejected for exceeding the limit
-- nominalQuota is converted to a number by the same rules as the Submit API's validation ([api.md](api.md) §2). The `m` suffix is supported for CPU, and the binary (`Ki` / `Mi` / `Gi`, etc.) and decimal (`k` / `M` / `G`, etc.) suffixes are supported for memory
+- nominalQuota is converted to a number by the same rules as the Submit API's validation ([resources.md](resources.md) §3)
 - `-` is displayed when nominalQuota cannot be converted to a number or when there is no node information
 
 ```

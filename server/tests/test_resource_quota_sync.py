@@ -405,3 +405,22 @@ class TestSyncResourceQuotas:
         ])
         sync_resource_quotas(db_session, _make_settings())
         assert _get_quota_row(db_session, "user-alice")[7] == 20
+
+    def test_parses_values_normalized_to_decimal_suffix(self, mock_k8s, db_session):
+        """Kubernetes stores 1000 in a ResourceQuota as 1k."""
+        _setup_mock_api(mock_k8s, ["user-alice"], [
+            _make_resource_quota(
+                "user-alice",
+                {"requests.cpu": "1k", "requests.memory": "2T",
+                 "requests.nvidia.com/gpu": "1k", "count/jobs.batch": "2k"},
+                {"requests.cpu": "1k", "requests.memory": "1G",
+                 "requests.nvidia.com/gpu": "1k", "count/jobs.batch": "1k"},
+            ),
+        ])
+        sync_resource_quotas(db_session, _make_settings_with_gpu())
+
+        assert tuple(_get_quota_row(db_session, "user-alice")) == (
+            1000000, 1907349, 1000,  # hard cpu, memory, gpu
+            1000000, 954, 1000,      # used cpu, memory, gpu
+            2000, 1000,              # hard_count, used_count
+        )

@@ -6,7 +6,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from cjob.config import Settings
-from cjob.resource_utils import parse_cpu_millicores, parse_memory_mib
+from cjob.resource_utils import parse_count, parse_cpu_millicores, parse_memory_mib
 
 logger = logging.getLogger(__name__)
 
@@ -76,8 +76,8 @@ def sync_resource_quotas(session: Session, settings: Settings):
         used_gpu = 0
         for gpu_name in gpu_resource_names:
             rq_key = f"requests.{gpu_name}"
-            h = int(hard.get(rq_key, "0"))
-            u = int(used.get(rq_key, "0"))
+            h = parse_count(hard.get(rq_key, "0"))
+            u = parse_count(used.get(rq_key, "0"))
             if h > 0:
                 hard_gpu = h
                 used_gpu = u
@@ -86,8 +86,8 @@ def sync_resource_quotas(session: Session, settings: Settings):
         # Parse count/jobs.batch (nullable: absent means no limit)
         hard_count_str = hard.get("count/jobs.batch")
         if hard_count_str is not None:
-            hard_count = int(hard_count_str)
-            used_count = int(used.get("count/jobs.batch", "0"))
+            hard_count = parse_count(hard_count_str)
+            used_count = parse_count(used.get("count/jobs.batch", "0"))
         else:
             hard_count = None
             used_count = None
