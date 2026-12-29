@@ -154,6 +154,22 @@ class TestLocalClusterScript:
         assert interval * 2 <= int(_verify_script_constant("MAX_LOOP_AGE"))
 
 
+def test_ci_uses_the_uv_and_python_versions_of_the_images():
+    """docs/build.md and docs/testing.md section 1"""
+    workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/test.yml").read_text())
+    (setup_uv,) = [
+        step["with"]
+        for step in workflow["jobs"]["python"]["steps"]
+        if step.get("uses", "").startswith("astral-sh/setup-uv@")
+    ]
+    for component in ("api", "dispatcher", "watcher"):
+        dockerfile = (REPO_ROOT / "server" / f"Dockerfile.{component}").read_text()
+        assert re.findall(r"\buv==(\S+)", dockerfile) == [setup_uv["version"]]
+        assert re.findall(r"^FROM python:([\d.]+)", dockerfile, re.MULTILINE) == [
+            setup_uv["python-version"]
+        ]
+
+
 class TestWarnMissingConfigKeys:
     KEYS = ("FAIR_SHARE_WINDOW_DAYS", "LOG_BASE_DIR")
 

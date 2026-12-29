@@ -65,7 +65,7 @@ uv lock --directory server --upgrade
 uv lock --directory server --upgrade-package <package>
 ```
 
-The version of uv used for the installation is pinned in each Dockerfile.
+The version of uv used for the installation is pinned in each Dockerfile. When you change it, set the version in CI (`.github/workflows/test.yml`) to the same value.
 
 ## Pushing to Registry
 

@@ -9,7 +9,7 @@
 Run the following from the repository root. It covers both the unit tests and the integration tests (§2), and is the standard way to run the tests.
 
 ```bash
-uv run --directory server --extra integration --extra api --with httpx python -m pytest --require-docker
+uv run --directory server --extra integration --extra api python -m pytest --require-docker
 ```
 
 With `--require-docker`, the integration tests fail instead of being skipped when Docker cannot be reached.
@@ -17,7 +17,7 @@ With `--require-docker`, the integration tests fail instead of being skipped whe
 Only in environments where Docker is not running, run just the unit tests instead. In this case, treat the integration tests as not run.
 
 ```bash
-uv run --directory server --extra test --extra api --with httpx python -m pytest -m "not integration"
+uv run --directory server --extra test --extra api python -m pytest -m "not integration"
 ```
 
 On the first run, `uv` automatically creates a virtual environment and installs dependencies. Running the tests requires the following in addition to the base dependencies.
@@ -27,11 +27,9 @@ On the first run, `uv` automatically creates a virtual environment and installs 
 | `pytest` | `--extra integration` or `--extra test` | Test runner |
 | `testcontainers` | `--extra integration` | Starts the PostgreSQL container for the integration tests |
 | `fastapi` | `--extra api` | Some tests use FastAPI's HTTPException |
-| `httpx` | `--with httpx` | Required by Starlette's `TestClient`, which `tests/test_cli_endpoints.py` uses. It is not included in any `pyproject.toml` extra |
+| `httpx2` | `--extra integration` or `--extra test` | Required by Starlette's `TestClient`, which the tests that send HTTP requests to the API use |
 
-Without `httpx`, the whole run aborts at collection time with `RuntimeError: The starlette.testclient module requires the httpx package to be installed.`
-
-> **Note**: Installing packages individually with `uv pip install` does not persist; they are lost when `uv run` re-syncs the virtual environment. Specify them with `--extra` / `--with` as shown above.
+> **Note**: Installing packages individually with `uv pip install` does not persist; they are lost when `uv run` re-syncs the virtual environment. Specify them with `--extra` as shown above.
 
 > **Note**: `uv run pytest` may fail with a `Failed to spawn: pytest` error because the entry point script cannot be found. Use `uv run python -m pytest` instead.
 
@@ -52,6 +50,33 @@ cargo test
 ```
 
 No additional dependency installation is required.
+
+### Automated Runs in CI
+
+[`.github/workflows/test.yml`](../.github/workflows/test.yml) runs the tests above on GitHub Actions in the following cases. It is meant to detect test runs that were skipped locally and failures that arise when multiple PRs are combined; it does not replace running the tests locally.
+
+- When a PR is created or updated
+- When `main` is pushed to (merged PRs, and the direct commits described in [Git Conventions](git_conventions.md) §4)
+
+Runs are not filtered by the paths of the changed files. The tests are not limited to each component's directory; for example, some tests read the manifests in `k8s/base/`.
+
+The following three jobs run in parallel on `ubuntu-latest`.
+
+| Job | Tests run |
+|---|---|
+| `Python` | Unit tests and integration tests (§2) |
+| `cjob CLI` | Tests in `cli/` |
+| `cjobctl` | Tests in `ctl/` |
+
+The commands are the same as when running locally, except for the following.
+
+- `--locked` is added, so that the run fails if a lock file has not been updated
+- Python 3.12 is used, to match the component images (`python:3.12-slim`)
+- uv is the same version as the one pinned in each Dockerfile
+
+A test failure does not prevent the PR from being merged (the jobs are not set as required checks). Check the results before merging.
+
+The startup check on a local cluster (§3) is not run in CI.
 
 ## 2. Integration Tests (PostgreSQL)
 
@@ -74,7 +99,7 @@ No additional dependency installation is required.
 To run them together with the unit tests, use the standard command in §1. To run only the integration tests, add `-m integration`.
 
 ```bash
-uv run --directory server --extra integration --extra api --with httpx python -m pytest --require-docker -m integration
+uv run --directory server --extra integration --extra api python -m pytest --require-docker -m integration
 ```
 
 ### Behavior When Docker Cannot Be Reached
@@ -298,7 +323,7 @@ The following cannot be verified on this cluster, even by individual verificatio
 | `tests/test_resource_quota_sync.py` | `watcher/resource_quota_sync.py::sync_resource_quotas` | 16 | ResourceQuota sync. Insert into user namespace / value update / row deletion when user namespace is removed / row deletion when no ResourceQuota / data preservation on namespace list API error / data preservation on ResourceQuota list API error / delete all when no user namespaces / CPU & memory parsing / GPU resource name retrieval / field_selector setting / USER_NAMESPACE_LABEL setting / exclusion of non-user namespaces / tracking of namespaces with no jobs / count/jobs.batch sync (with value / NULL when no value / update on re-sync) |
 | `tests/test_cli_endpoints.py` | CLI distribution endpoints in `api/routes.py` | 17 | Validation of `/v1/cli/version` / `/v1/cli/versions` / `/v1/cli/download` happy paths / 404 / no authentication required / version sorting / version-specified download / exclusion of invalid directories / rejection of invalid version strings (path traversal prevention) |
 | `tests/test_config.py` | `config.py::FlavorDefinition` / `Settings.flavors` | 10 | Flavor definition schema. Required fields only / with GPU / with `image` / `image` defaulting to None / `image` given as null / rejection of unknown fields (`extra="forbid"`) / missing required field / JSON parsing of `RESOURCE_FLAVORS` and `get_flavor_definition` / failure when accessing `flavors` with an unknown field / validity of the default value |
-| `tests/test_deployment_config.py` | Key lists and `warn_missing_config_keys` in `config.py` / manifests in `k8s/base` / startup of each component / constants of `scripts/verify-local-cluster.sh` | 31 | Per-component checks (key list matches the `configMapKeyRef` entries of the Deployment / env name equals the ConfigMap key name / only `RESOURCE_FLAVORS` lacks `optional` / `secretKeyRef` entries are required / injected keys exist in the base ConfigMap) / code defaults match the base ConfigMap values / warning for keys that were not injected (logs key name and default, does not report keys out of scope, no warning when all keys are set) / startup of each component with env built from the manifests (no warning with the base ConfigMap / starts with defaults and logs a warning even when all optional keys are missing). Dispatcher / Watcher are covered up to the point of connecting to K8s (`load_incluster_config()`) / livenessProbe of Dispatcher and Watcher (the file it checks matches `LIVENESS_PATH` / the cycle interval is at most half the threshold) / the sum of the Watcher's maximum liveness detection time and Pod restart time is shorter than the K8s Job TTL / constants of the startup check script (§3) (the Kueue version matches the specification / the cycle interval is at most half of `MAX_LOOP_AGE`) |
+| `tests/test_deployment_config.py` | Key lists and `warn_missing_config_keys` in `config.py` / manifests in `k8s/base` / startup of each component / constants of `scripts/verify-local-cluster.sh` / the CI workflow | 32 | Per-component checks (key list matches the `configMapKeyRef` entries of the Deployment / env name equals the ConfigMap key name / only `RESOURCE_FLAVORS` lacks `optional` / `secretKeyRef` entries are required / injected keys exist in the base ConfigMap) / code defaults match the base ConfigMap values / warning for keys that were not injected (logs key name and default, does not report keys out of scope, no warning when all keys are set) / startup of each component with env built from the manifests (no warning with the base ConfigMap / starts with defaults and logs a warning even when all optional keys are missing). Dispatcher / Watcher are covered up to the point of connecting to K8s (`load_incluster_config()`) / livenessProbe of Dispatcher and Watcher (the file it checks matches `LIVENESS_PATH` / the cycle interval is at most half the threshold) / the sum of the Watcher's maximum liveness detection time and Pod restart time is shorter than the K8s Job TTL / constants of the startup check script (§3) (the Kueue version matches the specification / the cycle interval is at most half of `MAX_LOOP_AGE`) / the uv and Python versions in CI match each Dockerfile |
 | `tests/test_cluster_totals.py` | `dispatcher/scheduler.py::_fetch_flavor_caps` | 6 | Per-flavor capacity retrieval for DRF normalization. Empty table / single node / multiple nodes summed / capacity cap by nominalQuota (weight not multiplied into capacity, passed as separate field) / individual capacity per flavor / default weight when no quota |
 | `tests/test_integration_scheduler.py` | 6 functions in `dispatcher/scheduler.py` (integration tests) | 33 | Integration tests using a PostgreSQL container. `_cleanup_old_usage` (deletion outside retention period / boundary date) / `increment_retry` (retry_after setting / retry_count increment / no-op for non-DISPATCHING) / `defer_to_queue` (DISPATCHING → QUEUED transition / retry_after in future / retry_count preserved / no-op for non-DISPATCHING / CANCELLED preserved / DEFERRED JobEvent recorded / no event when no update) / `fetch_stalled_jobs` (detection exceeding threshold / exclusion of recent dispatches / exclusion of non-DISPATCHED / detection of QUEUED jobs requeued by the stall guard and waiting out their backoff / exclusion of backoffs with unschedulable_count 0 / exclusion once the backoff has elapsed / exclusion of QUEUED jobs without retry_after) / `estimate_shortest_remaining` (shortest remaining time / no RUNNING / namespace/flavor scope) / `fetch_dispatchable_jobs` (fallback namespace order / budget exceeded / DRF usage priority / round-robin / weight amplification / flavor budget / weight=0 excluded / in-flight score reflected / in-flight BIGINT overflow avoidance / retry_after exclusion / automatic deletion of old usage) |
 | `tests/test_integration_status_races.py` | `watcher/reconciler.py::reconcile_cycle` / `dispatcher/main.py::run` / cancel, hold, release, set, delete, reset, and submission in `api/services.py` (integration tests) | 72 | Conflicts where another connection changes the state between the read and the update. For each of the Watcher's Steps 4 (transitions to RUNNING / SUCCEEDED, transition of a sweep to RUNNING on a finished task, sweep progress, fetching `node_name` again), 8, 9, 10, and 11: `CANCELLED` / `DELETING` is not overwritten and no event, usage, or counter is recorded / the cycle continues even if the row was deleted / each job is committed separately when there is no conflict / the K8s Job is deleted in the next cycle / when a cancelled job is reset while its usage is being recorded, the K8s Job is kept and usage is added only once in the next cycle / usage is committed before the K8s Job is deleted / no row lock remains during later K8s API calls (after an update took effect, and after an update waited for a lock and did not take effect) / when a candidate job is deleted during a Dispatcher cycle (before the CAS, and after the CAS commit), it is skipped without creating a K8s Job or logging an error, and the remaining candidates are dispatched / cancel, hold, and release do not overwrite a change made first / cancel still takes effect after `QUEUED` → `DISPATCHING` / `hold --all` does not report a job that was dispatched first as held / set does not lose the change of another set made at the same time and reflects it in the event, validates the combination that includes the change of the other set, leaves a job that was dispatched first unchanged and returns it as `skipped`, returns a job deleted at the same time as `not_found` while keeping the changes to the other jobs in a bulk change, does not lock a job in a state that cannot be modified, and undoes the changes to all jobs in a bulk change if any job fails validation / submission (job and sweep) and reset are serialized and the later side gets 409, also in a namespace that has no counter row, without making other namespaces wait / a Watcher with outdated information neither deletes a job submitted after another Watcher finished the reset cleanup nor resets the counter / submission waits for the cleanup to complete / delete does not delete a job that was reset at the same time, reports a job that finished after the deletion was attempted as `running`, and with `--all` can delete more jobs than PostgreSQL's limit on the number of parameters |
@@ -315,7 +340,7 @@ The following cannot be verified on this cluster, even by individual verificatio
 | `src/cmd/jobs.rs` | `parse_sort_field` / `format_time_limit` / `CANCELLABLE_STATUSES` | 15 | Parsing sort fields (valid values / case-insensitive / unknown values / values not available for the command) / displaying `time_limit` (remaining time for RUNNING / limit exceeded / no `started_at` / non-RUNNING) / the cancellable statuses match the Submit API's definition |
 | `src/cmd/config/set.rs` | `validate_resource_flavors` / `validate_against_configmap` / `CONFIG_KEYS` | 44 | Structural validation of `RESOURCE_FLAVORS`. Success cases (names returned in definition order / `gpu_resource_name` omitted or null / `image` specified, omitted, or null / multi-line ConfigMap value) / invalid JSON / non-array / empty array / non-object element / required field missing, empty, or non-string / empty `gpu_resource_name` / empty or non-string `image` / unknown field / duplicate `name` / `label_selector` form (no `=`, two `=`, one side empty) / all violations reported together. Consistency with `DEFAULT_FLAVOR` (when setting `RESOURCE_FLAVORS`: match, mismatch, warning when unset, surrounding whitespace ignored; when setting `DEFAULT_FLAVOR`: match, mismatch, warning and skip when `RESOURCE_FLAVORS` is unset or broken) / verification that `USAGE_RETENTION_DAYS` and `FAIR_SHARE_WINDOW_DAYS` are 1 or higher (rejected regardless of the state of the counterpart key, lower bound of 1 accepted, recovery from a state where both keys are 0 or less) / verification of `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` (accepted (including equality) and rejected when setting each key, comparison with the code default when the counterpart key is unset, warning and skip when it is unparseable, surrounding whitespace ignored, no value range indicated when the retention days are 0 or less, match between the cjobctl-side defaults and the base ConfigMap) / unrelated keys pass through / consistency between `CONFIG_KEYS` and `k8s/base` (every key in the base ConfigMap is registered / the Deployments of the restart targets actually inject the key) |
 
-**Total: Python 742 + Python integration 105 + Rust (cli) 72 + Rust (cjobctl) 79 = 998 tests**
+**Total: Python 743 + Python integration 105 + Rust (cli) 72 + Rust (cjobctl) 79 = 999 tests**
 
 ### Not Tested
 
