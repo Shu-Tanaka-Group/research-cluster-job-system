@@ -4,9 +4,11 @@ mod config;
 mod display;
 mod job_ids;
 mod logs;
+mod quantity;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use quantity::{parse_cpu_to_millicores, parse_memory_to_mib};
 
 #[derive(Parser)]
 #[command(name = "cjob", about = "CJob - Job queue system CLI", version)]
@@ -1118,29 +1120,49 @@ async fn cmd_flavor_list(client: &client::CjobClient) -> Result<()> {
     Ok(())
 }
 
-/// Parse a K8s memory quantity string (e.g. "1000Gi", "500Mi", "1Ti") to MiB.
-fn parse_memory_to_mib(s: &str) -> Option<f64> {
-    if let Some(v) = s.strip_suffix("Ti") {
-        v.parse::<f64>().ok().map(|n| n * 1024.0 * 1024.0)
-    } else if let Some(v) = s.strip_suffix("Gi") {
-        v.parse::<f64>().ok().map(|n| n * 1024.0)
-    } else if let Some(v) = s.strip_suffix("Mi") {
-        v.parse::<f64>().ok().map(|n| n)
-    } else if let Some(v) = s.strip_suffix("Ki") {
-        v.parse::<f64>().ok().map(|n| n / 1024.0)
+/// Format millicores as whole cores ("64") when possible, otherwise as is ("63750m").
+fn format_cpu(millicores: i64) -> String {
+    if millicores % 1000 == 0 {
+        (millicores / 1000).to_string()
     } else {
-        // Plain bytes
-        s.parse::<f64>().ok().map(|n| n / (1024.0 * 1024.0))
+        format!("{}m", millicores)
     }
 }
 
-/// Format MiB value as a human-readable GiB string.
-fn format_memory_gib(mib: f64) -> String {
-    let gib = mib / 1024.0;
-    if (gib - gib.round()).abs() < 0.05 {
-        format!("{}Gi", gib.round() as i64)
+/// Format MiB as GiB, rounded down to one decimal place.
+///
+/// Rounding up would show a limit that the Submit API rejects.
+fn format_memory_gib(mib: i64) -> String {
+    let tenths = mib * 10 / 1024;
+    if tenths % 10 == 0 {
+        format!("{}Gi", tenths / 10)
     } else {
-        format!("{:.1}Gi", gib)
+        format!("{}.{}Gi", tenths / 10, tenths % 10)
+    }
+}
+
+// TASK LIMIT = min(max node allocatable, nominalQuota). "-" if either is unknown
+// (docs/architecture/cli.md, `cjob flavor info <name>`).
+
+fn task_limit_cpu(quota: &str, max_node_millicores: Option<i64>) -> String {
+    match (parse_cpu_to_millicores(quota), max_node_millicores) {
+        (Some(quota), Some(max_node)) => format_cpu(quota.min(max_node)),
+        _ => "-".to_string(),
+    }
+}
+
+fn task_limit_memory(quota: &str, max_node_mib: Option<i64>) -> String {
+    match (parse_memory_to_mib(quota), max_node_mib) {
+        (Some(quota_mib), Some(max_node)) if quota_mib <= max_node => quota.to_string(),
+        (Some(_), Some(max_node)) => format_memory_gib(max_node),
+        _ => "-".to_string(),
+    }
+}
+
+fn task_limit_gpu(quota: &str, max_node_gpu: Option<i64>) -> String {
+    match (quota.parse::<i64>(), max_node_gpu) {
+        (Ok(quota), Some(max_node)) => quota.min(max_node).to_string(),
+        _ => "-".to_string(),
     }
 }
 
@@ -1178,47 +1200,27 @@ async fn cmd_flavor_info(client: &client::CjobClient, name: &str) -> Result<()> 
     let max_memory_mib = flavor.nodes.iter().map(|n| n.memory_mib).max();
     let max_gpu = flavor.nodes.iter().map(|n| n.gpu).max();
 
-    // Parse quota values for comparison
-    let quota_cpu_cores: f64 = quota.cpu.parse().unwrap_or(0.0);
-    let quota_cpu_millicores = (quota_cpu_cores * 1000.0) as i64;
-    let quota_memory_mib = parse_memory_to_mib(&quota.memory).unwrap_or(0.0);
-    let quota_gpu: i64 = quota.gpu.parse().unwrap_or(0);
-
-    // TASK LIMIT = min(max_node, quota), displayed appropriately
-    let task_limit_cpu = match max_cpu_millicores {
-        Some(max_mc) => {
-            let effective_mc = quota_cpu_millicores.min(max_mc);
-            (effective_mc / 1000).to_string()
-        }
-        None => "-".to_string(),
-    };
-
-    let task_limit_memory = match max_memory_mib {
-        Some(max_mib) => {
-            let max_mib_f = max_mib as f64;
-            if quota_memory_mib <= max_mib_f {
-                quota.memory.clone()
-            } else {
-                format_memory_gib(max_mib_f)
-            }
-        }
-        None => "-".to_string(),
-    };
-
-    let task_limit_gpu = match max_gpu {
-        Some(max_g) => {
-            let effective = quota_gpu.min(max_g);
-            effective.to_string()
-        }
-        None => "-".to_string(),
-    };
-
     println!();
     println!("{:<10} {:>10} {:>12}", "RESOURCE", "QUOTA", "TASK LIMIT");
-    println!("{:<10} {:>10} {:>12}", "CPU", &quota.cpu, task_limit_cpu);
-    println!("{:<10} {:>10} {:>12}", "Memory", &quota.memory, task_limit_memory);
+    println!(
+        "{:<10} {:>10} {:>12}",
+        "CPU",
+        &quota.cpu,
+        task_limit_cpu(&quota.cpu, max_cpu_millicores)
+    );
+    println!(
+        "{:<10} {:>10} {:>12}",
+        "Memory",
+        &quota.memory,
+        task_limit_memory(&quota.memory, max_memory_mib)
+    );
     if flavor.has_gpu {
-        println!("{:<10} {:>10} {:>12}", "GPU", &quota.gpu, task_limit_gpu);
+        println!(
+            "{:<10} {:>10} {:>12}",
+            "GPU",
+            &quota.gpu,
+            task_limit_gpu(&quota.gpu, max_gpu)
+        );
     }
 
     Ok(())
@@ -1326,7 +1328,58 @@ fn replace_binary(binary: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::pick_fallback_image;
+    use super::{
+        format_cpu, format_memory_gib, parse_cpu_to_millicores, parse_memory_to_mib,
+        pick_fallback_image, task_limit_cpu, task_limit_gpu, task_limit_memory,
+    };
+
+    #[test]
+    fn test_format_memory_gib_rounds_down() {
+        assert_eq!(format_memory_gib(515440), "503.3Gi"); // 503.36
+        assert_eq!(format_memory_gib(515072), "503Gi");
+        assert_eq!(format_memory_gib(515071), "502.9Gi"); // 502.999
+        assert_eq!(format_memory_gib(515123), "503Gi"); // 503.05
+    }
+
+    #[test]
+    fn test_formatted_limits_do_not_exceed_the_limit() {
+        for limit in 1..=1024 * 1024 {
+            assert_eq!(parse_cpu_to_millicores(&format_cpu(limit)), Some(limit));
+            let memory = format_memory_gib(limit);
+            assert!(parse_memory_to_mib(&memory).unwrap() <= limit, "{}", memory);
+        }
+    }
+
+    #[test]
+    fn test_task_limit_cpu() {
+        assert_eq!(task_limit_cpu("256", Some(128000)), "128");
+        assert_eq!(task_limit_cpu("256", Some(63750)), "63750m");
+        assert_eq!(task_limit_cpu("1500m", Some(64000)), "1500m");
+        assert_eq!(task_limit_cpu("1.5", Some(64000)), "1500m");
+        assert_eq!(task_limit_cpu("2000m", Some(64000)), "2");
+        assert_eq!(task_limit_cpu("abc", Some(64000)), "-");
+        assert_eq!(task_limit_cpu("256", None), "-");
+    }
+
+    #[test]
+    fn test_task_limit_memory() {
+        assert_eq!(task_limit_memory("1000Gi", Some(515440)), "503.3Gi");
+        assert_eq!(task_limit_memory("500Gi", Some(515440)), "500Gi");
+        // 500G = 476838 MiB
+        assert_eq!(task_limit_memory("500G", Some(476838)), "500G");
+        assert_eq!(task_limit_memory("500G", Some(476837)), "465.6Gi");
+        assert_eq!(task_limit_memory("abc", Some(515440)), "-");
+        assert_eq!(task_limit_memory("1000Gi", None), "-");
+    }
+
+    #[test]
+    fn test_task_limit_gpu() {
+        assert_eq!(task_limit_gpu("4", Some(8)), "4");
+        assert_eq!(task_limit_gpu("16", Some(8)), "8");
+        assert_eq!(task_limit_gpu("0", Some(8)), "0");
+        assert_eq!(task_limit_gpu("abc", Some(8)), "-");
+        assert_eq!(task_limit_gpu("4", None), "-");
+    }
 
     #[test]
     fn test_pick_fallback_image_prefers_cjob_image() {

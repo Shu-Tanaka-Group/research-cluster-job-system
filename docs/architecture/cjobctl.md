@@ -232,6 +232,13 @@ DOM_SHARE(ns)         = drf_score(ns) / namespace_weight(ns)
 
 各 flavor の容量 `cap_*` は `node_resources` の allocatable 合計を `flavor_quotas` の nominalQuota で上限クランプした値（`min(allocatable, nominalQuota)`）を使用する。`node_resources` が空、または `flavor_quotas` に該当 flavor が無い場合は fallback として allocatable をそのまま用いる。`node_resources` 自体が空の場合は DRF セクション全体を `No node_resources data. DRF disabled.` に置き換える（Dispatcher は DRF ソートを無効化して namespace 名順にフォールバックするが、cjobctl は計算不能であることを明示する）。
 
+nominalQuota は、Dispatcher と同じ規則で数値に変換する（CPU の `m` と、メモリの 2 進・10 進の接尾辞に対応する）。変換できない値がある場合は、該当する flavor と値を次のように警告し、DRF セクションの表を表示しない。0 とみなすと、そのリソースの消費が DRF スコアに反映されず、Dispatcher と異なる値と並び順を表示するためである。
+
+```
+Warning: Cannot parse the memory quota '500X' of flavor 'cpu'.
+DRF dominant share cannot be computed.
+```
+
 行の並び順は `DOM_SHARE` 昇順（=消費の少ない namespace が上）。`WEIGHT = 0` の namespace は `DOM_SHARE` を `inf` 相当として末尾に配置する。
 
 `--flavor <name>` 指定時、DRF Dominant Share セクションは計算・出力を完全にスキップする。DRF は定義上 flavor をまたいで重み付き合算するスコアであり、単一 flavor のみを対象にすると DRF の目的（複数リソース次元を跨いだ公平性）が失われるためである（計算結果は単に 1 flavor の dominant share × `drf_weight` となり、誤解を招く）。DRF セクションの代わりに 1 行の注記 `DRF Dominant Share is computed across all flavors; pass no --flavor to see it.` を出力する。
@@ -343,6 +350,8 @@ gpu-a100          32         128.0          4
 
 ClusterQueue の各 ResourceFlavor について、nominalQuota に対する現在の予約済みリソース（`status.flavorsReservation`）の使用率を表示する。
 
+数値への変換規則は `usage list` の DRF 計算と同じである。`USAGE` は、nominalQuota が 0 で予約済みリソースがある場合は `∞`、どちらも 0 の場合と、いずれかの値を変換できない場合は `-` を表示する。
+
 出力例:
 
 ```
@@ -391,6 +400,8 @@ cjobctl cluster set-quota --flavor gpu-a100 --gpu 4
 指定値は `node_resources` テーブルの allocatable 合計（指定 flavor のノードのみ）と比較してバリデーションされる。allocatable を超過する場合はエラーとなるが、`--force` で上書き可能。`--flavor` に指定する名前は Kueue ResourceFlavor の `metadata.name` と一致させる（DB の `node_resources.flavor` 列の値とも統一されている）。
 
 CPU の allocatable 合計は、ノードごとの `cpu_millicores` を整数コアに切り下げてから合算する（`SUM((cpu_millicores / 1000) * 1000)`）。これは、各ノードの端数コア（例: DaemonSet Pod 差し引き後の 0.633 cores の余剰）が整数コアジョブの bin-packing 制約上使用できないため、nominalQuota は「各ノードの整数コア部分の合計」以下に抑える必要があるという考え方に基づく。メモリと GPU は切り下げず単純合算する。
+
+`--memory` は、整数に 2 進の接尾辞（`Ki` / `Mi` / `Gi` / `Ti`）を付けた値か、接尾辞なしのバイト数だけを受け付ける。10 進の接尾辞（`G` / `T` 等）は、2 進との取り違え（`500G` は `500Gi` より約 7% 少ない）を防ぐために拒否する。比較のための変換規則は `usage list` の DRF 計算と同じで、1 MiB 未満の端数は切り上げる。
 
 #### `cjobctl cluster set-drf-weight`
 
@@ -879,6 +890,7 @@ ctl/
     ├── config.rs          # 設定ファイル読み込み
     ├── db.rs              # port-forward 自動起動 + DB 接続
     ├── k8s.rs             # K8s クライアント初期化
+    ├── quantity.rs        # K8s の数量の変換（cli/src/quantity.rs と同一内容。一致はテストで検証）
     └── cmd/
         ├── mod.rs
         ├── cli/

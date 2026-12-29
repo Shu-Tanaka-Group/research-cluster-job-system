@@ -207,7 +207,7 @@ GPU                 4            4
 ```
 
 - **QUOTA**: Total resources available across all nodes of that type
-- **TASK LIMIT**: Maximum resources that can be specified for a single job (task)
+- **TASK LIMIT**: Maximum resources that can be specified for a single job (task). You can pass the displayed values as is to `--cpu` and `--memory`. A CPU value of `63750m` means 63.75 cores
 
 ### 3.3 Usage with sweep
 

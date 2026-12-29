@@ -2,6 +2,7 @@ mod cmd;
 mod config;
 mod db;
 mod k8s;
+mod quantity;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

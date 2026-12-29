@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use tokio_postgres::Client;
 
 use super::usage::ClusterTotals;
+use crate::quantity::{parse_cpu_to_millicores, parse_memory_to_mib};
 
 /// Fallback when the ConfigMap cannot be read or the key is absent. Matches the
 /// base ConfigMap and `Settings.CLUSTER_QUEUE_NAME` on the server side.
@@ -272,22 +273,6 @@ fn validate_memory_format(s: &str) -> Result<()> {
     );
 }
 
-/// Convert a memory quantity string to MiB for comparison.
-fn memory_to_mib(s: &str) -> Option<u64> {
-    if let Some(n) = s.strip_suffix("Ti") {
-        n.parse::<u64>().ok().map(|v| v * 1024 * 1024)
-    } else if let Some(n) = s.strip_suffix("Gi") {
-        n.parse::<u64>().ok().map(|v| v * 1024)
-    } else if let Some(n) = s.strip_suffix("Mi") {
-        n.parse::<u64>().ok()
-    } else if let Some(n) = s.strip_suffix("Ki") {
-        n.parse::<u64>().ok().map(|v| v / 1024)
-    } else {
-        // plain bytes → MiB
-        s.parse::<u64>().ok().map(|v| v / (1024 * 1024))
-    }
-}
-
 fn confirm(prompt: &str) -> bool {
     print!("{} [y/N]: ", prompt);
     io::stdout().flush().ok();
@@ -367,21 +352,21 @@ pub async fn set_quota(
 
     // Validate memory
     if let Some(mem) = memory {
-        if let Some(mem_mib) = memory_to_mib(mem) {
-            if (mem_mib as i64) > alloc_mem_mib {
-                exceeds = true;
-                eprintln!(
-                    "Error: Memory {} exceeds '{}' effective node allocatable total ({:.1} GiB)",
-                    mem, flavor,
-                    alloc_mem_mib as f64 / 1024.0,
-                );
-            } else if (mem_mib as i64) < alloc_mem_mib / 10 {
-                eprintln!(
-                    "Warning: Memory {} is very small compared to '{}' effective node allocatable total ({:.1} GiB)",
-                    mem, flavor,
-                    alloc_mem_mib as f64 / 1024.0,
-                );
-            }
+        let mem_mib = parse_memory_to_mib(mem)
+            .with_context(|| format!("Memory quantity out of range: '{}'", mem))?;
+        if mem_mib > alloc_mem_mib {
+            exceeds = true;
+            eprintln!(
+                "Error: Memory {} exceeds '{}' effective node allocatable total ({:.1} GiB)",
+                mem, flavor,
+                alloc_mem_mib as f64 / 1024.0,
+            );
+        } else if mem_mib < alloc_mem_mib / 10 {
+            eprintln!(
+                "Warning: Memory {} is very small compared to '{}' effective node allocatable total ({:.1} GiB)",
+                mem, flavor,
+                alloc_mem_mib as f64 / 1024.0,
+            );
         }
     }
 
@@ -626,16 +611,7 @@ pub async fn flavor_usage(k8s_client: &kube::Client, system_ns: &str) -> Result<
     );
 
     for entry in &entries {
-        let nominal_val = parse_resource_quantity(&entry.nominal);
-        let reserved_val = parse_resource_quantity(&entry.reserved);
-
-        let usage_str = if nominal_val > 0.0 {
-            format!("{:.1}%", reserved_val / nominal_val * 100.0)
-        } else if reserved_val > 0.0 {
-            "∞".to_string()
-        } else {
-            "-".to_string()
-        };
+        let usage_str = format_quota_usage(&entry.resource, &entry.reserved, &entry.nominal);
 
         println!(
             "{:<16} {:<18} {:>10} {:>10} {:>8}",
@@ -646,24 +622,20 @@ pub async fn flavor_usage(k8s_client: &kube::Client, system_ns: &str) -> Result<
     Ok(())
 }
 
-pub(crate) fn parse_resource_quantity(s: &str) -> f64 {
-    // Handle Kubernetes quantity suffixes
-    if let Some(n) = s.strip_suffix("Ti") {
-        return n.parse::<f64>().unwrap_or(0.0) * 1024.0 * 1024.0 * 1024.0 * 1024.0;
+/// Format reserved / nominal as a percentage. "-" if either value cannot be parsed.
+fn format_quota_usage(resource: &str, reserved: &str, nominal: &str) -> String {
+    let parse = |s: &str| match resource {
+        "cpu" => parse_cpu_to_millicores(s),
+        "memory" => parse_memory_to_mib(s),
+        _ => s.parse().ok(), // GPU count
+    };
+    match (parse(reserved), parse(nominal)) {
+        (Some(reserved), Some(nominal)) if nominal > 0 => {
+            format!("{:.1}%", reserved as f64 / nominal as f64 * 100.0)
+        }
+        (Some(reserved), Some(_)) if reserved > 0 => "∞".to_string(),
+        _ => "-".to_string(),
     }
-    if let Some(n) = s.strip_suffix("Gi") {
-        return n.parse::<f64>().unwrap_or(0.0) * 1024.0 * 1024.0 * 1024.0;
-    }
-    if let Some(n) = s.strip_suffix("Mi") {
-        return n.parse::<f64>().unwrap_or(0.0) * 1024.0 * 1024.0;
-    }
-    if let Some(n) = s.strip_suffix("Ki") {
-        return n.parse::<f64>().unwrap_or(0.0) * 1024.0;
-    }
-    if let Some(n) = s.strip_suffix('m') {
-        return n.parse::<f64>().unwrap_or(0.0) / 1000.0;
-    }
-    s.parse::<f64>().unwrap_or(0.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -693,4 +665,31 @@ pub async fn set_drf_weight(client: &Client, flavor: &str, weight: f64) -> Resul
 
     println!("DRF weight for flavor '{}' set to {}", flavor, weight);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_quota_usage;
+
+    #[test]
+    fn format_quota_usage_handles_each_resource() {
+        for (resource, reserved, nominal, expected) in [
+            ("cpu", "48", "256", "18.8%"),
+            ("cpu", "500m", "2", "25.0%"),
+            ("memory", "192Gi", "1000Gi", "19.2%"),
+            ("memory", "512Mi", "2G", "26.8%"),
+            ("nvidia.com/gpu", "2", "4", "50.0%"),
+        ] {
+            assert_eq!(format_quota_usage(resource, reserved, nominal), expected);
+        }
+    }
+
+    #[test]
+    fn format_quota_usage_without_percentage() {
+        assert_eq!(format_quota_usage("nvidia.com/gpu", "0", "0"), "-");
+        assert_eq!(format_quota_usage("cpu", "1", "0"), "∞");
+        // Not "∞" or "0.0%", which would mean that the value is 0
+        assert_eq!(format_quota_usage("memory", "1Gi", "500X"), "-");
+        assert_eq!(format_quota_usage("memory", "500X", "1Gi"), "-");
+    }
 }
