@@ -6,11 +6,14 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from cjob.config import Settings
-from cjob.resource_utils import parse_count, parse_cpu_millicores, parse_memory_mib
+from cjob.resource_utils import (
+    MAX_INTEGER,
+    parse_count,
+    parse_cpu_millicores,
+    parse_memory_mib,
+)
 
 logger = logging.getLogger(__name__)
-
-_MAX_INTEGER = 2**31 - 1  # PostgreSQL INTEGER
 
 
 def _parse_resource_quota(
@@ -52,7 +55,7 @@ def _parse_resource_quota(
         "u_count": used_count,
     }
     for name, value in values.items():
-        if value is not None and value > _MAX_INTEGER:
+        if value is not None and value > MAX_INTEGER:
             raise ValueError(f"{name}={value} does not fit in INTEGER")
     return values
 

@@ -1479,7 +1479,7 @@ def _set_bulk_with(session, **resources):
 
 
 @pytest.mark.parametrize("request_with", [_submit_with, _sweep_with, _set_with, _set_bulk_with])
-class TestResourceLowerBounds:
+class TestResourceRange:
     """No node is registered, so these checks must not depend on node_resources."""
 
     @pytest.mark.parametrize(
@@ -1493,6 +1493,7 @@ class TestResourceLowerBounds:
             ({"cpu": ""}, "Requested CPU () has an invalid format"),
             ({"cpu": "nan"}, "Requested CPU (nan) has an invalid format"),
             ({"cpu": "inf"}, "Requested CPU (inf) has an invalid format"),
+            ({"cpu": "1G"}, "Requested CPU (1G) is too large"),
             ({"memory": "0"}, "Requested memory (0) must be greater than 0"),
             ({"memory": "0Gi"}, "Requested memory (0Gi) must be greater than 0"),
             ({"memory": "-1"}, "Requested memory (-1) must be greater than 0"),
@@ -1500,6 +1501,7 @@ class TestResourceLowerBounds:
             ({"memory": "4GB"}, "Requested memory (4GB) has an invalid format"),
             ({"memory": "nanGi"}, "Requested memory (nanGi) has an invalid format"),
             ({"memory": "infGi"}, "Requested memory (infGi) has an invalid format"),
+            ({"memory": "2Pi"}, "Requested memory (2Pi) is too large"),
             ({"gpu": -1}, "Requested GPU (-1) must be 0 or greater"),
         ],
     )

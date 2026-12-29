@@ -10,6 +10,9 @@ from collections.abc import Mapping
 
 logger = logging.getLogger(__name__)
 
+# Maximum of PostgreSQL INTEGER, the type of the columns that store parsed values
+MAX_INTEGER = 2**31 - 1
+
 _DECIMAL_SUFFIXES = {
     "k": 10**3,
     "M": 10**6,

@@ -8,7 +8,12 @@ from cjob.config import get_settings
 from cjob.db import lock_namespace
 from cjob.metrics import JOBS_COMPLETED_TOTAL, JOBS_SUBMITTED_TOTAL
 from cjob.models import Job, JobEvent, UserJobCounter
-from cjob.resource_utils import parse_cpu_millicores, parse_flavor_quota, parse_memory_mib
+from cjob.resource_utils import (
+    MAX_INTEGER,
+    parse_cpu_millicores,
+    parse_flavor_quota,
+    parse_memory_mib,
+)
 
 from .schemas import (
     CancelResponse,
@@ -66,7 +71,7 @@ def allocate_job_id(session: Session, namespace: str) -> int:
 def _parse_positive(
     label: str, value: str, parse: Callable[[str], int], examples: str
 ) -> int:
-    """Parse a requested quantity. Raises HTTPException if it is malformed or not positive."""
+    """Parse a requested quantity. Raises HTTPException if it is malformed or out of range."""
     from fastapi import HTTPException
 
     try:
@@ -80,6 +85,11 @@ def _parse_positive(
         raise HTTPException(
             status_code=400,
             detail=f"{label} ({value}) must be greater than 0",
+        )
+    if parsed > MAX_INTEGER:  # jobs.cpu_millicores / memory_mib
+        raise HTTPException(
+            status_code=400,
+            detail=f"{label} ({value}) is too large",
         )
     return parsed
 
@@ -114,7 +124,7 @@ def _validate_resources(
             detail=f"The specified flavor '{flavor}' does not exist. Available flavors: {available}",
         )
 
-    # Check format and lower bounds. Usage is computed from the requested values, so
+    # Check format and range. Usage is computed from the requested values, so
     # out-of-range values would bypass resource limits and fair sharing
     # (docs/architecture/api.md section 2).
     req_cpu = _parse_positive("Requested CPU", cpu, parse_cpu_millicores, "2, 0.5, 500m")
