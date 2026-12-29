@@ -4,7 +4,11 @@ The functions raise ValueError or OverflowError for a value that cannot be parse
 cli/src/quantity.rs and ctl/src/quantity.rs implement the same rules.
 """
 
+import logging
 import math
+from collections.abc import Mapping
+
+logger = logging.getLogger(__name__)
 
 _DECIMAL_SUFFIXES = {
     "k": 10**3,
@@ -73,3 +77,23 @@ def parse_memory_mib(memory: str) -> int:
     # Decimal suffixes and plain bytes
     number, multiplier = _split_decimal_suffix(memory)
     return int(math.ceil(float(number) * multiplier / MIB))
+
+
+def parse_flavor_quota(row: Mapping) -> dict[str, int] | None:
+    """Convert the nominalQuota in a flavor_quotas row to {"cpu", "mem", "gpu"}.
+
+    Returns None if any value cannot be parsed. Callers then treat the flavor as
+    having no quota, so that one bad value does not stop the other flavors.
+    """
+    try:
+        return {
+            "cpu": parse_cpu_millicores(row["cpu"]),
+            "mem": parse_memory_mib(row["memory"]),
+            "gpu": parse_count(row["gpu"]),
+        }
+    except (ValueError, OverflowError) as e:
+        logger.error(
+            "Ignoring the nominalQuota of flavor '%s' (cpu=%s, memory=%s, gpu=%s): %s",
+            row["flavor"], row["cpu"], row["memory"], row["gpu"], e,
+        )
+        return None

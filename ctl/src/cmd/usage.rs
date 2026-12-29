@@ -16,9 +16,6 @@ struct FlavorCap {
 }
 
 /// Parse the nominalQuota of a flavor to (CPU millicores, memory MiB, GPU count).
-///
-/// Fails instead of treating an invalid value as 0, which would drop the resource
-/// from the DRF score.
 fn parse_quota(flavor: &str, cpu: &str, memory: &str, gpu: &str) -> Result<(i64, i64, i64)> {
     let error = |resource: &str, value: &str| {
         anyhow!("Cannot parse the {} quota '{}' of flavor '{}'.", resource, value, flavor)
@@ -29,8 +26,9 @@ fn parse_quota(flavor: &str, cpu: &str, memory: &str, gpu: &str) -> Result<(i64,
     Ok((cpu, memory, gpu))
 }
 
-/// Fails only if a nominalQuota cannot be parsed.
-async fn fetch_flavor_caps(client: &Client) -> Result<HashMap<String, FlavorCap>> {
+/// Per-flavor capacity, computed in the same way as the Dispatcher: a nominalQuota
+/// that cannot be parsed is ignored (with a warning), but its drf_weight is still used.
+async fn fetch_flavor_caps(client: &Client) -> HashMap<String, FlavorCap> {
     let alloc_rows = match client
         .query(
             "SELECT flavor, \
@@ -45,12 +43,12 @@ async fn fetch_flavor_caps(client: &Client) -> Result<HashMap<String, FlavorCap>
         Ok(rows) => rows,
         Err(e) => {
             eprintln!("Warning: Could not query node_resources ({}). DRF disabled.", e);
-            return Ok(HashMap::new());
+            return HashMap::new();
         }
     };
 
     if alloc_rows.is_empty() {
-        return Ok(HashMap::new());
+        return HashMap::new();
     }
 
     // Per-flavor nominalQuota and drf_weight
@@ -62,15 +60,22 @@ async fn fetch_flavor_caps(client: &Client) -> Result<HashMap<String, FlavorCap>
         Err(_) => Vec::new(),
     };
 
-    let mut quotas: HashMap<String, (i64, i64, i64, f64)> = HashMap::new();
+    let mut quotas: HashMap<String, (Option<(i64, i64, i64)>, f64)> = HashMap::new();
     for row in &quota_rows {
         let flavor: &str = row.get(0);
         let cpu_str: &str = row.get(1);
         let mem_str: &str = row.get(2);
         let gpu_str: &str = row.get(3);
         let weight: f32 = row.get(4);
-        let (cpu, mem, gpu) = parse_quota(flavor, cpu_str, mem_str, gpu_str)?;
-        quotas.insert(flavor.to_string(), (cpu, mem, gpu, weight as f64));
+        let quota = parse_quota(flavor, cpu_str, mem_str, gpu_str)
+            .inspect_err(|e| {
+                eprintln!(
+                    "Warning: {} Using node allocatable as its capacity, as the Dispatcher does.",
+                    e
+                )
+            })
+            .ok();
+        quotas.insert(flavor.to_string(), (quota, weight as f64));
     }
 
     let mut caps = HashMap::new();
@@ -80,30 +85,20 @@ async fn fetch_flavor_caps(client: &Client) -> Result<HashMap<String, FlavorCap>
         let alloc_mem: i64 = row.get(2);
         let alloc_gpu: i64 = row.get(3);
 
-        if let Some((q_cpu, q_mem, q_gpu, weight)) = quotas.get(flavor) {
-            caps.insert(
-                flavor.to_string(),
-                FlavorCap {
-                    cpu: alloc_cpu.min(*q_cpu) as f64,
-                    mem: alloc_mem.min(*q_mem) as f64,
-                    gpu: alloc_gpu.min(*q_gpu) as f64,
-                    weight: *weight,
-                },
-            );
-        } else {
-            caps.insert(
-                flavor.to_string(),
-                FlavorCap {
-                    cpu: alloc_cpu as f64,
-                    mem: alloc_mem as f64,
-                    gpu: alloc_gpu as f64,
-                    weight: 1.0,
-                },
-            );
-        }
+        let (quota, weight) = quotas.get(flavor).copied().unwrap_or((None, 1.0));
+        let (q_cpu, q_mem, q_gpu) = quota.unwrap_or((i64::MAX, i64::MAX, i64::MAX));
+        caps.insert(
+            flavor.to_string(),
+            FlavorCap {
+                cpu: alloc_cpu.min(q_cpu) as f64,
+                mem: alloc_mem.min(q_mem) as f64,
+                gpu: alloc_gpu.min(q_gpu) as f64,
+                weight,
+            },
+        );
     }
 
-    Ok(caps)
+    caps
 }
 
 async fn fetch_window_days(k8s_client: &kube::Client, system_ns: &str) -> i32 {
@@ -246,14 +241,7 @@ pub async fn list(
     }
     println!("=== DRF Dominant Share ===");
 
-    let flavor_caps = match fetch_flavor_caps(client).await {
-        Ok(caps) => caps,
-        Err(e) => {
-            eprintln!("Warning: {}", e);
-            println!("DRF dominant share cannot be computed.");
-            return Ok(());
-        }
-    };
+    let flavor_caps = fetch_flavor_caps(client).await;
     if flavor_caps.is_empty() {
         println!("No node_resources data. DRF disabled.");
         return Ok(());

@@ -1,6 +1,9 @@
 from sqlalchemy import text
 
-from cjob.dispatcher.scheduler import _fetch_flavor_caps
+from cjob.dispatcher.scheduler import (
+    _fetch_flavor_caps,
+    estimate_available_cluster_resources,
+)
 
 
 class TestFetchFlavorCaps:
@@ -110,3 +113,42 @@ class TestFetchFlavorCaps:
         assert caps["cpu"]["cpu"] == 64000.0  # raw allocatable
         assert caps["cpu"]["mem"] == 262144.0
         assert caps["cpu"]["weight"] == 1.0
+
+    def test_unparsable_quota_uses_allocatable(self, db_session, caplog):
+        """A bad quota must not affect the other flavors, and keeps its drf_weight."""
+        db_session.execute(
+            text(
+                "INSERT INTO node_resources (node_name, cpu_millicores, memory_mib, gpu, flavor) "
+                "VALUES ('node-1', 64000, 262144, 0, 'cpu'), "
+                "       ('node-2', 32000, 131072, 4, 'gpu')"
+            )
+        )
+        db_session.execute(
+            text(
+                "INSERT INTO flavor_quotas (flavor, cpu, memory, gpu, drf_weight) "
+                "VALUES ('cpu', '16', '500X', '0', 0.5), "
+                "       ('gpu', '16', '64Gi', '2', 2.0)"
+            )
+        )
+        db_session.flush()
+
+        caps = _fetch_flavor_caps(db_session)
+        # The valid CPU quota is ignored as well
+        assert caps["cpu"] == {"cpu": 64000.0, "mem": 262144.0, "gpu": 0.0, "weight": 0.5}
+        assert caps["gpu"] == {"cpu": 16000.0, "mem": 65536.0, "gpu": 2.0, "weight": 2.0}
+        assert "flavor 'cpu'" in caplog.text
+        assert "500X" in caplog.text
+
+
+class TestEstimateAvailableClusterResources:
+    def test_unparsable_quota_is_omitted(self, db_session, settings):
+        db_session.execute(
+            text(
+                "INSERT INTO flavor_quotas (flavor, cpu, memory, gpu) "
+                "VALUES ('cpu', '1k', '1000Gi', '0'), ('gpu', '64', '500Gi', '1.5')"
+            )
+        )
+        db_session.flush()
+
+        available = estimate_available_cluster_resources(db_session, settings)
+        assert available == {"cpu": {"cpu": 1000000, "mem": 1024000, "gpu": 0}}

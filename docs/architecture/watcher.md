@@ -52,6 +52,7 @@ Watcher は K8s API から各 user namespace の ResourceQuota 使用状況を�
 - 取得結果からユーザー namespace に該当するもののみを処理し、`spec.hard` と `status.used` から `requests.cpu`、`requests.memory`、GPU リソース（`RESOURCE_FLAVORS` 設定の `gpu_resource_name` を使用）、および `count/jobs.batch` を取得する。CPU / memory / GPU 数・Job 数は、それぞれ `parse_cpu_millicores()` / `parse_memory_mib()` / `parse_count()` でパースする（[resources.md](resources.md) §3 参照）。`count/jobs.batch` は `spec.hard` に含まれている場合のみ整数値を取得し、含まれていない場合は `NULL` として UPSERT する
 - ユーザー namespace に該当する ResourceQuota が取得結果に含まれない場合は DB の該当行を DELETE する。Dispatcher はその namespace に対して制限なしとして扱う
 - K8s API エラーの場合はログを出力して処理をスキップし、DB の既存データを維持する
+- 数値に変換できない値（[resources.md](resources.md) §3 参照）や、DB の `INTEGER` に収まらない値（約 214 万コアを超える CPU、2 PiB 以上のメモリなど）がある namespace は、エラーログを出力して更新を見送り、DB の行を前回の値のまま残す。他の namespace の同期は続ける。行を削除すると、Dispatcher が制限なしとして扱うためである。一度も同期できていない namespace は行がないため、制限なしとして扱われるが、Kubernetes 側の ResourceQuota は有効である
 - ユーザー namespace でなくなった namespace（ラベル除去）の行を DELETE する
 
 ## 2. 必要性

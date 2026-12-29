@@ -216,3 +216,15 @@ The Submit API, Dispatcher, Watcher, `cjob`, and `cjobctl` convert Kubernetes qu
 - `n` / `u`, and the binary suffixes for CPU, GPU count, and `count/jobs.batch`, are valid in Kubernetes but not supported, because there is no use for them with these targets
 
 **Why decimal suffixes are supported for CPU and counts**: Kubernetes normalizes the values of a ResourceQuota when storing them, so even a value that the administrator wrote as `1000` becomes `1k`. The same applies to `used`, which gets a suffix when the usage is exactly a multiple of 1000.
+
+### Handling Values That Cannot Be Converted
+
+A single value that cannot be converted must not stop processing for other flavors or namespaces.
+
+| Value | Handling |
+|---|---|
+| Values requested at submission | Returns 400 ([api.md](api.md) §2) |
+| nominalQuota of the ClusterQueue | The Dispatcher and Submit API treat the flavor as having no nominalQuota (for all of CPU, memory, and GPU) and log an error. Only the allocatable of nodes is used for the flavor's capacity and the limits at submission. The configured `drf_weight` is still used |
+| `hard` / `used` of the ResourceQuota | The Watcher skips the sync of the namespace and logs an error. The row in `namespace_resource_quotas` keeps its previous values ([watcher.md](watcher.md) §1.3) |
+
+**Why dispatching continues for a flavor whose nominalQuota cannot be converted**: Kueue enforces the actual limit at admission, so jobs do not run beyond the quota even if dispatching continues. However, jobs that exceed the quota are also accepted at submission, and they stall in DISPATCHED. The administrator needs to check the error log and change the value in the ClusterQueue to a supported notation.

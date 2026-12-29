@@ -115,7 +115,7 @@ CLI はこの API を呼ぶ薄いクライアントとして実装する。
 有効上限は `min(最大ノード allocatable, nominalQuota)` で決定される。
 単一ノードに収まらないジョブ、またはクォータを超えるジョブは Kueue が受理できず、DISPATCHED 状態のまま無期限に滞留することを防ぐ。
 指定 flavor のノードが `node_resources` テーブルに存在しない場合（Watcher 未起動等）は、この上限のバリデーションをスキップする。
-`flavor_quotas` テーブルにデータがない場合は最大ノード allocatable のみでバリデーションする。
+`flavor_quotas` テーブルにデータがない場合と、nominalQuota を数値に変換できない場合（[resources.md](resources.md) §3 参照）は、最大ノード allocatable のみでバリデーションする。sweep の上限（§2.1 参照）も同様に、allocatable 合計のみで判定する。
 
 ```json
 { "detail": "Requested CPU (128) exceeds the maximum node capacity (64000m) for flavor 'cpu'" }

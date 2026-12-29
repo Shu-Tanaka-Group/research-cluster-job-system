@@ -214,3 +214,15 @@ Kubernetes の数量は、Submit API・Dispatcher・Watcher・`cjob`・`cjobctl`
 - `n` / `u` と、CPU・GPU 数・`count/jobs.batch` の 2 進の接尾辞は Kubernetes では有効だが、これらの対象に使う場面がないため対応しない
 
 **CPU と個数で 10 進の接尾辞に対応する理由**：Kubernetes は ResourceQuota の値を正規化して保存するため、管理者が `1000` と書いた値も `1k` になる。`used` も同様で、使用量がちょうど 1000 の倍数になると接尾辞が付く。
+
+### 変換できない値の扱い
+
+1 つの値を変換できないために、他の flavor や namespace の処理が止まらないようにする。
+
+| 値 | 扱い |
+|---|---|
+| 投入時の要求値 | 400 を返す（[api.md](api.md) §2） |
+| ClusterQueue の nominalQuota | Dispatcher と Submit API は、その flavor の nominalQuota（CPU・メモリ・GPU のすべて）がないものとして扱い、エラーログを出力する。flavor の容量と投入時の上限には、ノードの allocatable だけを使う。`drf_weight` は設定値を使う |
+| ResourceQuota の `hard` / `used` | Watcher は、その namespace の同期を見送り、エラーログを出力する。`namespace_resource_quotas` の行は前回の値のまま残す（[watcher.md](watcher.md) §1.3） |
+
+**変換できない nominalQuota の flavor で dispatch を続ける理由**：実際の上限は Kueue が admission で適用するため、dispatch を続けてもクォータを超えて実行されることはない。ただし、クォータを超えるジョブの投入も受け付けるため、そのジョブは DISPATCHED のまま滞留する。エラーログを確認し、ClusterQueue の値を対応する表記に直す必要がある。

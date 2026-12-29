@@ -8,7 +8,7 @@ from cjob.config import get_settings
 from cjob.db import lock_namespace
 from cjob.metrics import JOBS_COMPLETED_TOTAL, JOBS_SUBMITTED_TOTAL
 from cjob.models import Job, JobEvent, UserJobCounter
-from cjob.resource_utils import parse_count, parse_cpu_millicores, parse_memory_mib
+from cjob.resource_utils import parse_cpu_millicores, parse_flavor_quota, parse_memory_mib
 
 from .schemas import (
     CancelResponse,
@@ -84,6 +84,15 @@ def _parse_positive(
     return parsed
 
 
+def _fetch_flavor_quota(session: Session, flavor: str) -> dict[str, int] | None:
+    """Fetch the nominalQuota of a flavor. None if it is not synced or cannot be parsed."""
+    row = session.execute(
+        text("SELECT flavor, cpu, memory, gpu FROM flavor_quotas WHERE flavor = :flavor"),
+        {"flavor": flavor},
+    ).mappings().first()
+    return parse_flavor_quota(row) if row else None
+
+
 def _validate_resources(
     session: Session, flavor: str, cpu: str, memory: str, gpu: int,
     time_limit_seconds: int,
@@ -129,10 +138,7 @@ def _validate_resources(
     ).mappings().first()
 
     # Fetch nominalQuota for the flavor
-    quota_row = session.execute(
-        text("SELECT cpu, memory, gpu FROM flavor_quotas WHERE flavor = :flavor"),
-        {"flavor": flavor},
-    ).mappings().first()
+    quota = _fetch_flavor_quota(session, flavor)
 
     if max_resources and max_resources["max_cpu"] is not None:
         effective_cpu = max_resources["max_cpu"]
@@ -140,14 +146,12 @@ def _validate_resources(
         effective_memory = max_resources["max_memory"]
         memory_source = "maximum node capacity"
 
-        if quota_row:
-            quota_cpu = parse_cpu_millicores(quota_row["cpu"])
-            quota_mem = parse_memory_mib(quota_row["memory"])
-            if quota_cpu < effective_cpu:
-                effective_cpu = quota_cpu
+        if quota:
+            if quota["cpu"] < effective_cpu:
+                effective_cpu = quota["cpu"]
                 cpu_source = "quota"
-            if quota_mem < effective_memory:
-                effective_memory = quota_mem
+            if quota["mem"] < effective_memory:
+                effective_memory = quota["mem"]
                 memory_source = "quota"
 
         if req_cpu > effective_cpu:
@@ -178,11 +182,9 @@ def _validate_resources(
             )
         effective_gpu = max_gpu
         gpu_source = "maximum node capacity"
-        if quota_row:
-            quota_gpu = parse_count(quota_row["gpu"])
-            if quota_gpu < effective_gpu:
-                effective_gpu = quota_gpu
-                gpu_source = "quota"
+        if quota and quota["gpu"] < effective_gpu:
+            effective_gpu = quota["gpu"]
+            gpu_source = "quota"
         if gpu > effective_gpu:
             raise HTTPException(
                 status_code=400,
@@ -370,10 +372,7 @@ def submit_sweep(
     ).mappings().first()
 
     # Fetch nominalQuota for sweep cluster-wide check
-    quota_row = session.execute(
-        text("SELECT cpu, memory, gpu FROM flavor_quotas WHERE flavor = :flavor"),
-        {"flavor": flavor},
-    ).mappings().first()
+    quota = _fetch_flavor_quota(session, flavor)
 
     if flavor_totals and flavor_totals["total_cpu"] > 0:
         req_cpu = parse_cpu_millicores(req.resources.cpu)
@@ -383,11 +382,9 @@ def submit_sweep(
 
         effective_total_cpu = flavor_totals["total_cpu"]
         effective_total_mem = flavor_totals["total_memory"]
-        if quota_row:
-            quota_cpu = parse_cpu_millicores(quota_row["cpu"])
-            quota_mem = parse_memory_mib(quota_row["memory"])
-            effective_total_cpu = min(effective_total_cpu, quota_cpu)
-            effective_total_mem = min(effective_total_mem, quota_mem)
+        if quota:
+            effective_total_cpu = min(effective_total_cpu, quota["cpu"])
+            effective_total_mem = min(effective_total_mem, quota["mem"])
 
         if total_cpu > effective_total_cpu:
             raise HTTPException(
@@ -406,9 +403,8 @@ def submit_sweep(
         total_gpu = req.resources.gpu * req.parallelism
         flavor_gpu = flavor_totals["total_gpu"]
         effective_gpu = flavor_gpu
-        if quota_row:
-            quota_gpu = parse_count(quota_row["gpu"])
-            effective_gpu = min(effective_gpu, quota_gpu)
+        if quota:
+            effective_gpu = min(effective_gpu, quota["gpu"])
         if effective_gpu == 0 or total_gpu > effective_gpu:
             raise HTTPException(
                 status_code=400,

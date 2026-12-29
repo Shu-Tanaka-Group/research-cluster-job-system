@@ -1,6 +1,7 @@
 import json
 from unittest.mock import MagicMock, patch
 
+import pytest
 from kubernetes.client.rest import ApiException
 from sqlalchemy import text
 
@@ -424,3 +425,30 @@ class TestSyncResourceQuotas:
             1000000, 954, 1000,      # used cpu, memory, gpu
             2000, 1000,              # hard_count, used_count
         )
+
+    @pytest.mark.parametrize(("hard", "used"), [
+        ({"requests.cpu": "1Ki"}, {}),
+        ({"requests.cpu": "300"}, {"requests.memory": "abc"}),
+        ({"count/jobs.batch": "1.5"}, {}),
+        ({"requests.memory": "2Pi"}, {}),  # does not fit in INTEGER
+    ])
+    def test_invalid_value_keeps_the_row_of_the_namespace(
+        self, mock_k8s, db_session, caplog, hard, used
+    ):
+        def sync(alice_hard, alice_used, bob_used):
+            _setup_mock_api(mock_k8s, ["user-alice", "user-bob", "user-new"], [
+                _make_resource_quota("user-alice", alice_hard, alice_used),
+                _make_resource_quota("user-bob", {"requests.cpu": "100"}, bob_used),
+                _make_resource_quota("user-new", hard, used),
+            ])
+            sync_resource_quotas(db_session, _make_settings())
+
+        sync({"requests.cpu": "300"}, {"requests.cpu": "20"}, {"requests.cpu": "10"})
+        sync(hard, used, {"requests.cpu": "50"})
+
+        alice = _get_quota_row(db_session, "user-alice")
+        assert (alice[0], alice[3]) == (300000, 20000)  # previous values
+        assert _get_quota_row(db_session, "user-bob")[3] == 50000  # updated
+        # Never synced
+        assert _get_all_namespaces(db_session) == ["user-alice", "user-bob"]
+        assert "namespace 'user-alice'" in caplog.text
