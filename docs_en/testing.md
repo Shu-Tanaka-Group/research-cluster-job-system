@@ -9,7 +9,7 @@
 Run the following from the repository root. It covers both the unit tests and the integration tests (§2), and is the standard way to run the tests.
 
 ```bash
-uv run --directory server --extra integration --extra api --with httpx python -m pytest --require-docker
+uv run --directory server --extra integration --extra api python -m pytest --require-docker
 ```
 
 With `--require-docker`, the integration tests fail instead of being skipped when Docker cannot be reached.
@@ -17,7 +17,7 @@ With `--require-docker`, the integration tests fail instead of being skipped whe
 Only in environments where Docker is not running, run just the unit tests instead. In this case, treat the integration tests as not run.
 
 ```bash
-uv run --directory server --extra test --extra api --with httpx python -m pytest -m "not integration"
+uv run --directory server --extra test --extra api python -m pytest -m "not integration"
 ```
 
 On the first run, `uv` automatically creates a virtual environment and installs dependencies. Running the tests requires the following in addition to the base dependencies.
@@ -27,11 +27,9 @@ On the first run, `uv` automatically creates a virtual environment and installs 
 | `pytest` | `--extra integration` or `--extra test` | Test runner |
 | `testcontainers` | `--extra integration` | Starts the PostgreSQL container for the integration tests |
 | `fastapi` | `--extra api` | Some tests use FastAPI's HTTPException |
-| `httpx` | `--with httpx` | Required by Starlette's `TestClient`, which `tests/test_cli_endpoints.py` uses. It is not included in any `pyproject.toml` extra |
+| `httpx2` | `--extra integration` or `--extra test` | Required by Starlette's `TestClient`, which the tests that send HTTP requests to the API use |
 
-Without `httpx`, the whole run aborts at collection time with `RuntimeError: The starlette.testclient module requires the httpx package to be installed.`
-
-> **Note**: Installing packages individually with `uv pip install` does not persist; they are lost when `uv run` re-syncs the virtual environment. Specify them with `--extra` / `--with` as shown above.
+> **Note**: Installing packages individually with `uv pip install` does not persist; they are lost when `uv run` re-syncs the virtual environment. Specify them with `--extra` as shown above.
 
 > **Note**: `uv run pytest` may fail with a `Failed to spawn: pytest` error because the entry point script cannot be found. Use `uv run python -m pytest` instead.
 
@@ -74,7 +72,7 @@ No additional dependency installation is required.
 To run them together with the unit tests, use the standard command in §1. To run only the integration tests, add `-m integration`.
 
 ```bash
-uv run --directory server --extra integration --extra api --with httpx python -m pytest --require-docker -m integration
+uv run --directory server --extra integration --extra api python -m pytest --require-docker -m integration
 ```
 
 ### Behavior When Docker Cannot Be Reached

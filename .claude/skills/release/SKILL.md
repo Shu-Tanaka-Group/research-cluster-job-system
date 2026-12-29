@@ -129,7 +129,7 @@ cd ctl && cargo test && cd ..
 Python は統合テストを含めて実行する。リリース前の確認では統合テストを省略しない。Docker に接続できずに失敗した場合の対処は [solve-overrides.md](../../solve-overrides.md) の「テスト実行規約」に従うが、代替（ユニットテストのみ）は使わず、Docker を利用できるようになるまで待つ。
 
 ```bash
-uv run --directory server --extra integration --extra api --with httpx python -m pytest --require-docker
+uv run --directory server --extra integration --extra api python -m pytest --require-docker
 ```
 
 `sync-version.sh` の冪等性と各ファイルのバージョン一致を確認する。

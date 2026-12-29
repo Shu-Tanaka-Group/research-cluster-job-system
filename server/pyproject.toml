@@ -18,8 +18,9 @@ dependencies = [
 
 [project.optional-dependencies]
 api = ["fastapi>=0.110", "uvicorn[standard]>=0.29"]
-test = ["pytest>=8.0"]
-integration = ["pytest>=8.0", "testcontainers[postgres]>=4.0"]
+# httpx2 is required by starlette.testclient
+test = ["pytest>=8.0", "httpx2>=2.0.0"]
+integration = ["cjob[test]", "testcontainers[postgres]>=4.0"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

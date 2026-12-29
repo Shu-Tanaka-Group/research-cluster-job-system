@@ -7,7 +7,7 @@
 リポジトリのルートで以下を実行する。ユニットテストと統合テスト（§2）の両方が対象であり、これを標準の実行方法とする。
 
 ```bash
-uv run --directory server --extra integration --extra api --with httpx python -m pytest --require-docker
+uv run --directory server --extra integration --extra api python -m pytest --require-docker
 ```
 
 `--require-docker` を付けると、Docker に接続できない場合に統合テストが skip されず失敗する。
@@ -15,7 +15,7 @@ uv run --directory server --extra integration --extra api --with httpx python -m
 Docker が起動していない環境に限り、代わりにユニットテストのみを実行する。この場合、統合テストは未実施として扱う。
 
 ```bash
-uv run --directory server --extra test --extra api --with httpx python -m pytest -m "not integration"
+uv run --directory server --extra test --extra api python -m pytest -m "not integration"
 ```
 
 初回実行時、`uv` が仮想環境の作成と依存インストールを自動で行う。テストの実行には基本依存に加えて以下が必要である。
@@ -25,11 +25,9 @@ uv run --directory server --extra test --extra api --with httpx python -m pytest
 | `pytest` | `--extra integration` または `--extra test` | テストランナー |
 | `testcontainers` | `--extra integration` | 統合テストで PostgreSQL コンテナを起動するため |
 | `fastapi` | `--extra api` | FastAPI の HTTPException を使うテストがあるため |
-| `httpx` | `--with httpx` | `tests/test_cli_endpoints.py` が使う Starlette の `TestClient` が要求するため。`pyproject.toml` の extra には含まれていない |
+| `httpx2` | `--extra integration` または `--extra test` | API に HTTP リクエストを送るテストが使う、Starlette の `TestClient` が要求するため |
 
-`httpx` が無い場合、collection 時点で `RuntimeError: The starlette.testclient module requires the httpx package to be installed.` となりテスト全体が中断する。
-
-> **注意**: `uv pip install` で個別にインストールしても、`uv run` が仮想環境を再同期した際に失われる。上記のように `--extra` / `--with` で指定すること。
+> **注意**: `uv pip install` で個別にインストールしても、`uv run` が仮想環境を再同期した際に失われる。上記のように `--extra` で指定すること。
 
 > **注意**: `uv run pytest` はエントリポイントスクリプトが見つからず `Failed to spawn: pytest` エラーになることがある。`uv run python -m pytest` を使うこと。
 
@@ -72,7 +70,7 @@ cargo test
 ユニットテストと併せて実行する場合は §1 の標準のコマンドを使う。統合テストのみを実行する場合は `-m integration` を加える。
 
 ```bash
-uv run --directory server --extra integration --extra api --with httpx python -m pytest --require-docker -m integration
+uv run --directory server --extra integration --extra api python -m pytest --require-docker -m integration
 ```
 
 ### Docker に接続できない場合の動作
