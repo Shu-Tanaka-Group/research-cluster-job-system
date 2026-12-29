@@ -553,7 +553,7 @@ The following processes are executed in order:
 4. Update job states in DB:
    - DISPATCHING / DISPATCHED → Revert to QUEUED
    - RUNNING → FAILED (`last_error: system shutdown`)
-   - QUEUED → No change (automatically re-dispatched after startup)
+   - QUEUED → No change (automatically re-dispatched after startup. Jobs whose `retry_after` is in the future, for example because the stall guard requeued them, wait until that time)
    - HELD → No change (remains held until user runs `cjob release`)
 5. Delete K8s Jobs in all user namespaces
 
@@ -571,7 +571,7 @@ cjobctl system stop --yes
 cjobctl system start
 ```
 
-Scales up Dispatcher (1), Watcher (1), and Submit API (2). Jobs that remained in QUEUED state are automatically re-dispatched by the Dispatcher.
+Scales up Dispatcher (1), Watcher (1), and Submit API (2). Jobs that remained in QUEUED state are automatically re-dispatched by the Dispatcher (for jobs whose `retry_after` is in the future, after that time).
 
 To change Submit API replicas:
 

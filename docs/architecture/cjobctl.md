@@ -820,7 +820,9 @@ CJob システムを安全に停止する。メンテナンスや K8s クラス�
 
 namespace の `cjob.io/user-namespace` ラベルは変更しない。再起動前後でユーザーのアクセス権限は保持される。
 
-QUEUED に戻されたジョブは、システム起動後に Dispatcher が自動的に再 dispatch する。DISPATCHING のリセットは Dispatcher の起動時初期化（[dispatcher.md](dispatcher.md) §2.6）と同等の処理である。
+QUEUED のジョブ（停止時に戻されたものを含む）は、システム起動後に Dispatcher が自動的に再 dispatch する。ただし、滞留ガードの差し戻しなどで `retry_after` が未来の時刻になっているジョブは、その時刻まで待つ（[dispatcher.md](dispatcher.md) §1.3 参照）。
+
+DISPATCHING のリセットは Dispatcher の起動時初期化（[dispatcher.md](dispatcher.md) §2.7）と似た処理だが、`retry_count` も 0 に戻す点が異なる。起動時初期化は `retry_after` だけをリセットする。
 
 ```bash
 $ cjobctl system stop

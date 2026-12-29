@@ -822,7 +822,9 @@ Shutdown sequence:
 
 The `cjob.io/user-namespace` label of the namespace is not changed. User access permissions are preserved across restart.
 
-Jobs reverted to QUEUED will be automatically re-dispatched by the Dispatcher after the system starts. The DISPATCHING reset is equivalent to the Dispatcher's startup initialization ([dispatcher.md](dispatcher.md) §2.6).
+QUEUED jobs (including those reverted at stop) are automatically re-dispatched by the Dispatcher after the system starts. However, jobs whose `retry_after` is in the future, for example because the stall guard requeued them, wait until that time (see [dispatcher.md](dispatcher.md) §1.3).
+
+The DISPATCHING reset is similar to the Dispatcher's startup initialization ([dispatcher.md](dispatcher.md) §2.7), but differs in that it also resets `retry_count` to 0. The startup initialization resets only `retry_after`.
 
 ```bash
 $ cjobctl system stop

@@ -204,6 +204,7 @@ spec:
           command: ["/bin/bash", "-lc"]
           args:
             - |
+              # LOG_DIR is set from the value of jobs.log_dir. The following is an example with the default LOG_BASE_DIR
               # Regular job: LOG_DIR=/home/jovyan/.cjob/logs/<job_id>
               # Sweep job: LOG_DIR=/home/jovyan/.cjob/logs/<job_id>/$CJOB_INDEX
               LOG_DIR=/home/jovyan/.cjob/logs/1

@@ -42,6 +42,7 @@ The following features are required to realize this system.
 - Fair scheduling across namespaces using DRF (Dominant Resource Fairness) (consumption-based priority control + round-robin)
 - Gap filling to dispatch small jobs while large jobs are waiting
 - Pre-check ResourceQuota before dispatch
+- Hold back dispatch of jobs that cannot be placed on any node, using the per-node bin-packing pre-check (see [dispatcher.md](dispatcher.md) §2.6)
 - Generate Kubernetes Jobs (including `nodeSelector` configuration based on the flavor's `label_selector`)
 - Update DB state on Job creation success or failure
 - Delayed retry on transient K8s errors (managed with `retry_after` timestamp)
@@ -61,10 +62,13 @@ The following features are required to realize this system.
 
 - Monitor Job / Pod state
 - Update DB state
+- Detect the start of execution (transition to RUNNING)
 - Determine completion / failure
+- Enforce the time limit (`time_limit_seconds`)
+- Requeue jobs that stall in DISPATCHED to QUEUED (stall guard)
+- Detect jobs whose image cannot be pulled
 - Detect orphan Jobs
 - Apply cancellations
-- Manage jobs eligible for retry
 
 ## 2. Packages / Technologies Used
 
@@ -252,7 +256,7 @@ The authoritative source (Single Source of Truth) for all job states. Manages jo
 Periodically scans PostgreSQL to select QUEUED jobs and creates Kubernetes Jobs. Controls dispatch budget and fair scheduling (per-namespace round-robin). Fixed at 1 replica (multiple replicas would cause double dispatch).
 
 **Watcher / Reconciler**
-Periodically monitors the Kubernetes API and reflects Job / Pod execution state into PostgreSQL. Handles transitions to SUCCEEDED / FAILED, deletion of K8s Jobs for CANCELLED jobs, and DELETING cleanup during reset. Fixed at 1 replica, same as the Dispatcher.
+Periodically monitors the Kubernetes API and reflects Job / Pod execution state into PostgreSQL. Handles detection of transitions to RUNNING / SUCCEEDED / FAILED, time-limit enforcement, requeueing of jobs that stall in DISPATCHED (stall guard), image pull failure detection, deletion of K8s Jobs for CANCELLED jobs, and DELETING cleanup during reset. Fixed at 1 replica, same as the Dispatcher.
 
 **Kubernetes Job / Job Pod**
 The unit of execution created by the Dispatcher. The Job Pod reproduces and executes the user's submission-time environment (image, cwd, env, command) and writes stdout / stderr to the log directory on PVC. Uses the same image as the User Pod.

@@ -44,7 +44,7 @@ spec:
 | `DISPATCH_ROUND_SIZE` | ConfigMap | 1 | Dispatcher | サイクルごと（namespace あたり） | ラウンドロビンと DRF のバランスを制御する。値が小さいとラウンドロビン主導（均等配分）、`DISPATCH_BUDGET_PER_NAMESPACE` と同値にすると DRF 主導（消費量ベースの優先制御）になる。詳細は [dispatcher.md](dispatcher.md) §1.2 調整指針を参照 |
 | `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` | ConfigMap | 10 | Dispatcher / Watcher | 全体 | Dispatcher と Watcher のメインループ実行間隔（秒） |
 | `DISPATCH_RETRY_INTERVAL_SEC` | ConfigMap | 30 | Dispatcher | ジョブごと | K8s API 一時障害時の再試行待機時間（秒） |
-| `DISPATCH_MAX_RETRIES` | ConfigMap | 5 | Dispatcher | ジョブごと | K8s API 一時障害時の最大再試行回数。超過時はジョブを FAILED に遷移させる |
+| `DISPATCH_MAX_RETRIES` | ConfigMap | 5 | Dispatcher | ジョブごと | K8s API 一時障害時の試行回数の上限（初回を含む）。この回数だけ失敗するとジョブを FAILED に遷移させる。既定の 5 なら再試行は 4 回で、K8s API の停止に耐えられる時間の目安は `(DISPATCH_MAX_RETRIES − 1) × DISPATCH_RETRY_INTERVAL_SEC`（既定値で 120 秒）である |
 | `TTL_SECONDS_AFTER_FINISHED` | ConfigMap | 300 (5分) | Dispatcher | ジョブごと | K8s Job の `ttlSecondsAfterFinished` に設定する値。完了した K8s Job がこの秒数後に自動削除される |
 | `count/jobs.batch` | ResourceQuota | 50 | Kubernetes | ユーザーごと | K8s 上に存在する `batch/v1 Job` オブジェクトの総数。実行中 + TTL 待ち完了済みジョブの合計が対象 |
 
@@ -134,7 +134,7 @@ DRF 正規化に使用する flavor ごとの容量は、`node_resources` テー
 
 | 設定 | 設定箇所 | 値 | 管理主体 | 適用単位 | 説明 |
 |---|---|---|---|---|---|
-| `RESOURCE_FLAVORS` | ConfigMap | JSON 配列 | Watcher / Submit API | 全体 | ResourceFlavor の定義リスト。各要素は `name`（flavor 名）、`label_selector`（K8s ノード取得用ラベルセレクタ）、`gpu_resource_name`（GPU リソース名、省略可）、`image`（既定コンテナイメージ、省略可）を持つ。Watcher がノード同期時に使用し、Submit API が flavor バリデーションと image 解決に使用する |
+| `RESOURCE_FLAVORS` | ConfigMap | JSON 配列 | Watcher / Submit API / Dispatcher | 全体 | ResourceFlavor の定義リスト。各要素は `name`（flavor 名）、`label_selector`（K8s ノード取得用ラベルセレクタ）、`gpu_resource_name`（GPU リソース名、省略可）、`image`（既定コンテナイメージ、省略可）を持つ。Watcher がノード同期時に使用し、Submit API が flavor バリデーションと image 解決に使用し、Dispatcher が K8s Job の `nodeSelector` と GPU リソース名の設定に使用する |
 | `DEFAULT_FLAVOR` | ConfigMap | `cpu` | Submit API | 全体 | ユーザーが `--flavor` を省略した場合に使用されるデフォルトの flavor 名。`RESOURCE_FLAVORS` 内のいずれかの flavor 名と一致している必要がある |
 | `NODE_RESOURCE_SYNC_INTERVAL_SEC` | ConfigMap | 300 (5分) | Watcher | 全体 | ノードリソース同期間隔（秒）。Watcher のメインループの N サイクルに 1 回実行する |
 | `CLUSTER_QUEUE_NAME` | ConfigMap | `cjob-cluster-queue` | Watcher / cjobctl | 全体 | ClusterQueue の名前。Watcher が nominalQuota 同期時に、cjobctl が `cluster` サブコマンド（`show-quota` / `set-quota` / `flavor-usage`）で使用する。ClusterQueue は cluster-scoped であり namespace で分離できないため、同一クラスタに複数の CJob インスタンスを置く場合はここで名前を分ける |

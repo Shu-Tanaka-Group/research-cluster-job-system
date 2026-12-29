@@ -30,7 +30,7 @@ CREATE TABLE jobs (
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     dispatched_at TIMESTAMPTZ,
     started_at    TIMESTAMPTZ,             -- Time when Watcher updated the job to RUNNING. For a job that ran but was cancelled before RUNNING was observed, the time when usage was added
-    finished_at   TIMESTAMPTZ,
+    finished_at   TIMESTAMPTZ,             -- Set on every transition to SUCCEEDED / FAILED. Not set on the transition to CANCELLED
     last_error    TEXT,
     completions       INTEGER,       -- Total task count for sweep. NULL = regular job
     parallelism       INTEGER,       -- Concurrent execution count for sweep
@@ -138,7 +138,7 @@ The following values are treated as canonical for `event_type`. When adding a ne
 | `RUNNING`    | When the Watcher detects a running Pod (for a sweep, also the end of a task that ran) and updates the DB status to `RUNNING` | Watcher | `{}` |
 | `SUCCEEDED`  | When the Watcher detects K8s Job completion | Watcher | `{}` |
 | `FAILED`     | When the Watcher / Dispatcher transitions the job to FAILED (permanent error, retry limit exceeded, K8s Job disappeared, time limit exceeded, image pull failure, etc.) | Dispatcher / Watcher | `{"error": "..."}` (via Dispatcher's mark_failed) |
-| `CANCELLED`  | When the API accepts a cancel request, or when the Watcher finalizes a CANCELLED job | API / Watcher | `{}` |
+| `CANCELLED`  | When the API accepts a cancel request | API | `{}` |
 | `HELD`       | When the API accepts a hold operation | API | `{}` |
 | `RELEASED`   | When the API accepts a release operation | API | `{}` |
 | `SET`        | When the API changes parameters via a set operation | API | Change content (e.g., `{"cpu": {"old": "1", "new": "2"}}`). Also includes `image` when the image was re-resolved due to a flavor change (see [api.md](api.md) section 11.1) |
@@ -429,7 +429,7 @@ UPDATE flavor_quotas SET drf_weight = :weight WHERE flavor = :flavor;
 
 ## 8. `namespace_resource_quotas` Table
 
-Records ResourceQuota usage status for each user namespace. The Watcher periodically fetches ResourceQuota from the K8s API (same cycle as `node_resources`) and updates via UPSERT. Used by the Dispatcher to check remaining resources before dispatch and hold jobs as QUEUED when insufficient.
+Records ResourceQuota usage status for each user namespace. The Watcher periodically fetches ResourceQuota from the K8s API and updates via UPSERT. The interval is `RESOURCE_QUOTA_SYNC_INTERVAL_SEC` (default 10 seconds), independent of the `node_resources` sync. Used by the Dispatcher to check remaining resources before dispatch and hold jobs as QUEUED when insufficient.
 
 ```sql
 CREATE TABLE namespace_resource_quotas (
@@ -452,7 +452,7 @@ CREATE TABLE namespace_resource_quotas (
 
 ### 8.1 Sync Processing
 
-The Watcher fetches all user namespaces with the `USER_NAMESPACE_LABEL` label from the K8s API, reads each namespace's ResourceQuota from the K8s API, and UPSERTs. All user namespaces are tracked regardless of whether they have jobs (to track resource consumption by JupyterHub User Pods, etc. before job submission). Rows for namespaces that are no longer user namespaces are DELETEd.
+The Watcher fetches all user namespaces with the `USER_NAMESPACE_LABEL` label from the K8s API. It fetches the ResourceQuotas of all namespaces with a single list call and UPSERTs only those of user namespaces. All user namespaces are tracked regardless of whether they have jobs (to track resource consumption by JupyterHub User Pods, etc. before job submission). Rows for namespaces that are no longer user namespaces are DELETEd.
 
 ```sql
 -- UPSERT (per namespace)
@@ -471,7 +471,7 @@ ON CONFLICT (namespace) DO UPDATE SET
 DELETE FROM namespace_resource_quotas WHERE namespace NOT IN (:active_namespaces);
 ```
 
-Namespaces for which no ResourceQuota exists (K8s API returns 404) have their rows DELETEd. This causes the Dispatcher to treat that namespace as having no limits. For transient K8s API errors (500, etc.), existing data is retained and retried in the next cycle. For a namespace with a value that cannot be converted to a number or does not fit in `INTEGER`, only its row is left without being updated (see [watcher.md](watcher.md) §1.3).
+User namespaces for which no ResourceQuota exists (not included in the list result) have their rows DELETEd. This causes the Dispatcher to treat that namespace as having no limits. If the list of namespaces or ResourceQuotas cannot be fetched due to a K8s API error, the existing data of all namespaces is retained and the fetch is retried in the next sync. For a namespace with a value that cannot be converted to a number or does not fit in `INTEGER`, only its row is left without being updated (see [watcher.md](watcher.md) §1.3).
 
 GPU values are fetched from ResourceQuota as `requests.{gpu_resource_name}` using the `gpu_resource_name` from each flavor definition in the `RESOURCE_FLAVORS` config (see [resources.md](resources.md)). When multiple GPU resource names are configured, the first non-zero value found is used.
 
@@ -543,7 +543,7 @@ QUEUED
        │         └─ CANCELLED (user cancels → Watcher deletes K8s Job)
        ├─ QUEUED (on retry: Dispatcher restart / retry_after rollback after a K8s transient failure or a ResourceQuota race)
        └─ FAILED (validation error / max retry exceeded)
-CANCELLED (user cancels at any point in QUEUED / DISPATCHING / DISPATCHED / RUNNING)
+CANCELLED (user cancels at any point in QUEUED / HELD / DISPATCHING / DISPATCHED / RUNNING)
 CANCELLED / SUCCEEDED / FAILED
   └─ DELETING (after POST /v1/reset, transitions in bulk from these 3 states · waiting for K8s Job deletion and DB cleanup by Watcher)
        └─ (after deletion completes, Watcher deletes DB records and resets counter)

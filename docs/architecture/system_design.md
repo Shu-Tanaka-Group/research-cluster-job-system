@@ -40,6 +40,7 @@
 - DRF（Dominant Resource Fairness）による namespace 間の公平なスケジューリング（消費量ベースの優先制御 + ラウンドロビン）
 - 隙間充填（gap filling）による大型ジョブ待機中の小型ジョブ dispatch
 - ResourceQuota プレチェックによる dispatch 前のクォータ確認
+- per-node bin-packing プレチェックによる、どのノードにも配置できないジョブの dispatch 抑制（[dispatcher.md](dispatcher.md) §2.6 参照）
 - Kubernetes Job 生成（flavor の `label_selector` に基づく `nodeSelector` 設定を含む）
 - Job 作成成功・失敗時の DB 状態更新
 - K8s 一時障害時の遅延再試行（`retry_after` タイムスタンプで管理）
@@ -59,10 +60,13 @@
 
 - Job / Pod 状態監視
 - DB 状態更新
+- 実行開始（RUNNING への遷移）の検知
 - 完了 / 失敗判定
+- 制限時間（`time_limit_seconds`）の強制
+- DISPATCHED のまま滞留したジョブの QUEUED への差し戻し（滞留ガード）
+- イメージを取得できないジョブの検知
 - orphan Job 検出
 - cancel 反映
-- retry 可能なジョブの管理
 
 ## 2. 使用パッケージ / 技術
 
@@ -250,7 +254,7 @@ CLI からのリクエストを受け付け、ジョブを PostgreSQL に QUEUED
 PostgreSQL を定期スキャンして QUEUED ジョブを選択し、Kubernetes Job を作成する。dispatch budget と公平スケジューリング（per-namespace Round-robin）を制御する。Replica 1 固定（複数にすると二重 dispatch が発生するため）。
 
 **Watcher / Reconciler**
-Kubernetes API を定期監視し、Job / Pod の実行状態を PostgreSQL に反映する。SUCCEEDED / FAILED への遷移検知・CANCELLED ジョブの K8s Job 削除・reset 時の DELETING クリーンアップを担う。Dispatcher と同じく Replica 1 固定。
+Kubernetes API を定期監視し、Job / Pod の実行状態を PostgreSQL に反映する。RUNNING / SUCCEEDED / FAILED への遷移検知・制限時間の強制・DISPATCHED のまま滞留したジョブの差し戻し（滞留ガード）・イメージ pull 失敗の検知・CANCELLED ジョブの K8s Job 削除・reset 時の DELETING クリーンアップを担う。Dispatcher と同じく Replica 1 固定。
 
 **Kubernetes Job / Job Pod**
 Dispatcher が作成する実行単位。Job Pod はユーザーの投入時の環境（image・cwd・env・command）を再現して実行し、stdout / stderr を PVC 上のログディレクトリに書き出す。User Pod と同一 image を使用する。
