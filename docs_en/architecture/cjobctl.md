@@ -232,6 +232,8 @@ drf_score(ns)         = Σ_f dominant_share(ns,f) × drf_weight(f)
 DOM_SHARE(ns)         = drf_score(ns) / namespace_weight(ns)
 ```
 
+Resources with zero capacity are excluded from the calculation, as in the Dispatcher (see [dispatcher.md](dispatcher.md) §1.2).
+
 The capacity `cap_*` of each flavor uses the value of `node_resources` allocatable total clamped from above by the `flavor_quotas` nominalQuota (`min(allocatable, nominalQuota)`). When `node_resources` is empty or `flavor_quotas` has no corresponding flavor, allocatable is used as-is as a fallback. When `node_resources` itself is empty, the entire DRF section is replaced with `No node_resources data. DRF disabled.` (the Dispatcher disables DRF sorting and falls back to namespace-name order, but cjobctl explicitly indicates that computation is impossible).
 
 nominalQuota is converted to a number by the same rules as the Dispatcher ([resources.md](resources.md) §3). For a flavor with a value that cannot be converted, a warning with the value is output to standard error as follows, and allocatable is used as the capacity as-is, as in the Dispatcher.

@@ -230,6 +230,8 @@ drf_score(ns)         = Σ_f dominant_share(ns,f) × drf_weight(f)
 DOM_SHARE(ns)         = drf_score(ns) / namespace_weight(ns)
 ```
 
+容量が 0 のリソースは、Dispatcher と同じく計算から除外する（[dispatcher.md](dispatcher.md) §1.2 参照）。
+
 各 flavor の容量 `cap_*` は `node_resources` の allocatable 合計を `flavor_quotas` の nominalQuota で上限クランプした値（`min(allocatable, nominalQuota)`）を使用する。`node_resources` が空、または `flavor_quotas` に該当 flavor が無い場合は fallback として allocatable をそのまま用いる。`node_resources` 自体が空の場合は DRF セクション全体を `No node_resources data. DRF disabled.` に置き換える（Dispatcher は DRF ソートを無効化して namespace 名順にフォールバックするが、cjobctl は計算不能であることを明示する）。
 
 nominalQuota は、Dispatcher と同じ規則（[resources.md](resources.md) §3）で数値に変換する。変換できない値がある flavor は、該当する値を次のように標準エラー出力へ警告し、Dispatcher と同じく allocatable をそのまま容量とする。
