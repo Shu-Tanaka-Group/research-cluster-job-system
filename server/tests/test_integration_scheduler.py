@@ -602,6 +602,34 @@ class TestFetchDispatchableJobsDRF:
         queued_jobs = [j for j in jobs if j.status == "QUEUED"]
         assert len(queued_jobs) == 2
 
+    @pytest.mark.parametrize("quota, expected", [
+        ({"cpu": "0"}, [NS_BOB, NS_ALICE, NS_ALICE]),
+        ({"mem": "0"}, [NS_BOB, NS_ALICE, NS_ALICE]),
+        # No capacity at all (gpu is "0" by default): Alice's usage is ignored
+        ({"cpu": "0", "mem": "0"}, [NS_ALICE, NS_ALICE, NS_BOB]),
+    ])
+    def test_drf_zero_capacity_excluded_from_score(
+        self, pg_session, pg_settings, quota, expected
+    ):
+        _insert_node(pg_session, "node-1", flavor="cpu")
+        _insert_quota(pg_session, flavor="cpu")
+        _insert_node(pg_session, "node-2", flavor="cpu-sub")
+        _insert_quota(pg_session, flavor="cpu-sub", **quota)
+        pg_settings.DISPATCH_ROUND_SIZE = pg_settings.DISPATCH_BUDGET_PER_NAMESPACE
+
+        # Alice has used only cpu-sub, and more than Bob has used cpu
+        _insert_usage(pg_session, NS_ALICE, flavor="cpu-sub",
+                      cpu_ms=10_000_000, mem_ms=10_000_000)
+        _insert_usage(pg_session, NS_BOB, flavor="cpu", cpu_ms=1_000_000)
+        _insert_job(pg_session, 1, namespace=NS_ALICE, flavor="cpu")
+        _insert_job(pg_session, 2, namespace=NS_ALICE, flavor="cpu-sub")
+        _insert_job(pg_session, 1, namespace=NS_BOB, flavor="cpu")
+
+        jobs = fetch_dispatchable_jobs(pg_session, pg_settings)
+
+        # Neither flavor is blocked
+        assert [j.namespace for j in jobs] == expected
+
     def test_retry_after_future_excludes_job(self, pg_session, pg_settings):
         _insert_node(pg_session, "node-1", flavor="cpu")
         _insert_quota(pg_session, flavor="cpu")

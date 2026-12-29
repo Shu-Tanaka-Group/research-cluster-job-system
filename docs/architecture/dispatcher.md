@@ -91,8 +91,8 @@ drf_scores AS (
   SELECT nfc.namespace,
     SUM(
       GREATEST(
-        nfc.total_cpu / fc.cap_cpu,
-        nfc.total_mem / fc.cap_mem,
+        nfc.total_cpu / NULLIF(fc.cap_cpu, 0),
+        nfc.total_mem / NULLIF(fc.cap_mem, 0),
         nfc.total_gpu / NULLIF(fc.cap_gpu, 0)
       ) * fc.w
     ) AS drf_score
@@ -131,7 +131,11 @@ LIMIT :fetch_limit;                            -- 候補を余剰取得（DISPAT
 
 **候補の余剰取得：** SQL の `LIMIT` は `DISPATCH_BATCH_SIZE × DISPATCH_FETCH_MULTIPLIER`（デフォルト 50 × 10 = 500）で取得する。取得した候補は §2.4 の隙間充填フィルタと §2.5 の ResourceQuota プレチェックを通過した後、Python 側で先頭 `DISPATCH_BATCH_SIZE` 件に絞り込んで dispatch する。余剰取得は、DRF 優先で取得される namespace のジョブが全滅（現在の残リソースで実行不可能）した場合に、後続の他 namespace の候補が dispatch されるようにするためである。これにより、リソースに空きがあるにもかかわらず 0 dispatch が継続して均衡が進まない事象を防ぐ。倍率は namespace 数・ジョブサイズの分布に応じて調整できる。候補数は WHERE 句の `q.flavor_rn <= :dispatch_limit - active_count` により `namespace数 × flavor数 × DISPATCH_BUDGET_PER_NAMESPACE` が上限となるため無制限にはならず、DB → Dispatcher のネットワーク転送量と Python 側のフィルタ iteration 回数のみが増加する。
 
-**公平性の保証（DRF）：** flavor ごとに独立して dominant share を計算し、`drf_weight` を乗じてから全 flavor で合算する。具体的には、`usage` CTE と `in_flight` CTE の消費量を FULL OUTER JOIN で (namespace, flavor) 単位に統合し、`flavor_caps` CTE の容量で正規化して `GREATEST` で dominant share を求め、`w`（drf_weight）を乗じて namespace ごとに `SUM` する。この合算値を namespace の weight（`namespace_weights` テーブル、デフォルト 1）で割ってソートする。flavor ごとの容量は `node_resources` テーブルの allocatable 合計と `flavor_quotas` テーブルの nominalQuota の小さい方を取る（[database.md](database.md) §6.2・§7.2 参照）。この方式により、小さい flavor のリソース逼迫が大きい flavor の容量に希釈されることなく、flavor 単位の資源使用状況が正確にスコアに反映される。`namespace_daily_usage` にレコードがない namespace は消費量 0 として扱われ（`COALESCE` + `NULLS FIRST`）、最優先で dispatch される。GPU が 0 の flavor では `NULLIF(cap_gpu, 0)` により GPU の項が NULL となり、`GREATEST` が NULL 引数を無視するため DRF の計算から除外される。`node_resources` テーブルが空の場合は DRF ソートを無効化し、namespace 名順にフォールバックする。
+**公平性の保証（DRF）：** flavor ごとに独立して dominant share を計算し、`drf_weight` を乗じてから全 flavor で合算する。具体的には、`usage` CTE と `in_flight` CTE の消費量を FULL OUTER JOIN で (namespace, flavor) 単位に統合し、`flavor_caps` CTE の容量で正規化して `GREATEST` で dominant share を求め、`w`（drf_weight）を乗じて namespace ごとに `SUM` する。この合算値を namespace の weight（`namespace_weights` テーブル、デフォルト 1）で割ってソートする。flavor ごとの容量は `node_resources` テーブルの allocatable 合計と `flavor_quotas` テーブルの nominalQuota の小さい方を取る（[database.md](database.md) §6.2・§7.2 参照）。この方式により、小さい flavor のリソース逼迫が大きい flavor の容量に希釈されることなく、flavor 単位の資源使用状況が正確にスコアに反映される。`namespace_daily_usage` にレコードがない namespace は消費量 0 として扱われ（`COALESCE` + `NULLS FIRST`）、最優先で dispatch される。`node_resources` テーブルが空の場合は DRF ソートを無効化し、namespace 名順にフォールバックする。
+
+**容量が 0 のリソースの扱い：** GPU を持たない flavor や、nominalQuota を `0` にした flavor では、容量が 0 のリソースを DRF の計算から除外する。全 flavor のスコアを 1 つのクエリで計算するため、0 で割ると全 flavor の dispatch が止まる。`NULLIF` によりそのリソースの項が NULL となり、`GREATEST` は NULL の引数を無視する。CPU・メモリ・GPU の容量がすべて 0 の flavor は、dominant share 自体が NULL となって `SUM` で無視されるため、その flavor の消費量はスコアに影響しない。
+
+CPU またはメモリの nominalQuota を `0` にした flavor の QUEUED ジョブも、候補からは除外しない。dispatch しても Kueue に admit されず、滞留ガード（[watcher.md](watcher.md) §3 ステップ 10）による差し戻しを繰り返すが、他の flavor の dispatch は続き、nominalQuota を戻せばこれらのジョブも実行されるため、専用の判定は設けない。
 
 **in-flight CTE による予測消費量の反映：** DISPATCHING/DISPATCHED ジョブの現在の実行は `namespace_daily_usage` に未記録（Watcher が RUNNING 遷移時に記録するため）であるが、in_flight CTE により `time_limit_seconds × リソース量` の予測消費量が (namespace, flavor) 単位で DRF スコアに加算される。RUNNING に遷移したジョブは `namespace_daily_usage` に記録済みであり、かつ `status IN ('DISPATCHING', 'DISPATCHED')` の条件から除外されるため、二重計上は発生しない。PostgreSQL の MVCC（スナップショット分離）により、同一トランザクション内でのステータス遷移の一貫性が保証される。in_flight CTE は `jobs.cpu_millicores` / `jobs.memory_mib` カラム（Submit API が `parse_cpu_millicores()` / `parse_memory_mib()` で設定する数値カラム）を使用する（[database.md](database.md) §1 参照）。`drf_weight` は in_flight CTE 内では乗じず、`drf_scores` CTE 内で `GREATEST` 計算後に適用する。
 
