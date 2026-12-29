@@ -128,7 +128,7 @@ See [dispatcher.md](dispatcher.md) §2.6 for details on the per-node bin-packing
 
 These constraints are verified by `cjobctl config set` (see [cjobctl.md](cjobctl.md) §5.5). They are not verified at server startup, so note that a violation is not detected if the ConfigMap is changed directly with `kubectl` instead of going through `cjobctl`.
 
-The cluster-wide resource capacity used for DRF normalization is dynamically obtained via `SUM()` from the `node_resources` table ([database.md](database.md) §6). The former `CLUSTER_TOTAL_CPU_MILLICORES` / `CLUSTER_TOTAL_MEMORY_MIB` / `CLUSTER_TOTAL_GPUS` settings are deprecated. The CPU and memory in `node_resources` are the effective allocatable values with DaemonSet Pod requests subtracted (see [watcher.md](watcher.md) §1.1).
+The per-flavor capacity used for DRF normalization is the smaller of the allocatable total computed per flavor with `SUM()` from the `node_resources` table ([database.md](database.md) §6) and the nominalQuota from the `flavor_quotas` table ([database.md](database.md) §7). Both are obtained dynamically. The former `CLUSTER_TOTAL_CPU_MILLICORES` / `CLUSTER_TOTAL_MEMORY_MIB` / `CLUSTER_TOTAL_GPUS` settings are deprecated. The CPU and memory in `node_resources` are the effective allocatable values with DaemonSet Pod requests subtracted (see [watcher.md](watcher.md) §1.1).
 
 For details on per-day resource consumption, see [database.md](database.md) §5; for namespace weights, see [database.md](database.md) §4; for DRF scheduling details, see [dispatcher.md](dispatcher.md) §1.1 and §1.2.
 

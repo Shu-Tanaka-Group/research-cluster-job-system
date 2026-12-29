@@ -316,7 +316,7 @@ FROM node_resources
 WHERE flavor = :flavor;
 ```
 
-**Dispatcher (DRF normalization)**: Fetches the total allocatable per flavor, compares with the nominalQuota from the `flavor_quotas` table (§7), and sums `MIN(allocatable, nominalQuota)` across all flavors. This normalizes by the actually usable resource amount when nominalQuota is smaller than allocatable. If `flavor_quotas` is empty, uses the allocatable total as-is; flavors not in `flavor_quotas` are added with their allocatable as-is without quota constraints.
+**Dispatcher (DRF normalization)**: Fetches the total allocatable per flavor, compares it with the nominalQuota from the `flavor_quotas` table (§7), and uses `MIN(allocatable, nominalQuota)` as the capacity of that flavor. Capacities are not summed across flavors. This normalizes by the actually usable resource amount when nominalQuota is smaller than allocatable. A flavor not in `flavor_quotas` is treated as having no quota constraint, and its allocatable total is used as its capacity as-is (when `flavor_quotas` is empty, this applies to all flavors).
 
 ```sql
 -- Total allocatable per flavor
@@ -371,7 +371,7 @@ CREATE TABLE IF NOT EXISTS flavor_quotas (
 
 `cpu`, `memory`, and `gpu` store nominalQuota values as K8s resource quantity strings (e.g., `"256"`, `"1000Gi"`, `"4"`). They are stored as-is for direct display in the CLI, avoiding information loss from parse→restore (e.g., 1000Gi → 1024000 MiB → unrestorable).
 
-`drf_weight` is a weight coefficient applied to this flavor's resource consumption and capacity during DRF calculation. Default 1.0. Set larger values for precious resources like GPU (e.g., 2.0), and smaller values for low-spec flavors (e.g., 0.5). The Watcher sync only updates `cpu`, `memory`, `gpu`, and `updated_at`, so `drf_weight` is not affected. Set via `cjobctl cluster set-drf-weight`.
+`drf_weight` is a weight coefficient by which this flavor's dominant share is multiplied during DRF calculation (it is not applied to consumption or capacity; see §7.2). Default 1.0. Set larger values for precious resources like GPU (e.g., 2.0), and smaller values for low-spec flavors (e.g., 0.5). The Watcher sync only updates `cpu`, `memory`, `gpu`, and `updated_at`, so `drf_weight` is not affected. Set via `cjobctl cluster set-drf-weight`.
 
 ### 7.1 Sync Processing
 

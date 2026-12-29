@@ -126,7 +126,7 @@ per-node bin-packing プレチェックの詳細は [dispatcher.md](dispatcher.m
 
 これらの制約は `cjobctl config set` が検証する（[cjobctl.md](cjobctl.md) §5.5 参照）。サーバの起動時には検証しないため、ConfigMap を `cjobctl` を経由せず `kubectl` で直接変更した場合は検出されない点に注意する。
 
-DRF 正規化に使用するクラスタ全体のリソース容量は、`node_resources` テーブル（[database.md](database.md) §6）から `SUM()` で動的に取得する。従来の `CLUSTER_TOTAL_CPU_MILLICORES` / `CLUSTER_TOTAL_MEMORY_MIB` / `CLUSTER_TOTAL_GPUS` は廃止された。`node_resources` の CPU・memory は DaemonSet Pod の request 分を差し引いた effective allocatable である（[watcher.md](watcher.md) §1.1 参照）。
+DRF 正規化に使用する flavor ごとの容量は、`node_resources` テーブル（[database.md](database.md) §6）から flavor 別に `SUM()` した allocatable 合計と、`flavor_quotas` テーブル（[database.md](database.md) §7）の nominalQuota の小さい方とする。どちらも動的に取得する。従来の `CLUSTER_TOTAL_CPU_MILLICORES` / `CLUSTER_TOTAL_MEMORY_MIB` / `CLUSTER_TOTAL_GPUS` は廃止された。`node_resources` の CPU・memory は DaemonSet Pod の request 分を差し引いた effective allocatable である（[watcher.md](watcher.md) §1.1 参照）。
 
 日別リソース消費量の詳細は [database.md](database.md) §5、namespace の weight は [database.md](database.md) §4、DRF によるスケジューリングの詳細は [dispatcher.md](dispatcher.md) §1.1・§1.2 を参照。
 

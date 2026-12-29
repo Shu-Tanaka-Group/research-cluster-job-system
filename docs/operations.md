@@ -86,7 +86,7 @@ cjobctl cluster resources
 以下の3つのセクションが表示される。
 
 - **Node Resources**: ノードごとの allocatable（CPU / メモリ / GPU）と最終更新時刻
-- **Cluster Totals**: 全ノードの合計値。Dispatcher の DRF 正規化に使用される
+- **Cluster Totals**: 全ノードの合計値（参考値）。Dispatcher の DRF 正規化は flavor ごとの容量を使うため、この値は使わない
 - **Max Node Allocatable**: flavor ごとの最大ノード allocatable 値。Submit API のリソース超過リジェクトでは nominalQuota と合わせて `min(最大ノード allocatable, nominalQuota)` が有効上限となる
 
 ノードの追加・撤去は Watcher が `NODE_RESOURCE_SYNC_INTERVAL_SEC`（デフォルト 300 秒）間隔で自動反映する。手動更新は不要。

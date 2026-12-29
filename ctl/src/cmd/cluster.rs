@@ -82,7 +82,7 @@ pub async fn resources(client: &Client) -> Result<()> {
     let total_gpu: i64 = totals.get(2);
 
     println!();
-    println!("=== Cluster Totals (for DRF normalization) ===");
+    println!("=== Cluster Totals ===");
     println!("CPU:    {} cores ({}m)", total_cpu / 1000, total_cpu);
     println!("Memory: {:.1} GiB ({} MiB)", total_mem as f64 / 1024.0, total_mem);
     println!("GPU:    {}", total_gpu);

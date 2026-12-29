@@ -19,7 +19,7 @@ Dispatcher は PostgreSQL を定期的にスキャンし、以下の基準で di
 - `DISPATCH_ROUND_SIZE` の設定により、ラウンドロビンによる均等配分から DRF による消費量ベースの優先制御まで調整できる（§1.2 調整指針参照）
 - 1サイクルあたりの dispatch 数が固定されるため K8s API への負荷が予測可能になる
 
-**Fair sharing（DRF）：** namespace ごとの直近 `FAIR_SHARE_WINDOW_DAYS` 日分のリソース消費量（[database.md](database.md) §5 の `namespace_daily_usage` テーブル）を参照し、Dominant Resource Fairness（DRF）に基づいて dispatch 優先度を決定する。各リソース（CPU・メモリ・GPU）をクラスタ全体の容量で正規化し、最大値（dominant share）を namespace の weight（[database.md](database.md) §4）で割った値が小さい namespace を優先的に dispatch する。これにより、リソースを多く消費した namespace の優先度が下がり、消費の少ない namespace にリソースが行き渡る。weight が大きい namespace はより多くのリソースを消費するまで優先され続ける。日別の消費量をスライディングウィンドウで集計するため、一括リセットの断崖が生じない。
+**Fair sharing（DRF）：** namespace ごとの直近 `FAIR_SHARE_WINDOW_DAYS` 日分のリソース消費量（[database.md](database.md) §5 の `namespace_daily_usage` テーブル）を参照し、Dominant Resource Fairness（DRF）に基づいて dispatch 優先度を決定する。flavor ごとに各リソース（CPU・メモリ・GPU）をその flavor の容量で正規化して最大値（dominant share）を求め、全 flavor で合算した値を namespace の weight（[database.md](database.md) §4）で割った値が小さい namespace を優先的に dispatch する。これにより、リソースを多く消費した namespace の優先度が下がり、消費の少ない namespace にリソースが行き渡る。weight が大きい namespace はより多くのリソースを消費するまで優先され続ける。日別の消費量をスライディングウィンドウで集計するため、一括リセットの断崖が生じない。
 
 **Flavor DRF weight：** DRF スコアは flavor ごとに dominant share を計算し、`flavor_quotas` テーブルの `drf_weight`（[database.md](database.md) §7）を乗じてから全 flavor で合算する。これにより、flavor ごとのリソースの「価値」の違いを正確に反映する。GPU など貴重なリソースに大きい weight（例: 2.0）、低スペック flavor に小さい weight（例: 0.5）を設定することで、高価値 flavor の逼迫がスコアに適切に反映される。デフォルトは 1.0（全 flavor 均一）。`cjobctl cluster set-drf-weight` で設定する。
 

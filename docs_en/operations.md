@@ -88,7 +88,7 @@ cjobctl cluster resources
 The following 3 sections are displayed:
 
 - **Node Resources**: Per-node allocatable (CPU / Memory / GPU) and last update time
-- **Cluster Totals**: Total across all nodes. Used for Dispatcher's DRF normalization
+- **Cluster Totals**: Total across all nodes (reference value). The Dispatcher's DRF normalization uses per-flavor capacity, so it does not use this value
 - **Max Node Allocatable**: Maximum node allocatable value per flavor. For Submit API resource excess rejection, the effective upper limit is `min(max node allocatable, nominalQuota)` combined with nominalQuota
 
 Node additions and removals are automatically reflected by the Watcher at `NODE_RESOURCE_SYNC_INTERVAL_SEC` (default 300 seconds) intervals. No manual updates are needed.

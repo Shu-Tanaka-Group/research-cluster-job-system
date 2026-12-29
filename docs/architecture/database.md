@@ -314,7 +314,7 @@ FROM node_resources
 WHERE flavor = :flavor;
 ```
 
-**Dispatcher（DRF 正規化）**: flavor ごとの allocatable 合計を取得し、`flavor_quotas` テーブル（§7）の nominalQuota と比較して `MIN(allocatable, nominalQuota)` を全 flavor で合算する。これにより、nominalQuota が allocatable より小さい場合に、実際に使用可能なリソース量で正規化される。`flavor_quotas` が空の場合は allocatable 合計をそのまま使用し、`flavor_quotas` に存在しない flavor は quota 制約なしとして allocatable をそのまま加算する。
+**Dispatcher（DRF 正規化）**: flavor ごとの allocatable 合計を取得し、`flavor_quotas` テーブル（§7）の nominalQuota と比較して、`MIN(allocatable, nominalQuota)` をその flavor の容量とする。flavor をまたいだ合算はしない。これにより、nominalQuota が allocatable より小さい場合に、実際に使用可能なリソース量で正規化される。`flavor_quotas` に存在しない flavor は quota 制約なしとして、allocatable 合計をそのまま容量とする（`flavor_quotas` が空の場合は全 flavor が該当する）。
 
 ```sql
 -- flavor ごとの allocatable 合計
@@ -369,7 +369,7 @@ CREATE TABLE IF NOT EXISTS flavor_quotas (
 
 `cpu`・`memory`・`gpu` は nominalQuota の値を K8s リソース量文字列のまま保存する（例: `"256"`、`"1000Gi"`、`"4"`）。CLI でそのまま表示に使用するため、パース→復元による情報損失を避ける。
 
-`drf_weight` は DRF 計算時にこの flavor のリソース消費量・容量に乗じる重み係数である。デフォルト 1.0。GPU など貴重なリソースには大きい値（例: 2.0）、低スペック flavor には小さい値（例: 0.5）を設定する。Watcher の sync は `cpu`・`memory`・`gpu`・`updated_at` のみを更新するため、`drf_weight` は干渉されない。`cjobctl cluster set-drf-weight` で設定する。
+`drf_weight` は DRF 計算時にこの flavor の dominant share に乗じる重み係数である（消費量や容量には乗じない。§7.2 参照）。デフォルト 1.0。GPU など貴重なリソースには大きい値（例: 2.0）、低スペック flavor には小さい値（例: 0.5）を設定する。Watcher の sync は `cpu`・`memory`・`gpu`・`updated_at` のみを更新するため、`drf_weight` は干渉されない。`cjobctl cluster set-drf-weight` で設定する。
 
 ### 7.1 同期処理
 

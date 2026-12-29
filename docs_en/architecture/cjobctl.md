@@ -331,7 +331,7 @@ node-compute-01   cpu              64         256.0          0   2026-03-27 10:0
 node-compute-02   cpu              64         256.0          0   2026-03-27 10:05:00
 node-gpu-01       gpu-a100         32         128.0          4   2026-03-27 10:05:00
 
-=== Cluster Totals (for DRF normalization) ===
+=== Cluster Totals ===
 CPU:    160 cores (160000m)
 Memory: 640.0 GiB (655360 MiB)
 GPU:    4
@@ -347,7 +347,7 @@ cpu               64         256.0          0
 gpu-a100          32         128.0          4
 ```
 
-`Per-Flavor Totals` matches the values used by the validation of `cjobctl cluster set-quota`. CPU is summed after flooring each node's `cpu_millicores` to integer cores (considering bin-packing); memory/GPU are simply summed. In contrast, `Cluster Totals (for DRF normalization)` shows the cluster-wide effective allocatable totals (without flooring) used in the Dispatcher's DRF normalization. `DRF Weight` displays the value set by `cjobctl cluster set-drf-weight`.
+`Per-Flavor Totals` matches the values used by the validation of `cjobctl cluster set-quota`. CPU is summed after flooring each node's `cpu_millicores` to integer cores (considering bin-packing); memory/GPU are simply summed. In contrast, `Cluster Totals` shows the total effective allocatable of all nodes (without flooring) as a reference value. The Dispatcher's DRF normalization uses per-flavor capacity (see [dispatcher.md](dispatcher.md) §1.1), so it does not use this value. `DRF Weight` displays the value set by `cjobctl cluster set-drf-weight`.
 
 #### `cjobctl cluster flavor-usage`
 
@@ -408,7 +408,7 @@ The CPU allocatable total is calculated by flooring each node's `cpu_millicores`
 
 #### `cjobctl cluster set-drf-weight`
 
-Sets the DRF weight of the specified flavor. During DRF computation, both consumption and capacity are multiplied by this weight. Set a large value (e.g., 2.0) for valuable resources such as GPU, and a small value (e.g., 0.5) for low-spec flavors. The default is 1.0.
+Sets the DRF weight of the specified flavor. During DRF computation, the dominant share of each flavor is multiplied by this weight (it is not applied to consumption or capacity). Set a large value (e.g., 2.0) for valuable resources such as GPU, and a small value (e.g., 0.5) for low-spec flavors. The default is 1.0.
 
 ```bash
 cjobctl cluster set-drf-weight gpu-a100 2.0

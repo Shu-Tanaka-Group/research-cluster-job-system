@@ -172,7 +172,7 @@ Compute nodes in the cluster are classified by **ResourceFlavor** according to t
 - **Users specify using the `--flavor` option**: For example, `cjob add --flavor gpu-a100 --gpu 1 -- python train.py`. When omitted, `DEFAULT_FLAVOR` (default: `cpu`) is used
 - **Validation is performed per flavor**: The Submit API validates job resource requests against nodes within the specified flavor. Resources not available in the flavor (e.g., a GPU request for a CPU flavor) are rejected
 - **GPU resource names are defined per flavor**: GPU resource names for different vendors, such as `nvidia.com/gpu` (NVIDIA) and `amd.com/gpu` (AMD), are specified in the flavor definition's `gpu_resource_name`. The Dispatcher uses this value when generating K8s Job manifests
-- **DRF (Dominant Resource Fairness) is calculated cluster-wide**: Dispatch priority is not separated across flavors; per-namespace resource consumption is normalized against the total cluster capacity. This maintains fairness across flavors
+- **DRF (Dominant Resource Fairness) is calculated per flavor and summed**: Per-namespace resource consumption is normalized by the capacity of each flavor to obtain the dominant share, which is multiplied by `drf_weight` and summed across all flavors. Dispatch priority is not separated across flavors; it is determined by this single summed score. This maintains fairness across flavors without diluting pressure on a small flavor by the capacity of a large flavor (see [dispatcher.md](dispatcher.md) §1.1)
 
 #### Flavor Definition Configuration Example
 

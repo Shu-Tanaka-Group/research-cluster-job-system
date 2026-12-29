@@ -170,7 +170,7 @@ Job Pod のコマンドを tee でラップし、stdout / stderr を PVC 上に�
 - **ユーザーは `--flavor` オプションで指定する**: `cjob add --flavor gpu-a100 --gpu 1 -- python train.py` のように実行先 flavor を指定する。省略時は `DEFAULT_FLAVOR`（デフォルト: `cpu`）が使用される
 - **バリデーションは flavor 単位で行う**: Submit API はジョブのリソース要求を指定 flavor 内のノードに限定して検証する。flavor にないリソース（CPU flavor への GPU 要求など）は拒否する
 - **GPU リソース名は flavor ごとに定義する**: `nvidia.com/gpu`（NVIDIA）、`amd.com/gpu`（AMD）など、異なるベンダーの GPU リソース名を flavor 定義の `gpu_resource_name` で指定する。Dispatcher は K8s Job マニフェスト生成時にこの値を使用する
-- **DRF（Dominant Resource Fairness）はクラスタ全体で計算する**: flavor 間で dispatch 優先度を分離せず、namespace ごとのリソース消費をクラスタ全体の容量に対して正規化する。これにより flavor を跨いだ公平性が維持される
+- **DRF（Dominant Resource Fairness）は flavor ごとに計算して合算する**: namespace ごとのリソース消費を flavor ごとの容量で正規化して dominant share を求め、`drf_weight` を乗じて全 flavor で合算する。dispatch 優先度は flavor 間で分離せず、合算した 1 つのスコアで決める。これにより、小さい flavor の逼迫が大きい flavor の容量に希釈されることなく、flavor を跨いだ公平性が維持される（[dispatcher.md](dispatcher.md) §1.1 参照）
 
 #### flavor 定義の設定例
 
