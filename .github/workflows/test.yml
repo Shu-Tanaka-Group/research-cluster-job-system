@@ -1,0 +1,56 @@
+# Runs the tests in docs/testing.md section 1
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # setup-uv has no major version tags, so pin the commit of a release
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # Must match server/Dockerfile.* (checked by server/tests/test_deployment_config.py)
+          version: "0.13.0"
+          python-version: "3.12"
+
+      - name: Run unit and integration tests
+        run: >-
+          uv run --locked --directory server --extra integration --extra api
+          python -m pytest --require-docker
+
+  rust:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: cjob CLI
+            directory: cli
+          - name: cjobctl
+            directory: ctl
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test --locked
+        working-directory: ${{ matrix.directory }}

@@ -49,6 +49,33 @@ cargo test
 
 追加の依存インストールは不要。
 
+### CI での自動実行
+
+[`.github/workflows/test.yml`](../.github/workflows/test.yml) が、次の場合に上記のテストを GitHub Actions で実行する。手元でのテストの実行漏れと、複数の PR を組み合わせたときの失敗を検出するためのものであり、手元での実行の代わりにはしない。
+
+- PR を作成または更新したとき
+- `main` に push したとき（PR のマージと、[Git 運用規則](git_conventions.md) §4 の直接コミット）
+
+変更したファイルのパスによる絞り込みは行わない。`k8s/base/` のマニフェストを読むテストがあるなど、テストの対象は各コンポーネントのディレクトリに限らないためである。
+
+次の 3 つのジョブを `ubuntu-latest` で並列に実行する。
+
+| ジョブ | 実行するテスト |
+|---|---|
+| `Python` | ユニットテストと統合テスト（§2） |
+| `cjob CLI` | `cli/` のテスト |
+| `cjobctl` | `ctl/` のテスト |
+
+コマンドは手元での実行と同じだが、次の点が異なる。
+
+- `--locked` を付け、ロックファイルの更新漏れがあれば失敗させる
+- Python 3.12 を使う。コンポーネントのイメージ（`python:3.12-slim`）に合わせるためである
+- uv は、各 Dockerfile で固定しているものと同じバージョンを使う
+
+テストに失敗しても、PR のマージは制限されない（必須チェックには設定していない）。マージする前に結果を確認する。
+
+ローカルクラスタでの起動確認（§3）は CI では実行しない。
+
 ## 2. 統合テスト（PostgreSQL）
 
 ### 前提条件
@@ -294,7 +321,7 @@ scripts/verify-local-cluster.sh cjobctl db migrate
 | `tests/test_resource_quota_sync.py` | `watcher/resource_quota_sync.py::sync_resource_quotas` | 16 | ResourceQuota 同期。ユーザー namespace への挿入 / 値更新 / ユーザー namespace 除去時の行削除 / ResourceQuota なし時の行削除 / namespace 一覧 API エラー時のデータ保持 / ResourceQuota 一覧 API エラー時のデータ保持 / ユーザー namespace なしの全削除 / CPU・メモリパース / GPU リソース名取得 / field_selector 設定 / USER_NAMESPACE_LABEL 設定 / 非ユーザー namespace の除外 / ジョブなし namespace の追跡 / count/jobs.batch 同期（値あり・値なし NULL・再同期時更新） |
 | `tests/test_cli_endpoints.py` | `api/routes.py` CLI 配布エンドポイント | 17 | `/v1/cli/version`・`/v1/cli/versions`・`/v1/cli/download` の正常系 / 404 / 認証不要 / バージョンソート / バージョン指定ダウンロード / 無効ディレクトリ除外 / 不正バージョン文字列の拒否（パストラバーサル防止）の検証 |
 | `tests/test_config.py` | `config.py::FlavorDefinition` / `Settings.flavors` | 10 | flavor 定義スキーマ。必須のみ / GPU 付き / `image` 付き / `image` のデフォルト None / `image` の null 指定 / 未知フィールドの拒否（`extra="forbid"`）/ 必須フィールド欠落 / `RESOURCE_FLAVORS` の JSON パースと `get_flavor_definition` / 未知フィールド時の `flavors` アクセス失敗 / デフォルト値の妥当性 |
-| `tests/test_deployment_config.py` | `config.py` のキー一覧・`warn_missing_config_keys` / `k8s/base` のマニフェスト / 各コンポーネントの起動処理 / `scripts/verify-local-cluster.sh` の定数 | 31 | コンポーネントごとの検証（キー一覧と Deployment の `configMapKeyRef` の一致・env 名と ConfigMap キー名の一致・`optional` なしが `RESOURCE_FLAVORS` のみであること・`secretKeyRef` が必須であること・注入キーが base ConfigMap に存在すること）/ コード既定値と base ConfigMap の値の一致 / 未注入キーの警告（キー名と既定値の出力・対象外キーの非報告・全キー設定時は警告なし）/ マニフェストから組み立てた env による各コンポーネントの起動（base ConfigMap で警告なし・任意キーが全て欠けても既定値で起動し警告を出力）。Dispatcher / Watcher は K8s への接続処理（`load_incluster_config()`）に到達するまでを対象とする / Dispatcher・Watcher の livenessProbe（参照するファイルが `LIVENESS_PATH` と一致すること・サイクル間隔がしきい値の半分以下であること）/ Watcher の liveness 検知最大時間と Pod 再起動時間の合計が K8s Job の TTL より短いこと / 起動確認スクリプト（§3）の定数（Kueue のバージョンが設計書と一致すること・サイクル間隔が `MAX_LOOP_AGE` の半分以下であること） |
+| `tests/test_deployment_config.py` | `config.py` のキー一覧・`warn_missing_config_keys` / `k8s/base` のマニフェスト / 各コンポーネントの起動処理 / `scripts/verify-local-cluster.sh` の定数 / CI のワークフロー | 32 | コンポーネントごとの検証（キー一覧と Deployment の `configMapKeyRef` の一致・env 名と ConfigMap キー名の一致・`optional` なしが `RESOURCE_FLAVORS` のみであること・`secretKeyRef` が必須であること・注入キーが base ConfigMap に存在すること）/ コード既定値と base ConfigMap の値の一致 / 未注入キーの警告（キー名と既定値の出力・対象外キーの非報告・全キー設定時は警告なし）/ マニフェストから組み立てた env による各コンポーネントの起動（base ConfigMap で警告なし・任意キーが全て欠けても既定値で起動し警告を出力）。Dispatcher / Watcher は K8s への接続処理（`load_incluster_config()`）に到達するまでを対象とする / Dispatcher・Watcher の livenessProbe（参照するファイルが `LIVENESS_PATH` と一致すること・サイクル間隔がしきい値の半分以下であること）/ Watcher の liveness 検知最大時間と Pod 再起動時間の合計が K8s Job の TTL より短いこと / 起動確認スクリプト（§3）の定数（Kueue のバージョンが設計書と一致すること・サイクル間隔が `MAX_LOOP_AGE` の半分以下であること）/ CI の uv と Python のバージョンが各 Dockerfile と一致すること |
 | `tests/test_cluster_totals.py` | `dispatcher/scheduler.py::_fetch_flavor_caps` | 6 | DRF 正規化用 per-flavor 容量取得。空テーブル / 単一ノード / 複数ノード合計 / nominalQuota による容量キャップ（weight は容量に乗じず別フィールド）/ 複数 flavor の個別容量 / quota なし時のデフォルト weight |
 | `tests/test_integration_scheduler.py` | `dispatcher/scheduler.py` 6関数（統合テスト） | 33 | PostgreSQL コンテナを使用した統合テスト。`_cleanup_old_usage`（保持期間外削除・境界日付）/ `increment_retry`（retry_after 設定・retry_count 増分・非 DISPATCHING 無操作）/ `defer_to_queue`（DISPATCHING → QUEUED 遷移・retry_after 未来時刻・retry_count 保持・非 DISPATCHING 無操作・CANCELLED 保持・DEFERRED JobEvent 記録・更新なし時のイベント非発行）/ `fetch_stalled_jobs`（閾値超過検出・最近の dispatch 除外・非 DISPATCHED 除外・滞留ガードで差し戻されバックオフ待機中の QUEUED 検出・unschedulable_count が 0 の backoff 除外・バックオフ経過後の除外・retry_after なし QUEUED の除外）/ `estimate_shortest_remaining`（最短残り時間・RUNNING なし・namespace/flavor スコープ）/ `fetch_dispatchable_jobs`（フォールバック namespace 順・budget 超過・DRF 消費量優先・ラウンドロビン・weight 増幅・flavor budget・weight=0 除外・in-flight スコア反映・in-flight BIGINT オーバーフロー回避・retry_after 除外・古い usage 自動削除） |
 | `tests/test_integration_status_races.py` | `watcher/reconciler.py::reconcile_cycle` / `dispatcher/main.py::run` / `api/services.py` の cancel・hold・release・set・delete・reset・投入（統合テスト） | 72 | 読み込みと更新の間に別の接続が状態を変更した場合の競合。Watcher のステップ 4（RUNNING / SUCCEEDED への遷移・終了したタスクによる sweep の RUNNING への遷移・sweep の進捗・`node_name` の再取得）・8・9・10・11 のそれぞれで、`CANCELLED` / `DELETING` を上書きせず、イベント・使用量・カウンターを記録しないこと / 行が削除されてもサイクルを継続すること / 競合がなければ 1 ジョブごとに commit すること / 次サイクルで K8s Job を削除すること / キャンセルしたジョブの使用量の記録中に reset された場合に、K8s Job を残して次サイクルで 1 回だけ加算すること / 使用量を K8s Job の削除より前に commit すること / 後続の K8s API 呼び出し中に行ロックが残らないこと（更新の成立時・ロック待ち後の不成立時）/ Dispatcher のサイクル中に候補のジョブが削除された場合（CAS の前・CAS のコミット後）に、K8s Job を作らずエラーログも出さずにスキップし、残りの候補を dispatch すること / cancel・hold・release が先に行われた変更を上書きしないこと / cancel が `QUEUED` → `DISPATCHING` の変化後も成立すること / `hold --all` が先に dispatch されたジョブを保留済みと報告しないこと / set が、同時に行われた他の set の変更を失わず、イベントにも反映すること・他の set の変更を含む組み合わせを検証すること・先に dispatch されたジョブを変更せず `skipped` とすること・同時に削除されたジョブを `not_found` とし、一括変更の他のジョブの変更を維持すること・変更できない状態のジョブをロックしないこと・一括変更で 1 件でもバリデーションエラーになれば全ジョブの変更を取り消すこと / 投入（ジョブ・sweep）と reset が直列化され、後の側が 409 になること・採番の行がない namespace でも直列化されること・他の namespace を待たせないこと / 別の Watcher がリセットクリーンアップを終えた後に投入されたジョブを、古い情報を持つ Watcher が削除せず、採番も戻さないこと / 投入がクリーンアップの完了を待つこと / delete が、同時に reset されたジョブを削除しないこと・削除を試みた後に完了したジョブを `running` と報告すること・`--all` で PostgreSQL のパラメータ数の上限を超える件数を削除できること |
@@ -311,7 +338,7 @@ scripts/verify-local-cluster.sh cjobctl db migrate
 | `src/cmd/jobs.rs` | `parse_sort_field` / `format_time_limit` / `CANCELLABLE_STATUSES` | 15 | ソートフィールドの解析（有効な値・大文字と小文字の区別なし・不明な値・コマンドで使えない値）/ `time_limit` の表示（RUNNING の残り時間・上限の超過・`started_at` なし・RUNNING 以外）/ キャンセルできる状態が Submit API の定義と一致すること |
 | `src/cmd/config/set.rs` | `validate_resource_flavors` / `validate_against_configmap` / `CONFIG_KEYS` | 44 | `RESOURCE_FLAVORS` の構造バリデーション。正常系（名前順の返却・`gpu_resource_name` 省略/null・`image` 指定/省略/null・ConfigMap の複数行値）/ 不正 JSON / 非配列 / 空配列 / 非オブジェクト要素 / 必須フィールド欠落・空文字・非文字列 / `gpu_resource_name` 空文字 / `image` 空文字・非文字列 / 未知フィールド / `name` 重複 / `label_selector` 形式（`=` なし・`=` 2 個・片辺が空）/ 全違反のまとめ報告。`DEFAULT_FLAVOR` との整合（`RESOURCE_FLAVORS` 設定時の一致・不一致・未設定時の警告・前後空白の無視、`DEFAULT_FLAVOR` 設定時の一致・不一致・`RESOURCE_FLAVORS` 未設定/破損時の警告スキップ）/ `USAGE_RETENTION_DAYS` と `FAIR_SHARE_WINDOW_DAYS` が 1 以上であることの検証（相手キーの状態によらない拒否・下限値 1 の許可・両キーとも 0 以下の状態からの修復）/ `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` の検証（両キーそれぞれの設定時の許可（等号含む）・拒否、相手キー未設定時のコード既定値との比較・パース不能時の警告スキップ・前後空白の無視・保持日数が 0 以下のときに値の範囲を案内しないこと、cjobctl 側の既定値と base ConfigMap の一致）/ 対象外キーの素通り / `CONFIG_KEYS` と `k8s/base` の整合（base ConfigMap の全キーが登録済みであること・再起動対象の Deployment が実際にそのキーを注入していること） |
 
-**合計: Python 742 + Python 統合 105 + Rust (cli) 72 + Rust (cjobctl) 79 = 998 テスト**
+**合計: Python 743 + Python 統合 105 + Rust (cli) 72 + Rust (cjobctl) 79 = 999 テスト**
 
 ### 未テスト
 

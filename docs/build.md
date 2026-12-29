@@ -63,7 +63,7 @@ uv lock --directory server --upgrade
 uv lock --directory server --upgrade-package <パッケージ名>
 ```
 
-インストールに使う uv のバージョンは各 Dockerfile で固定する。
+インストールに使う uv のバージョンは各 Dockerfile で固定する。変更するときは、CI（`.github/workflows/test.yml`）のバージョンも同じ値に揃える。
 
 ## レジストリへの push
 
