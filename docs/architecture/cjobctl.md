@@ -329,7 +329,7 @@ node-compute-01   cpu              64         256.0          0   2026-03-27 10:0
 node-compute-02   cpu              64         256.0          0   2026-03-27 10:05:00
 node-gpu-01       gpu-a100         32         128.0          4   2026-03-27 10:05:00
 
-=== Cluster Totals (for DRF normalization) ===
+=== Cluster Totals ===
 CPU:    160 cores (160000m)
 Memory: 640.0 GiB (655360 MiB)
 GPU:    4
@@ -345,7 +345,7 @@ cpu               64         256.0          0
 gpu-a100          32         128.0          4
 ```
 
-`Per-Flavor Totals` は `cjobctl cluster set-quota` のバリデーションが使用する値と一致する。CPU は各ノードの `cpu_millicores` を整数コアに切り下げてから合算（bin-packing 考慮）し、memory/GPU は単純合算。一方 `Cluster Totals (for DRF normalization)` は Dispatcher の DRF 正規化に使う cluster-wide の effective allocatable 合計（切り下げなし）を示す。`DRF Weight` は `cjobctl cluster set-drf-weight` で設定した値を表示する。
+`Per-Flavor Totals` は `cjobctl cluster set-quota` のバリデーションが使用する値と一致する。CPU は各ノードの `cpu_millicores` を整数コアに切り下げてから合算（bin-packing 考慮）し、memory/GPU は単純合算。一方 `Cluster Totals` は全ノードの effective allocatable の合計（切り下げなし）を示す参考値である。Dispatcher の DRF 正規化は flavor ごとの容量を使うため（[dispatcher.md](dispatcher.md) §1.1 参照）、この値は使わない。`DRF Weight` は `cjobctl cluster set-drf-weight` で設定した値を表示する。
 
 #### `cjobctl cluster flavor-usage`
 
@@ -406,7 +406,7 @@ CPU の allocatable 合計は、ノードごとの `cpu_millicores` を整数コ
 
 #### `cjobctl cluster set-drf-weight`
 
-指定 flavor の DRF weight を設定する。DRF 計算時に消費量と容量の両方にこの weight が乗じられる。GPU など貴重なリソースに大きい値（例: 2.0）、低スペック flavor に小さい値（例: 0.5）を設定する。デフォルトは 1.0。
+指定 flavor の DRF weight を設定する。DRF 計算時に、flavor ごとの dominant share にこの weight が乗じられる（消費量や容量には乗じない）。GPU など貴重なリソースに大きい値（例: 2.0）、低スペック flavor に小さい値（例: 0.5）を設定する。デフォルトは 1.0。
 
 ```bash
 cjobctl cluster set-drf-weight gpu-a100 2.0
@@ -820,7 +820,9 @@ CJob システムを安全に停止する。メンテナンスや K8s クラス�
 
 namespace の `cjob.io/user-namespace` ラベルは変更しない。再起動前後でユーザーのアクセス権限は保持される。
 
-QUEUED に戻されたジョブは、システム起動後に Dispatcher が自動的に再 dispatch する。DISPATCHING のリセットは Dispatcher の起動時初期化（[dispatcher.md](dispatcher.md) §2.6）と同等の処理である。
+QUEUED のジョブ（停止時に戻されたものを含む）は、システム起動後に Dispatcher が自動的に再 dispatch する。ただし、滞留ガードの差し戻しなどで `retry_after` が未来の時刻になっているジョブは、その時刻まで待つ（[dispatcher.md](dispatcher.md) §1.3 参照）。
+
+DISPATCHING のリセットは Dispatcher の起動時初期化（[dispatcher.md](dispatcher.md) §2.7）と似た処理だが、`retry_count` も 0 に戻す点が異なる。起動時初期化は `retry_after` だけをリセットする。
 
 ```bash
 $ cjobctl system stop

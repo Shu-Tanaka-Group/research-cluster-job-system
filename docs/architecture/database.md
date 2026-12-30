@@ -28,7 +28,7 @@ CREATE TABLE jobs (
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     dispatched_at TIMESTAMPTZ,
     started_at    TIMESTAMPTZ,             -- Watcher がジョブを RUNNING に更新した時刻。RUNNING を観測する前にキャンセルされた実行済みのジョブでは、使用量を加算した時刻
-    finished_at   TIMESTAMPTZ,
+    finished_at   TIMESTAMPTZ,             -- SUCCEEDED / FAILED へのすべての遷移で設定する。CANCELLED への遷移では設定しない
     last_error    TEXT,
     completions       INTEGER,       -- sweep のタスク総数。NULL = 通常ジョブ
     parallelism       INTEGER,       -- sweep の同時実行数
@@ -136,7 +136,7 @@ CREATE TABLE job_events (
 | `RUNNING`    | Watcher が Pod の実行中（sweep では実行済みタスクの終了も含む）を検知し DB status を `RUNNING` に更新した | Watcher | `{}` |
 | `SUCCEEDED`  | Watcher が K8s Job の complete を検知 | Watcher | `{}` |
 | `FAILED`     | Watcher / Dispatcher がジョブを FAILED に遷移させた（permanent error、retry 上限到達、K8s Job 消失、制限時間超過、イメージ pull 失敗など） | Dispatcher / Watcher | `{"error": "..."}`（Dispatcher の mark_failed 経由時） |
-| `CANCELLED`  | API がキャンセル要求を受理した時、または Watcher が CANCELLED ジョブを最終確定した時 | API / Watcher | `{}` |
+| `CANCELLED`  | API がキャンセル要求を受理した時 | API | `{}` |
 | `HELD`       | API が hold 操作を受理した時 | API | `{}` |
 | `RELEASED`   | API が release 操作を受理した時 | API | `{}` |
 | `SET`        | API が set 操作でパラメータを変更した時 | API | 変更内容（例: `{"cpu": {"old": "1", "new": "2"}}`）。flavor 変更に伴い image が再解決された場合は `image` も含む（[api.md](api.md) §11.1 参照） |
@@ -314,7 +314,7 @@ FROM node_resources
 WHERE flavor = :flavor;
 ```
 
-**Dispatcher（DRF 正規化）**: flavor ごとの allocatable 合計を取得し、`flavor_quotas` テーブル（§7）の nominalQuota と比較して `MIN(allocatable, nominalQuota)` を全 flavor で合算する。これにより、nominalQuota が allocatable より小さい場合に、実際に使用可能なリソース量で正規化される。`flavor_quotas` が空の場合は allocatable 合計をそのまま使用し、`flavor_quotas` に存在しない flavor は quota 制約なしとして allocatable をそのまま加算する。
+**Dispatcher（DRF 正規化）**: flavor ごとの allocatable 合計を取得し、`flavor_quotas` テーブル（§7）の nominalQuota と比較して、`MIN(allocatable, nominalQuota)` をその flavor の容量とする。flavor をまたいだ合算はしない。これにより、nominalQuota が allocatable より小さい場合に、実際に使用可能なリソース量で正規化される。`flavor_quotas` に存在しない flavor は quota 制約なしとして、allocatable 合計をそのまま容量とする（`flavor_quotas` が空の場合は全 flavor が該当する）。
 
 ```sql
 -- flavor ごとの allocatable 合計
@@ -369,7 +369,7 @@ CREATE TABLE IF NOT EXISTS flavor_quotas (
 
 `cpu`・`memory`・`gpu` は nominalQuota の値を K8s リソース量文字列のまま保存する（例: `"256"`、`"1000Gi"`、`"4"`）。CLI でそのまま表示に使用するため、パース→復元による情報損失を避ける。
 
-`drf_weight` は DRF 計算時にこの flavor のリソース消費量・容量に乗じる重み係数である。デフォルト 1.0。GPU など貴重なリソースには大きい値（例: 2.0）、低スペック flavor には小さい値（例: 0.5）を設定する。Watcher の sync は `cpu`・`memory`・`gpu`・`updated_at` のみを更新するため、`drf_weight` は干渉されない。`cjobctl cluster set-drf-weight` で設定する。
+`drf_weight` は DRF 計算時にこの flavor の dominant share に乗じる重み係数である（消費量や容量には乗じない。§7.2 参照）。デフォルト 1.0。GPU など貴重なリソースには大きい値（例: 2.0）、低スペック flavor には小さい値（例: 0.5）を設定する。Watcher の sync は `cpu`・`memory`・`gpu`・`updated_at` のみを更新するため、`drf_weight` は干渉されない。`cjobctl cluster set-drf-weight` で設定する。
 
 ### 7.1 同期処理
 
@@ -427,7 +427,7 @@ UPDATE flavor_quotas SET drf_weight = :weight WHERE flavor = :flavor;
 
 ## 8. `namespace_resource_quotas` テーブル
 
-各 user namespace の ResourceQuota 使用状況を記録する。Watcher が K8s API から ResourceQuota を定期取得（`node_resources` と同じサイクル）し、UPSERT で更新する。Dispatcher が dispatch 前に残リソースを確認し、不足時はジョブを QUEUED に留めるために使用する。
+各 user namespace の ResourceQuota 使用状況を記録する。Watcher が K8s API から ResourceQuota を定期取得し、UPSERT で更新する。取得間隔は `RESOURCE_QUOTA_SYNC_INTERVAL_SEC`（デフォルト 10 秒）で、`node_resources` の同期とは独立している。Dispatcher が dispatch 前に残リソースを確認し、不足時はジョブを QUEUED に留めるために使用する。
 
 ```sql
 CREATE TABLE namespace_resource_quotas (
@@ -450,7 +450,7 @@ CREATE TABLE namespace_resource_quotas (
 
 ### 8.1 同期処理
 
-Watcher が K8s API から `USER_NAMESPACE_LABEL` ラベルを持つ全ユーザー namespace を取得し、各 namespace の ResourceQuota を K8s API から読み取って UPSERT する。ジョブの有無に関わらず全ユーザー namespace を追跡対象とする（JupyterHub 等の User Pod によるリソース消費をジョブ投入前から把握するため）。ユーザー namespace でなくなった namespace の行は DELETE する。
+Watcher が K8s API から `USER_NAMESPACE_LABEL` ラベルを持つ全ユーザー namespace を取得する。ResourceQuota は、全 namespace 分を 1 回の list で取得し、ユーザー namespace のものだけを UPSERT する。ジョブの有無に関わらず全ユーザー namespace を追跡対象とする（JupyterHub 等の User Pod によるリソース消費をジョブ投入前から把握するため）。ユーザー namespace でなくなった namespace の行は DELETE する。
 
 ```sql
 -- UPSERT（namespace ごと）
@@ -469,7 +469,7 @@ ON CONFLICT (namespace) DO UPDATE SET
 DELETE FROM namespace_resource_quotas WHERE namespace NOT IN (:active_namespaces);
 ```
 
-ResourceQuota が存在しない namespace（K8s API が 404 を返す場合）は行を DELETE する。これにより Dispatcher はその namespace に制限なしとして扱う。K8s API の一時的なエラー（500 等）の場合は既存データを保持し、次回サイクルで再試行する。数値に変換できない値や `INTEGER` に収まらない値がある namespace も、その行だけを更新せずに残す（[watcher.md](watcher.md) §1.3 参照）。
+ResourceQuota が存在しないユーザー namespace（list の結果に含まれない場合）は行を DELETE する。これにより Dispatcher はその namespace を制限なしとして扱う。K8s API のエラーで namespace または ResourceQuota の一覧を取得できない場合は、全 namespace の既存データを保持し、次回の同期で再試行する。数値に変換できない値や `INTEGER` に収まらない値がある namespace も、その行だけを更新せずに残す（[watcher.md](watcher.md) §1.3 参照）。
 
 GPU の値は `RESOURCE_FLAVORS` 設定（[resources.md](resources.md) 参照）の各 flavor 定義の `gpu_resource_name` を使用して ResourceQuota から `requests.{gpu_resource_name}` を取得する。複数の GPU リソース名が設定されている場合は、最初に見つかった非ゼロの値を使用する。
 
@@ -541,7 +541,7 @@ QUEUED
        │         └─ CANCELLED（ユーザーがキャンセル → Watcher が K8s Job を削除）
        ├─ QUEUED（再試行時：Dispatcher 再起動・K8s 一時障害・ResourceQuota race 後の retry_after 差し戻し）
        └─ FAILED（バリデーションエラー・最大 retry 超過）
-CANCELLED（QUEUED / DISPATCHING / DISPATCHED / RUNNING の任意タイミングでユーザーがキャンセル）
+CANCELLED（QUEUED / HELD / DISPATCHING / DISPATCHED / RUNNING の任意タイミングでユーザーがキャンセル）
 CANCELLED / SUCCEEDED / FAILED
   └─ DELETING（POST /v1/reset 受付後、これら3状態から一括で遷移する・Watcher による K8s Job 削除と DB クリーンアップ待ち）
        └─ （削除完了後、Watcher が DB レコードを削除・カウンターをリセット）

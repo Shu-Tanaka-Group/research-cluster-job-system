@@ -40,6 +40,7 @@
 - DRF（Dominant Resource Fairness）による namespace 間の公平なスケジューリング（消費量ベースの優先制御 + ラウンドロビン）
 - 隙間充填（gap filling）による大型ジョブ待機中の小型ジョブ dispatch
 - ResourceQuota プレチェックによる dispatch 前のクォータ確認
+- per-node bin-packing プレチェックによる、どのノードにも配置できないジョブの dispatch 抑制（[dispatcher.md](dispatcher.md) §2.6 参照）
 - Kubernetes Job 生成（flavor の `label_selector` に基づく `nodeSelector` 設定を含む）
 - Job 作成成功・失敗時の DB 状態更新
 - K8s 一時障害時の遅延再試行（`retry_after` タイムスタンプで管理）
@@ -59,10 +60,13 @@
 
 - Job / Pod 状態監視
 - DB 状態更新
+- 実行開始（RUNNING への遷移）の検知
 - 完了 / 失敗判定
+- 制限時間（`time_limit_seconds`）の強制
+- DISPATCHED のまま滞留したジョブの QUEUED への差し戻し（滞留ガード）
+- イメージを取得できないジョブの検知
 - orphan Job 検出
 - cancel 反映
-- retry 可能なジョブの管理
 
 ## 2. 使用パッケージ / 技術
 
@@ -170,7 +174,7 @@ Job Pod のコマンドを tee でラップし、stdout / stderr を PVC 上に�
 - **ユーザーは `--flavor` オプションで指定する**: `cjob add --flavor gpu-a100 --gpu 1 -- python train.py` のように実行先 flavor を指定する。省略時は `DEFAULT_FLAVOR`（デフォルト: `cpu`）が使用される
 - **バリデーションは flavor 単位で行う**: Submit API はジョブのリソース要求を指定 flavor 内のノードに限定して検証する。flavor にないリソース（CPU flavor への GPU 要求など）は拒否する
 - **GPU リソース名は flavor ごとに定義する**: `nvidia.com/gpu`（NVIDIA）、`amd.com/gpu`（AMD）など、異なるベンダーの GPU リソース名を flavor 定義の `gpu_resource_name` で指定する。Dispatcher は K8s Job マニフェスト生成時にこの値を使用する
-- **DRF（Dominant Resource Fairness）はクラスタ全体で計算する**: flavor 間で dispatch 優先度を分離せず、namespace ごとのリソース消費をクラスタ全体の容量に対して正規化する。これにより flavor を跨いだ公平性が維持される
+- **DRF（Dominant Resource Fairness）は flavor ごとに計算して合算する**: namespace ごとのリソース消費を flavor ごとの容量で正規化して dominant share を求め、`drf_weight` を乗じて全 flavor で合算する。dispatch 優先度は flavor 間で分離せず、合算した 1 つのスコアで決める。これにより、小さい flavor の逼迫が大きい flavor の容量に希釈されることなく、flavor を跨いだ公平性が維持される（[dispatcher.md](dispatcher.md) §1.1 参照）
 
 #### flavor 定義の設定例
 
@@ -250,7 +254,7 @@ CLI からのリクエストを受け付け、ジョブを PostgreSQL に QUEUED
 PostgreSQL を定期スキャンして QUEUED ジョブを選択し、Kubernetes Job を作成する。dispatch budget と公平スケジューリング（per-namespace Round-robin）を制御する。Replica 1 固定（複数にすると二重 dispatch が発生するため）。
 
 **Watcher / Reconciler**
-Kubernetes API を定期監視し、Job / Pod の実行状態を PostgreSQL に反映する。SUCCEEDED / FAILED への遷移検知・CANCELLED ジョブの K8s Job 削除・reset 時の DELETING クリーンアップを担う。Dispatcher と同じく Replica 1 固定。
+Kubernetes API を定期監視し、Job / Pod の実行状態を PostgreSQL に反映する。RUNNING / SUCCEEDED / FAILED への遷移検知・制限時間の強制・DISPATCHED のまま滞留したジョブの差し戻し（滞留ガード）・イメージ pull 失敗の検知・CANCELLED ジョブの K8s Job 削除・reset 時の DELETING クリーンアップを担う。Dispatcher と同じく Replica 1 固定。
 
 **Kubernetes Job / Job Pod**
 Dispatcher が作成する実行単位。Job Pod はユーザーの投入時の環境（image・cwd・env・command）を再現して実行し、stdout / stderr を PVC 上のログディレクトリに書き出す。User Pod と同一 image を使用する。

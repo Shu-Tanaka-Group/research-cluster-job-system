@@ -21,7 +21,7 @@ This approach ensures:
 - The `DISPATCH_ROUND_SIZE` setting allows tuning from uniform round-robin distribution to consumption-based priority control via DRF (see §1.2 Tuning Guidelines)
 - The number of dispatches per cycle is fixed, making K8s API load predictable
 
-**Fair sharing (DRF):** The Dispatcher refers to each namespace's resource consumption over the past `FAIR_SHARE_WINDOW_DAYS` days (the `namespace_daily_usage` table in [database.md](database.md) §5) and determines dispatch priority based on Dominant Resource Fairness (DRF). Each resource (CPU, memory, GPU) is normalized by the total cluster capacity, and namespaces with a smaller maximum value (dominant share) divided by the namespace weight ([database.md](database.md) §4) are dispatched first. This causes namespaces that have consumed more resources to receive lower priority, allowing namespaces with less consumption to receive resources. Namespaces with larger weights remain prioritized until they consume proportionally more resources. Because daily consumption is aggregated using a sliding window, there are no sharp resets.
+**Fair sharing (DRF):** The Dispatcher refers to each namespace's resource consumption over the past `FAIR_SHARE_WINDOW_DAYS` days (the `namespace_daily_usage` table in [database.md](database.md) §5) and determines dispatch priority based on Dominant Resource Fairness (DRF). For each flavor, each resource (CPU, memory, GPU) is normalized by the capacity of that flavor and the maximum value (dominant share) is taken. Namespaces for which the sum of these values across all flavors, divided by the namespace weight ([database.md](database.md) §4), is smaller are dispatched first. This causes namespaces that have consumed more resources to receive lower priority, allowing namespaces with less consumption to receive resources. Namespaces with larger weights remain prioritized until they consume proportionally more resources. Because daily consumption is aggregated using a sliding window, there are no sharp resets.
 
 **Flavor DRF weight:** The DRF score computes the dominant share per flavor and multiplies it by the `drf_weight` from the `flavor_quotas` table ([database.md](database.md) §7), then sums across all flavors. This accurately reflects differences in the "value" of resources per flavor. By assigning a large weight (e.g., 2.0) to scarce resources like GPUs and a small weight (e.g., 0.5) to low-spec flavors, resource scarcity in high-value flavors is appropriately reflected in the score. The default is 1.0 (uniform across all flavors). Set with `cjobctl cluster set-drf-weight`.
 
@@ -224,7 +224,7 @@ Handling differs per failure scenario.
 
 | Scenario | Action | Retry Interval | Limit |
 |---|---|---|---|
-| Temporary K8s API failure | Set `retry_after` and revert to `QUEUED` | After `DISPATCH_RETRY_INTERVAL_SEC` seconds | `DISPATCH_MAX_RETRIES` times |
+| Temporary K8s API failure | Set `retry_after` and revert to `QUEUED` | After `DISPATCH_RETRY_INTERVAL_SEC` seconds | `DISPATCH_MAX_RETRIES` attempts, including the first one |
 | ResourceQuota race (`DEFERRED`, see §2.5) | Set `retry_after` and requeue to `QUEUED` (`retry_count` is not incremented) | After `RESOURCE_QUOTA_SYNC_INTERVAL_SEC × 2` seconds | None (until ResourceQuota capacity recovers) |
 | Insufficient dispatch budget | Re-evaluated in the next scan (naturally retried) | Every `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` seconds | None (until budget recovers) |
 | Validation error | Immediately FAILED | None | None |
@@ -385,7 +385,7 @@ If the threshold is too short, jobs currently being processed normally by Kueue 
 
 **Scope of stalling:** The impact of stalled jobs is limited to the same `(namespace, flavor)` unit. If a GPU flavor job stalls, dispatching of CPU flavor jobs in the same namespace is not restricted. Because resource pools are independent per flavor, resource shortage in one flavor does not affect dispatch in other flavors.
 
-**Prerequisite:** This detection assumes stalling due to node resource shortage at the Kueue ClusterQueue level. DISPATCHED stalling due to insufficient namespace ResourceQuota is prevented by the ResourceQuota pre-check in §2.5. The operation assumes ResourceQuota is configured more loosely than dispatch_budget and ClusterQueue nominalQuota, so these limits normally take effect before ResourceQuota (see [resources.md](../architecture/resources.md) §1).
+**Prerequisite:** This detection assumes stalling due to node resource shortage at the Kueue ClusterQueue level. DISPATCHED stalling due to insufficient namespace ResourceQuota is prevented by the ResourceQuota pre-check in §2.5. The operation assumes that the CPU, memory, and GPU of ResourceQuota are configured more loosely than the ClusterQueue nominalQuota, so nominalQuota normally takes effect first (see [resources.md](resources.md) §1). In contrast, `count/jobs.batch` can be stricter than the sum of the per-flavor dispatch_budget (`DISPATCH_BUDGET_PER_NAMESPACE × number of flavors`) (see [resources.md](resources.md) §2). The pre-check in §2.5 holds back the excess.
 
 #### 2.4.3 Estimating Available Resources
 
@@ -634,7 +634,7 @@ For each candidate job, attempt bin-packing against the node remaining capacitie
 - **Even distribution for sweep RUNNING jobs**: Because the `node_name` recorded by the Watcher is a cumulative record, the currently running pod count cannot be accurately mapped per node. Even distribution is an approximation, but cluster-wide total consumption is accurate, and it provides a reasonable per-node estimate in typical cases. State updates in the next cycle naturally correct it
 - **Requiring all pods to fit for new sweep admission**: If admission is granted with only 1 task, Pending pods of a new sweep can conflict with the pod rotation of existing sweeps, preventing the next task of an already-running sweep from being placed. Requiring all pods to fit guarantees that already-running sweeps are not disturbed. As a tradeoff, large sweeps may experience delayed startup, but gap filling (§2.4) acts as a last resort after `GAP_FILLING_STALL_THRESHOLD_SEC` elapses
 - **Relationship with existing gap filling (§2.4)**: Gap filling activates only when stalled jobs exist in the same `(namespace, flavor)` and judges based on per-flavor total available resources. This pre-check operates in every dispatch cycle and judges based on per-node remaining capacity. The two operate independently, and the introduction of this pre-check is expected to reduce stall events that proceed to gap filling
-- **K8s API is not queried**: per-node remaining capacity is computed solely from the DB's `node_resources` table. This prevents K8s API failures from propagating to the Dispatcher. Synchronization delay of `node_resources` (`NODE_RESOURCE_SYNC_INTERVAL_SEC`, default 300 seconds) manifests as a detection delay for node additions/removals, but in-flight job best-fit provisional placement and RUNNING job subtraction are performed on real-time DB state, so per-node remaining capacity changes from job inflow are reflected immediately
+- **K8s API is not queried**: per-node remaining capacity is computed solely from the DB's `node_resources` table. This prevents K8s API failures from propagating to the Dispatcher. Synchronization delay of `node_resources` (`NODE_RESOURCE_SYNC_INTERVAL_SEC`, default 300 seconds) manifests as a detection delay for node additions/removals, but in-flight job least-loaded provisional placement and RUNNING job subtraction are performed on real-time DB state, so per-node remaining capacity changes from job inflow are reflected immediately
 
 #### 2.6.4 Configuration Values
 
@@ -765,11 +765,11 @@ For normal jobs, `backoffLimit: 0` is explicitly set so that failures result in 
 
 ### 3.3 Command Wrapper
 
-The sweep job command wrapper uses `CJOB_INDEX` export and indexed log directories.
+The sweep job command wrapper uses `CJOB_INDEX` export and indexed log directories. `{log_dir}` is the value of `jobs.log_dir`, which the Submit API sets to `<LOG_BASE_DIR>/<job_id>` at submission.
 
 ```bash
 export CJOB_INDEX=$JOB_COMPLETION_INDEX
-LOG_DIR=/home/jovyan/.cjob/logs/{job_id}/$CJOB_INDEX
+LOG_DIR={log_dir}/$CJOB_INDEX
 mkdir -p "$LOG_DIR"
 exec > >(tee "$LOG_DIR/stdout.log") 2> >(tee "$LOG_DIR/stderr.log" >&2)
 {user_command}

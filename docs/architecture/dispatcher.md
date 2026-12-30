@@ -19,7 +19,7 @@ Dispatcher は PostgreSQL を定期的にスキャンし、以下の基準で di
 - `DISPATCH_ROUND_SIZE` の設定により、ラウンドロビンによる均等配分から DRF による消費量ベースの優先制御まで調整できる（§1.2 調整指針参照）
 - 1サイクルあたりの dispatch 数が固定されるため K8s API への負荷が予測可能になる
 
-**Fair sharing（DRF）：** namespace ごとの直近 `FAIR_SHARE_WINDOW_DAYS` 日分のリソース消費量（[database.md](database.md) §5 の `namespace_daily_usage` テーブル）を参照し、Dominant Resource Fairness（DRF）に基づいて dispatch 優先度を決定する。各リソース（CPU・メモリ・GPU）をクラスタ全体の容量で正規化し、最大値（dominant share）を namespace の weight（[database.md](database.md) §4）で割った値が小さい namespace を優先的に dispatch する。これにより、リソースを多く消費した namespace の優先度が下がり、消費の少ない namespace にリソースが行き渡る。weight が大きい namespace はより多くのリソースを消費するまで優先され続ける。日別の消費量をスライディングウィンドウで集計するため、一括リセットの断崖が生じない。
+**Fair sharing（DRF）：** namespace ごとの直近 `FAIR_SHARE_WINDOW_DAYS` 日分のリソース消費量（[database.md](database.md) §5 の `namespace_daily_usage` テーブル）を参照し、Dominant Resource Fairness（DRF）に基づいて dispatch 優先度を決定する。flavor ごとに各リソース（CPU・メモリ・GPU）をその flavor の容量で正規化して最大値（dominant share）を求め、全 flavor で合算した値を namespace の weight（[database.md](database.md) §4）で割った値が小さい namespace を優先的に dispatch する。これにより、リソースを多く消費した namespace の優先度が下がり、消費の少ない namespace にリソースが行き渡る。weight が大きい namespace はより多くのリソースを消費するまで優先され続ける。日別の消費量をスライディングウィンドウで集計するため、一括リセットの断崖が生じない。
 
 **Flavor DRF weight：** DRF スコアは flavor ごとに dominant share を計算し、`flavor_quotas` テーブルの `drf_weight`（[database.md](database.md) §7）を乗じてから全 flavor で合算する。これにより、flavor ごとのリソースの「価値」の違いを正確に反映する。GPU など貴重なリソースに大きい weight（例: 2.0）、低スペック flavor に小さい weight（例: 0.5）を設定することで、高価値 flavor の逼迫がスコアに適切に反映される。デフォルトは 1.0（全 flavor 均一）。`cjobctl cluster set-drf-weight` で設定する。
 
@@ -222,7 +222,7 @@ DB クエリは `idx_jobs_namespace_status` インデックスにより効率化
 
 | シナリオ | 対処 | 再試行間隔 | 上限 |
 |---|---|---|---|
-| K8s API 一時障害 | `retry_after` を設定して `QUEUED` に戻す | `DISPATCH_RETRY_INTERVAL_SEC` 秒後 | `DISPATCH_MAX_RETRIES` 回 |
+| K8s API 一時障害 | `retry_after` を設定して `QUEUED` に戻す | `DISPATCH_RETRY_INTERVAL_SEC` 秒後 | 初回を含めて `DISPATCH_MAX_RETRIES` 回の試行 |
 | ResourceQuota race（`DEFERRED`、§2.5 参照） | `retry_after` を設定して `QUEUED` に戻す（`retry_count` は増やさない） | `RESOURCE_QUOTA_SYNC_INTERVAL_SEC × 2` 秒後 | なし（ResourceQuota の空きが回復するまで） |
 | dispatch budget 不足 | 次回スキャンで再評価（自然に再試行） | `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` 秒ごと | なし（budget 回復まで） |
 | バリデーションエラー | 即 FAILED | なし | なし |
@@ -383,7 +383,7 @@ WHERE (status = 'DISPATCHED'
 
 **滞留のスコープ:** 滞留ジョブの影響は `(namespace, flavor)` 単位に限定する。GPU flavor のジョブが滞留しても、同一 namespace の CPU flavor のジョブの dispatch は制限しない。flavor ごとにリソースプールが独立しているため、ある flavor のリソース不足が他の flavor の dispatch を阻害する理由はない。
 
-**前提:** 本検知はノードのリソース不足（Kueue の ClusterQueue レベル）による滞留を想定している。namespace の ResourceQuota 枠不足による DISPATCHED 滞留は §2.5 の ResourceQuota プレチェックで防止される。ResourceQuota は dispatch_budget および ClusterQueue nominalQuota より緩く設定する運用を前提としており、通常は ResourceQuota より先にこれらの制限が効く（[resources.md](../architecture/resources.md) §1 参照）。
+**前提:** 本検知はノードのリソース不足（Kueue の ClusterQueue レベル）による滞留を想定している。namespace の ResourceQuota 枠不足による DISPATCHED 滞留は §2.5 の ResourceQuota プレチェックで防止される。ResourceQuota の CPU・メモリ・GPU は ClusterQueue の nominalQuota より緩く設定する運用を前提としており、通常は nominalQuota が先に効く（[resources.md](resources.md) §1 参照）。一方、`count/jobs.batch` は、flavor ごとの dispatch_budget の合計（`DISPATCH_BUDGET_PER_NAMESPACE × flavor 数`）より厳しくなりうる（[resources.md](resources.md) §2 参照）。その分は §2.5 のプレチェックが抑制する。
 
 #### 2.4.3 リソース空き推定
 
@@ -632,7 +632,7 @@ candidates = filter_by_node_capacity(session, candidates, settings)  # 追加
 - **sweep RUNNING ジョブの均等分配**: Watcher が記録する `node_name` は累積記録のため、現在実行中の pod 数を per-node に正確にマッピングできない。均等分配は近似だが、cluster-wide で合計消費量が正確であり、典型ケースで合理的な per-node 推定となる。次サイクルで状態が更新されれば自然に補正される
 - **sweep 新規 admit で全 pod fit を要求**: 1 タスクのみで admit すると、新規 sweep の Pending pod が既存 sweep の pod rotation と競合し、起動済み sweep の next task が配置できない事象が起きうる。全 pod fit を要求することで起動済み sweep が邪魔されないことを保証する。代わりに大型 sweep の起動が遅れる場合があるが、隙間充填（§2.4）が `GAP_FILLING_STALL_THRESHOLD_SEC` 経過後に最終救済として効く
 - **既存の隙間充填（§2.4）との関係**: 隙間充填は同一 `(namespace, flavor)` の滞留ジョブが存在する場合のみ起動し、flavor 単位の合計利用可能リソースで判定する。本プレチェックは全 dispatch サイクルで動作し、per-node 残量で判定する。両者は独立に動作し、本プレチェックの導入により隙間充填まで進む滞留事象自体が減ることが期待される
-- **K8s API は参照しない**: per-node 残量は DB の `node_resources` テーブルのみから算出する。これにより K8s API 障害が Dispatcher に波及しない。`node_resources` の同期遅延（`NODE_RESOURCE_SYNC_INTERVAL_SEC`、デフォルト 300 秒）はノード追加・撤去の検知遅延として現れるが、in-flight ジョブの best-fit 仮配置と RUNNING ジョブの控除はリアルタイムの DB 状態で行われるため、ジョブ流入による per-node 残量変動は即座に反映される
+- **K8s API は参照しない**: per-node 残量は DB の `node_resources` テーブルのみから算出する。これにより K8s API 障害が Dispatcher に波及しない。`node_resources` の同期遅延（`NODE_RESOURCE_SYNC_INTERVAL_SEC`、デフォルト 300 秒）はノード追加・撤去の検知遅延として現れるが、in-flight ジョブの least-loaded 仮配置と RUNNING ジョブの控除はリアルタイムの DB 状態で行われるため、ジョブ流入による per-node 残量変動は即座に反映される
 
 #### 2.6.4 設定値
 
@@ -763,11 +763,11 @@ sweep ジョブでは `backoffLimit` を設定しない。`backoffLimit` は Job
 
 ### 3.3 コマンドラッパー
 
-sweep ジョブのコマンドラッパーは `CJOB_INDEX` の export とインデックス付きログディレクトリを使用する。
+sweep ジョブのコマンドラッパーは `CJOB_INDEX` の export とインデックス付きログディレクトリを使用する。`{log_dir}` は `jobs.log_dir` の値で、Submit API が投入時に `<LOG_BASE_DIR>/<job_id>` を設定する。
 
 ```bash
 export CJOB_INDEX=$JOB_COMPLETION_INDEX
-LOG_DIR=/home/jovyan/.cjob/logs/{job_id}/$CJOB_INDEX
+LOG_DIR={log_dir}/$CJOB_INDEX
 mkdir -p "$LOG_DIR"
 exec > >(tee "$LOG_DIR/stdout.log") 2> >(tee "$LOG_DIR/stderr.log" >&2)
 {user_command}

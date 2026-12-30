@@ -202,6 +202,7 @@ spec:
           command: ["/bin/bash", "-lc"]
           args:
             - |
+              # LOG_DIR は jobs.log_dir の値から設定する。以下は LOG_BASE_DIR が既定値の場合の例
               # 通常ジョブ: LOG_DIR=/home/jovyan/.cjob/logs/<job_id>
               # sweep ジョブ: LOG_DIR=/home/jovyan/.cjob/logs/<job_id>/$CJOB_INDEX
               LOG_DIR=/home/jovyan/.cjob/logs/1

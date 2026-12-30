@@ -46,7 +46,7 @@ spec:
 | `DISPATCH_ROUND_SIZE` | ConfigMap | 1 | Dispatcher | Per cycle (per namespace) | Controls the balance between round-robin and DRF. Smaller values make round-robin dominant (even distribution); setting to the same value as `DISPATCH_BUDGET_PER_NAMESPACE` makes DRF dominant (consumption-based priority control). See [dispatcher.md](dispatcher.md) §1.2 for tuning guidelines. |
 | `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` | ConfigMap | 10 | Dispatcher / Watcher | Global | Interval (in seconds) for the main loop of Dispatcher and Watcher. |
 | `DISPATCH_RETRY_INTERVAL_SEC` | ConfigMap | 30 | Dispatcher | Per job | Wait time (in seconds) before retrying on temporary K8s API failures. |
-| `DISPATCH_MAX_RETRIES` | ConfigMap | 5 | Dispatcher | Per job | Maximum retry count on temporary K8s API failures. When exceeded, the job transitions to FAILED. |
+| `DISPATCH_MAX_RETRIES` | ConfigMap | 5 | Dispatcher | Per job | Maximum number of attempts on temporary K8s API failures, including the first one. After this many failures, the job transitions to FAILED. With the default of 5, there are 4 retries, and the approximate K8s API outage that can be tolerated is `(DISPATCH_MAX_RETRIES − 1) × DISPATCH_RETRY_INTERVAL_SEC` (120 seconds with the default values). |
 | `TTL_SECONDS_AFTER_FINISHED` | ConfigMap | 300 (5 min) | Dispatcher | Per job | Value set for the K8s Job's `ttlSecondsAfterFinished`. Completed K8s Jobs are automatically deleted after this many seconds. |
 | `count/jobs.batch` | ResourceQuota | 50 | Kubernetes | Per user | Total number of `batch/v1 Job` objects on K8s. Counts the sum of running jobs and completed jobs awaiting TTL expiration. |
 
@@ -128,7 +128,7 @@ See [dispatcher.md](dispatcher.md) §2.6 for details on the per-node bin-packing
 
 These constraints are verified by `cjobctl config set` (see [cjobctl.md](cjobctl.md) §5.5). They are not verified at server startup, so note that a violation is not detected if the ConfigMap is changed directly with `kubectl` instead of going through `cjobctl`.
 
-The cluster-wide resource capacity used for DRF normalization is dynamically obtained via `SUM()` from the `node_resources` table ([database.md](database.md) §6). The former `CLUSTER_TOTAL_CPU_MILLICORES` / `CLUSTER_TOTAL_MEMORY_MIB` / `CLUSTER_TOTAL_GPUS` settings are deprecated. The CPU and memory in `node_resources` are the effective allocatable values with DaemonSet Pod requests subtracted (see [watcher.md](watcher.md) §1.1).
+The per-flavor capacity used for DRF normalization is the smaller of the allocatable total computed per flavor with `SUM()` from the `node_resources` table ([database.md](database.md) §6) and the nominalQuota from the `flavor_quotas` table ([database.md](database.md) §7). Both are obtained dynamically. The former `CLUSTER_TOTAL_CPU_MILLICORES` / `CLUSTER_TOTAL_MEMORY_MIB` / `CLUSTER_TOTAL_GPUS` settings are deprecated. The CPU and memory in `node_resources` are the effective allocatable values with DaemonSet Pod requests subtracted (see [watcher.md](watcher.md) §1.1).
 
 For details on per-day resource consumption, see [database.md](database.md) §5; for namespace weights, see [database.md](database.md) §4; for DRF scheduling details, see [dispatcher.md](dispatcher.md) §1.1 and §1.2.
 
@@ -136,7 +136,7 @@ For details on per-day resource consumption, see [database.md](database.md) §5;
 
 | Setting | Location | Value | Manager | Scope | Description |
 |---|---|---|---|---|---|
-| `RESOURCE_FLAVORS` | ConfigMap | JSON array | Watcher / Submit API | Global | List of ResourceFlavor definitions. Each element has `name` (flavor name), `label_selector` (K8s node label selector), `gpu_resource_name` (GPU resource name, optional), and `image` (default container image, optional). Used by Watcher during node synchronization and by Submit API for flavor validation and image resolution. |
+| `RESOURCE_FLAVORS` | ConfigMap | JSON array | Watcher / Submit API / Dispatcher | Global | List of ResourceFlavor definitions. Each element has `name` (flavor name), `label_selector` (K8s node label selector), `gpu_resource_name` (GPU resource name, optional), and `image` (default container image, optional). Used by Watcher during node synchronization, by Submit API for flavor validation and image resolution, and by Dispatcher to set the `nodeSelector` and the GPU resource name of K8s Jobs. |
 | `DEFAULT_FLAVOR` | ConfigMap | `cpu` | Submit API | Global | The default flavor name used when the user omits `--flavor`. Must match one of the flavor names in `RESOURCE_FLAVORS`. |
 | `NODE_RESOURCE_SYNC_INTERVAL_SEC` | ConfigMap | 300 (5 min) | Watcher | Global | Node resource synchronization interval (in seconds). Executed once every N cycles of the Watcher's main loop. |
 | `CLUSTER_QUEUE_NAME` | ConfigMap | `cjob-cluster-queue` | Watcher / cjobctl | Global | Name of the ClusterQueue. Used by Watcher during nominalQuota synchronization and by cjobctl in the `cluster` subcommands (`show-quota` / `set-quota` / `flavor-usage`). ClusterQueue is cluster-scoped and cannot be separated by namespace, so deployments that place several CJob instances on one cluster distinguish them here. |

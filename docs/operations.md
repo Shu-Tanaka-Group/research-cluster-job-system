@@ -86,7 +86,7 @@ cjobctl cluster resources
 以下の3つのセクションが表示される。
 
 - **Node Resources**: ノードごとの allocatable（CPU / メモリ / GPU）と最終更新時刻
-- **Cluster Totals**: 全ノードの合計値。Dispatcher の DRF 正規化に使用される
+- **Cluster Totals**: 全ノードの合計値（参考値）。Dispatcher の DRF 正規化は flavor ごとの容量を使うため、この値は使わない
 - **Max Node Allocatable**: flavor ごとの最大ノード allocatable 値。Submit API のリソース超過リジェクトでは nominalQuota と合わせて `min(最大ノード allocatable, nominalQuota)` が有効上限となる
 
 ノードの追加・撤去は Watcher が `NODE_RESOURCE_SYNC_INTERVAL_SEC`（デフォルト 300 秒）間隔で自動反映する。手動更新は不要。
@@ -551,7 +551,7 @@ cjobctl system stop
 4. DB のジョブ状態を更新:
    - DISPATCHING / DISPATCHED → QUEUED に戻す
    - RUNNING → FAILED（`last_error: system shutdown`）
-   - QUEUED → 変更なし（起動後に自動的に再 dispatch される）
+   - QUEUED → 変更なし（起動後に自動的に再 dispatch される。滞留ガードの差し戻しなどで `retry_after` が未来の時刻になっているジョブは、その時刻まで待つ）
    - HELD → 変更なし（ユーザーが `cjob release` するまで保留を維持）
 5. 全ユーザー namespace の K8s Job を削除
 
@@ -569,7 +569,7 @@ cjobctl system stop --yes
 cjobctl system start
 ```
 
-Dispatcher（1）、Watcher（1）、Submit API（2）をスケールアップする。QUEUED のまま残っていたジョブは Dispatcher が自動的に再 dispatch する。
+Dispatcher（1）、Watcher（1）、Submit API（2）をスケールアップする。QUEUED のまま残っていたジョブは Dispatcher が自動的に再 dispatch する（`retry_after` が未来の時刻になっているジョブは、その時刻以降）。
 
 Submit API の replicas を変更する場合:
 

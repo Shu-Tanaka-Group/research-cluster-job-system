@@ -329,7 +329,7 @@ JOB_ID  TYPE   STATUS      FLAVOR      PROGRESS    COMMAND                      
 51      job    SUCCEEDED   cpu         -           python main.py --alpha 0.1 --beta 16 2026-03-23 12:34     2026-03-23 12:37
 52      job    RUNNING     cpu         -           python main.py --alpha 0.2 --beta 16 2026-03-23 12:35     -
 53      sweep  RUNNING     gpu-a100    48/2/100    python main.py --trial $CJOB_INDEX   2026-03-23 12:35     -
-54      sweep  SUCCEEDED   gpu-a100    98/2/100    python main.py --trial $CJOB_INDEX   2026-03-23 12:36     2026-03-23 13:00
+54      sweep  FAILED      gpu-a100    98/2/100    python main.py --trial $CJOB_INDEX   2026-03-23 12:36     2026-03-23 13:00
 (Showing 50 of 100 jobs. Use --all to show all.)
 ```
 
@@ -477,10 +477,10 @@ k8s_job_name:  cjob-alice-7
 node_name:     worker07
 log_dir:       /home/jovyan/.cjob/logs/7
 retry_count:   0
-retry_after:   -
+retry_after:   2026-04-14 11:20:25
 events:
-  2026-04-14T11:17:00Z  DISPATCHED
-  2026-04-14T11:20:15Z  DEFERRED
+  2026-04-14T11:16:50Z  SUBMITTED
+  2026-04-14T11:20:05Z  DEFERRED
   2026-04-14T11:20:25Z  DISPATCHED
   2026-04-14T11:20:30Z  RUNNING
 ```
