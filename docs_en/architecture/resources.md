@@ -96,6 +96,14 @@ See [dispatcher.md](dispatcher.md) §2.4 for details on gap filling.
 
 See [watcher.md](watcher.md) §3 Step 10 for details on the DISPATCHED stall guard.
 
+### Settings for K8s Job Disappearance Detection
+
+| Setting | Location | Value | Manager | Scope | Description |
+|---|---|---|---|---|---|
+| `WATCHER_DISPATCH_GRACE_SEC` | ConfigMap | 30 | Watcher | Per job | Even if the K8s Job corresponding to a DISPATCHED job is not found, the job is not transitioned to FAILED until this many seconds have elapsed since `dispatched_at`. This protects against the race where a newly submitted K8s Job is not included in the list fetched by the Watcher. Set it to at least twice `DISPATCH_BUDGET_CHECK_INTERVAL_SEC` (10 seconds). |
+
+See [watcher.md](watcher.md) §3 Step 8 for details on K8s Job disappearance detection.
+
 ### Settings for Image Pull Failure Detection
 
 | Setting | Location | Value | Managed By | Scope | Description |

@@ -78,7 +78,7 @@ DB への書き込みはいずれも UPSERT（行数 = ノード数 or namespace
 
 ### 2.4 Watcher のメモリ消費
 
-Watcher は reconcile サイクルごとに K8s API のレスポンスと DB クエリ結果をメモリ上に保持する。特に `list_job_for_all_namespaces()` の結果（1 Job あたり数十 KB）と `list_pod_for_all_namespaces()` の結果（DaemonSet 予約集計用）は、クラスタ規模に比例して膨張する主要因である。数百件規模までは 256Mi の memory limit で十分だが、数千件を超える同時存在 Job に対しては OOMKilled を起こす。
+Watcher は reconcile サイクルごとに K8s API のレスポンスと DB クエリ結果をメモリ上に保持する。特に `list_job_for_all_namespaces()` の結果（Python オブジェクトに変換した後のメモリ量で 1 Job あたり数十 KB）と `list_pod_for_all_namespaces()` の結果（DaemonSet 予約集計用）は、クラスタ規模に比例して膨張する主要因である。対策を行わない場合、メモリ使用量は同時存在 Job 数が数百件規模なら 256Mi 以下に収まるが、数千件を超えると 256Mi を上回り、memory limit の設定によっては OOMKilled を起こす。
 
 以下の対策で Watcher のメモリ常駐量を制御する（詳細は [watcher.md](watcher.md) §5 参照）。
 
@@ -318,7 +318,7 @@ budget が flavor ごとに独立するため、ユーザーあたりの理論�
 
 CPU のみのユーザーが大多数を占める場合、flavor-aware budget によるスケーリングへの影響は限定的である。CPU + GPU 混在ユーザーの比率が高い場合は `count/jobs.batch`（ResourceQuota）が安全弁として namespace 単位の同時存在 Job 数を制限する。quota に達した場合は TTL 経過で自然に回復し、Dispatcher の retry により自動復旧する。
 
-**Watcher の list 負荷**: 10 秒ごとの `list_job_for_all_namespaces()` で取得する Job 数は、100 ユーザーで最大 3,300〜5,000 件（1 Job ≈ 3KB として 10〜15MB/回）。大きいが動作不能になる水準ではない。Watch API 移行により解消可能（§6.5 参照）。これに加えて ResourceQuota 同期（10 秒間隔で `list_namespace()` + `list_resource_quota_for_all_namespaces()`）の API 呼び出しがあるが、レスポンスサイズは数十 namespace のメタデータであり、Job リストと比較して桁違いに軽量である（§2.3 参照）。ノードリソース・nominalQuota の同期は 300 秒間隔であり無視できる。
+**Watcher の list 負荷**: 10 秒ごとの `list_job_for_all_namespaces()` で取得する Job 数は、100 ユーザーで最大 3,300〜5,000 件（API レスポンスのサイズを 1 Job ≈ 3KB として 10〜15MB/回。§2.4 の「1 Job あたり数十 KB」は変換後のメモリ量であり、指標が異なる）。大きいが動作不能になる水準ではない。Watch API 移行により解消可能（§6.5 参照）。これに加えて ResourceQuota 同期（10 秒間隔で `list_namespace()` + `list_resource_quota_for_all_namespaces()`）の API 呼び出しがあるが、レスポンスサイズは数十 namespace のメタデータであり、Job リストと比較して桁違いに軽量である（§2.3 参照）。ノードリソース・nominalQuota の同期は 300 秒間隔であり無視できる。
 
 #### etcd write / kube-controller-manager
 

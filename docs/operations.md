@@ -83,11 +83,12 @@ Watcher が K8s ノードから自動取得したリソース情報を確認す�
 cjobctl cluster resources
 ```
 
-以下の3つのセクションが表示される。
+以下の 4 つのセクションが表示される。
 
 - **Node Resources**: ノードごとの allocatable（CPU / メモリ / GPU）と最終更新時刻
 - **Cluster Totals**: 全ノードの合計値（参考値）。Dispatcher の DRF 正規化は flavor ごとの容量を使うため、この値は使わない
-- **Max Node Allocatable**: flavor ごとの最大ノード allocatable 値。Submit API のリソース超過リジェクトでは nominalQuota と合わせて `min(最大ノード allocatable, nominalQuota)` が有効上限となる
+- **Per-Flavor Totals**: flavor ごとの合計値と DRF Weight。`cjobctl cluster set-quota` のバリデーション（§1.9）が使う値であり、CPU はノードごとに整数コアへ切り下げてから合算する
+- **Per-Flavor Max Node Allocatable**: flavor ごとの最大ノード allocatable 値。Submit API のリソース超過リジェクトでは nominalQuota と合わせて `min(最大ノード allocatable, nominalQuota)` が有効上限となる
 
 ノードの追加・撤去は Watcher が `NODE_RESOURCE_SYNC_INTERVAL_SEC`（デフォルト 300 秒）間隔で自動反映する。手動更新は不要。
 

@@ -16,7 +16,7 @@ This system is built on the following assumptions.
 - PostgreSQL is used for state management (new deployment)
 - A ReadWriteMany-capable StorageClass is installed (e.g., NFS subdir external provisioner)
 - Nodes dedicated to the job queue system are labeled `cjob.io/flavor=<flavor-name>` and tainted with `role=computing:NoSchedule`
-- Expected scale: currently 10 users and 2 nodes. The operation model adds nodes proportionally to users, supporting up to 100–150 users for long-running job-centric workloads (see [performance.md](performance.md) §6 for details)
+- Expected scale: currently 10 users and 2 nodes. The operation model adds nodes proportionally to users, and the estimated limit for long-running job-centric workloads is 150-200 users for CPU-only workloads and 100-130 users for mixed CPU and GPU workloads (see [performance.md](performance.md) §6.3 for details)
 
 ## 2. Execution Environment Prerequisites
 

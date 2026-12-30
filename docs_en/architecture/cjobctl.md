@@ -468,6 +468,7 @@ The CLI performs the following validation:
 - Non-updatable keys (`POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`) are rejected (since changes to DB connection require infrastructure work)
 - Value type check:
   - Integer-type key: must be parseable as `i64`
+  - Float-type key: must be parseable as `f64`
   - Boolean-type key: `true` or `false` (case-insensitive, normalized to lowercase when saved)
   - JSON-type key: must be valid JSON
   - String-type key: always valid

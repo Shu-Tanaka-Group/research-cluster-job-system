@@ -80,7 +80,7 @@ The likelihood of these sync processes becoming a bottleneck is extremely low no
 
 ### 2.4 Watcher Memory Consumption
 
-The Watcher retains K8s API responses and DB query results in memory during each reconcile cycle. In particular, the results of `list_job_for_all_namespaces()` (a few tens of KB per Job) and `list_pod_for_all_namespaces()` (used for DaemonSet reservation aggregation) are the major factors that grow proportionally with cluster scale. Up to hundreds of items, a 256Mi memory limit is sufficient, but Jobs concurrently existing in excess of several thousand cause OOMKilled.
+The Watcher retains K8s API responses and DB query results in memory during each reconcile cycle. In particular, the results of `list_job_for_all_namespaces()` (a few tens of KB per Job in memory after conversion to Python objects) and `list_pod_for_all_namespaces()` (used for DaemonSet reservation aggregation) are the major factors that grow proportionally with cluster scale. Without countermeasures, memory usage stays below 256Mi for up to hundreds of concurrently existing Jobs, but exceeds 256Mi beyond several thousand and can cause OOMKilled depending on the memory limit.
 
 The following countermeasures control the Watcher's resident memory (see [watcher.md](watcher.md) §5 for details):
 
@@ -320,7 +320,7 @@ Since the budget is independent per flavor, the theoretical max active Job count
 
 When CPU-only users dominate, the impact of flavor-aware budget on scaling is limited. If the ratio of CPU + GPU mixed users is high, `count/jobs.batch` (ResourceQuota) acts as a safety valve, limiting the number of concurrently existing Jobs per namespace. When the quota is reached, recovery is natural via TTL expiration, and the Dispatcher's retry restores automatically.
 
-**Watcher list load**: The number of Jobs retrieved by `list_job_for_all_namespaces()` every 10 seconds is at most 3,300-5,000 at 100 users (about 10-15MB per call assuming 1 Job ≈ 3KB). This is large but not at a level that breaks operation. Resolvable via Watch API migration (see §6.5). In addition, ResourceQuota sync (`list_namespace()` + `list_resource_quota_for_all_namespaces()` every 10 seconds) involves API calls, but the response size is metadata for dozens of namespaces and is orders of magnitude lighter than the Job list (see §2.3). Node resource and nominalQuota syncs run every 300 seconds and are negligible.
+**Watcher list load**: The number of Jobs retrieved by `list_job_for_all_namespaces()` every 10 seconds is at most 3,300-5,000 at 100 users (about 10-15MB per call assuming an API response size of 1 Job ≈ 3KB; the "few tens of KB per Job" in §2.4 is the amount of memory after conversion, which is a different metric). This is large but not at a level that breaks operation. Resolvable via Watch API migration (see §6.5). In addition, ResourceQuota sync (`list_namespace()` + `list_resource_quota_for_all_namespaces()` every 10 seconds) involves API calls, but the response size is metadata for dozens of namespaces and is orders of magnitude lighter than the Job list (see §2.3). Node resource and nominalQuota syncs run every 300 seconds and are negligible.
 
 #### etcd write / kube-controller-manager
 

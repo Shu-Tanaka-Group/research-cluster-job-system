@@ -94,6 +94,14 @@ ResourceQuota と ClusterQueue nominalQuota の違い：ResourceQuota は User P
 
 DISPATCHED 滞留ガードの詳細は [watcher.md](watcher.md) §3 ステップ 10 を参照。
 
+### K8s Job の消失検出に関する設定
+
+| 設定 | 設定箇所 | 値 | 管理主体 | 適用単位 | 説明 |
+|---|---|---|---|---|---|
+| `WATCHER_DISPATCH_GRACE_SEC` | ConfigMap | 30 | Watcher | ジョブごと | DISPATCHED のジョブに対応する K8s Job が見つからなくても、`dispatched_at` からこの秒数が経過するまでは FAILED に遷移させない。投入直後の K8s Job が Watcher の取得した一覧に含まれない race から保護する。`DISPATCH_BUDGET_CHECK_INTERVAL_SEC`（10 秒）の 2 倍以上に設定する |
+
+K8s Job の消失検出の詳細は [watcher.md](watcher.md) §3 ステップ 8 を参照。
+
 ### イメージ pull 失敗の検知に関する設定
 
 | 設定 | 設定箇所 | 値 | 管理主体 | 適用単位 | 説明 |
