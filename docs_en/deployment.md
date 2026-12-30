@@ -125,6 +125,19 @@ cjobctl cli deploy --binary ./cli/target/x86_64-unknown-linux-musl/release/cjob 
 
 For the complete operational procedure, see [operations.md](operations.md) §8.
 
+### 4.2 User Working PVC
+
+The PVC that holds user files (source code, virtual environments, and job logs). User Pods and Job Pods mount the same PVC. JupyterHub is assumed to create it; neither the cjob manifests nor the namespace creation script in §11 creates it.
+
+The following requirements must be met. See §12 for the JupyterHub configuration.
+
+| Item | Requirement | Reason |
+|---|---|---|
+| Namespace | User namespace | A Job Pod can only mount PVCs in the same namespace |
+| PVC name | Matches the username (the value of the namespace annotation `cjob.io/username`) | The Dispatcher sets this value as the `claimName` of Job Pods. If it does not match, Job Pods cannot start |
+| Access mode | `ReadWriteMany` | The User Pod and Job Pods placed on multiple nodes mount it at the same time |
+| Mount path in User Pods | Matches `WORKSPACE_MOUNT_PATH` | See §6.1 |
+
 ---
 
 ## 5. Secret Design
@@ -154,6 +167,7 @@ Key design points:
 - `USER_NAMESPACE_LABEL` is not injected into Submit API / Dispatcher env among server components. Watcher uses it for ResourceQuota sync ([watcher.md](architecture/watcher.md) §1.3) so it is injected into env. NetworkPolicy's `namespaceSelector` and cjobctl's `weight exclusive` command also reference it
 - See [resources.md](architecture/resources.md) for the meaning and design rationale of each setting value
 - The default value of `LOG_BASE_DIR` (`/home/jovyan/.cjob/logs`) is a path under `WORKSPACE_MOUNT_PATH` (default `/home/jovyan`). If you change `WORKSPACE_MOUNT_PATH`, also change `LOG_BASE_DIR` accordingly. If `LOG_BASE_DIR` points outside `WORKSPACE_MOUNT_PATH`, logs will not be written to the PVC and will be lost
+- `WORKSPACE_MOUNT_PATH` is the path at which Job Pods mount the PVC, and it must match the path at which User Pods (JupyterHub) mount the same PVC (see §12). The `cwd` and environment variables (such as `PATH` and `VIRTUAL_ENV`) at submission are reproduced in the Job Pod with their User Pod paths unchanged, and the CLI reads the logs under `LOG_BASE_DIR` directly from the User Pod. If the paths differ, the working directory, virtual environments, and logs cannot be accessed
 
 ### 6.2 Injection Pattern for Each Component
 
@@ -265,18 +279,37 @@ RUN apt-get update && apt-get install -y \
 
 ### 7.4 cjob CLI Distribution
 
-The `cjob` CLI is distributed as a Rust single binary via the Submit API.
-Pre-built binaries are placed on a PVC (`cli-binary`) in the `cjob-system` namespace, and the Submit API serves them through endpoints (`/v1/cli/version`, `/v1/cli/download`).
-Users can self-update with the `cjob update` command.
+The `cjob` CLI is a Rust single binary distributed through the following two channels.
 
-For initial installation, since the binary doesn't exist yet, the administrator either distributes it directly or the user fetches it from the Submit API as follows:
+| Channel | Purpose |
+|---|---|
+| GitHub Releases (`cjob-linux-x86_64`) | Initial installation. Can also be used to obtain the binary again, for example when it can no longer be updated |
+| Submit API (`cjob update`) | Updates after installation |
+
+#### Initial Installation
+
+Obtain the latest stable version from GitHub Releases.
 
 ```bash
 mkdir -p /home/jovyan/.local/bin
-curl -L http://submit-api.cjob-system.svc.cluster.local:8080/v1/cli/download \
+curl -fL https://github.com/Shu-Tanaka-Group/research-cluster-job-system/releases/latest/download/cjob-linux-x86_64 \
   -o /home/jovyan/.local/bin/cjob
 chmod +x /home/jovyan/.local/bin/cjob
 ```
+
+In environments where User Pods cannot connect to GitHub, obtain it from the Submit API. The administrator must have deployed the binary with `cjobctl cli deploy --release` beforehand (see §4.1).
+
+```bash
+mkdir -p /home/jovyan/.local/bin
+curl -fL http://submit-api.cjob-system.svc.cluster.local:8080/v1/cli/download \
+  -o /home/jovyan/.local/bin/cjob
+chmod +x /home/jovyan/.local/bin/cjob
+```
+
+#### Updates
+
+Pre-built binaries are placed on a PVC (`cli-binary`) in the `cjob-system` namespace, and the Submit API serves them through endpoints (`/v1/cli/version`, `/v1/cli/download`).
+Users can self-update with the `cjob update` command.
 
 #### CLI Environment Variables
 
@@ -384,10 +417,10 @@ metadata:
 spec:
   hard:
     count/jobs.batch: "50"
-    requests.cpu: "300"
-    requests.memory: "1250Gi"
-    limits.cpu: "300"
-    limits.memory: "1250Gi"
+    requests.cpu: "360"
+    requests.memory: "1750Gi"
+    limits.cpu: "360"
+    limits.memory: "1750Gi"
     requests.nvidia.com/gpu: "4"
     limits.nvidia.com/gpu: "4"
 EOF
@@ -399,6 +432,8 @@ echo "Done: ns=${NS_NAME}, user=${USERNAME}"
 
 ## 12. JupyterHub Configuration
 
+### ServiceAccount
+
 KubeSpawner configuration to assign the `computing-user` ServiceAccount to User Pods.
 
 ```yaml
@@ -408,6 +443,27 @@ hub:
     KubeSpawner:
       service_account: computing-user
 ```
+
+### User Working PVC
+
+Configure the PVCs created by JupyterHub so that they meet the requirements in §4.2. The following is an example for the Zero to JupyterHub Helm chart.
+
+```yaml
+# JupyterHub config.yaml
+singleuser:
+  storage:
+    homeMountPath: /home/jovyan        # Must match WORKSPACE_MOUNT_PATH
+    dynamic:
+      pvcNameTemplate: "{username}"
+      storageAccessModes: ["ReadWriteMany"]
+      storageClass: managed-nfs-storage  # StorageClass that supports ReadWriteMany
+```
+
+- `pvcNameTemplate`: When not set, the KubeSpawner default (`claim-{user_server}`) is used and the PVC name does not match the username. `{username}` is a value converted into a form usable as a Kubernetes resource name, so it may differ from the original name for usernames that contain uppercase letters or symbols. Set `cjob.io/username` to the same value as the name of the PVC that was actually created
+- `storageAccessModes`: The default is `ReadWriteOnce`, so it must be changed
+- `homeMountPath`: The default is `/home/jovyan`, which matches the default value of `WORKSPACE_MOUNT_PATH`
+
+For users whose PVC has already been created, changing these settings may have no effect. This is because KubeSpawner keeps using the previous PVC name when `remember_pvc_name` is enabled, and Kubernetes cannot change the access modes of an existing PVC. In this case, prepare a PVC that meets the requirements and migrate the data.
 
 ### Job Pod Image Environment Variable
 

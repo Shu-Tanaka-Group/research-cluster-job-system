@@ -142,6 +142,15 @@ cjob logs 3 --index 5
 cjob logs --follow 3 --index 5
 ```
 
+Logs are saved as files under `.cjob/logs/` in your home directory. To open them in an editor or search them with `grep`, refer to the following paths.
+
+| Job type | Standard output | Standard error |
+|---|---|---|
+| Regular job (`cjob add`) | `~/.cjob/logs/<job_id>/stdout.log` | `~/.cjob/logs/<job_id>/stderr.log` |
+| sweep job (`cjob sweep`) | `~/.cjob/logs/<job_id>/<index>/stdout.log` | `~/.cjob/logs/<job_id>/<index>/stderr.log` |
+
+The location may differ depending on the administrator's settings. You can check the actual location in `log_dir` of `cjob status <job_id>`.
+
 ### 2.7 When Some Tasks Fail
 
 Even if a task fails, the remaining tasks still run. Failed tasks are not retried. If at least one task has failed when all tasks have finished, the job status becomes `FAILED`.
@@ -274,7 +283,7 @@ cjob sweep -n 10 --image your-registry/cjob-cuda:2.2.0 -- python train.py --tria
 
 The images you can specify are limited to those the administrator allows. If you specify a disallowed image or a nonexistent tag, job submission itself succeeds but the job fails when execution starts. The reason for the failure can be checked in `last_error` of `cjob status`. If you specify a nonexistent tag, the system keeps retrying the image pull for a while, so it takes about 10 minutes (depending on the administrator's settings) for the job to become `FAILED`.
 
-> **Note**: When running a job with an image different from the submitting environment, a Python virtual environment (venv) created under `${WORKSPACE_MOUNT_PATH}` is usable only if that image is built from the same base as the submitting environment. Flavor default images set by the administrator are chosen to satisfy this condition. When you specify an image yourself with `--image`, you may need to rebuild the venv.
+> **Note**: When running a job with an image different from the submitting environment, a Python virtual environment (venv) created under your home directory (`/home/jovyan`) is usable only if that image is built from the same base as the submitting environment. Flavor default images set by the administrator are chosen to satisfy this condition. When you specify an image yourself with `--image`, you may need to rebuild the venv.
 
 ## 4. Holding Job Execution (`cjob hold` / `cjob release`)
 
@@ -430,7 +439,7 @@ When you modify multiple jobs at once, **no jobs are modified** if even one of t
 $ cjob set 1-12 --flavor cpu
 Error: error (400 Bad Request): No jobs were modified because of validation errors
 Jobs 3, 7: flavor 'cpu' does not support GPU
-Job 12: Requested CPU (64) exceeds the maximum node capacity (32000m) for flavor 'cpu'
+Job 12: Requested CPU (200) exceeds the maximum node capacity (128000m) for flavor 'cpu'
 ```
 
 ## 6. Aligning CPU Core Count Between Your Program and `--cpu`
@@ -503,8 +512,8 @@ Shows the currently used resource amounts and allocated limits.
 Resource Quota
 ──────────────────────────────────────────────────
   Resource       Used       Hard  Remaining    Use%
-  CPU           280.0      300.0       20.0   93.3%
-  Memory        800Gi     1250Gi      450Gi   64.0%
+  CPU           280.0      360.0       80.0   77.8%
+  Memory        800Gi     1750Gi      950Gi   45.7%
   GPU               1          4          3   25.0%
   Jobs             10         50         40   20.0%
 ```

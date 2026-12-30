@@ -124,19 +124,19 @@ If no node for the specified flavor exists in the `node_resources` table (e.g., 
 If the `flavor_quotas` table has no data, or if nominalQuota cannot be converted to a number (see [resources.md](resources.md) §3), validation is performed using only the max node allocatable. Likewise, the limit for a sweep (see §2.1) is determined using only the allocatable total.
 
 ```json
-{ "detail": "Requested CPU (128) exceeds the maximum node capacity (64000m) for flavor 'cpu'" }
+{ "detail": "Requested CPU (200) exceeds the maximum node capacity (128000m) for flavor 'cpu'" }
 ```
 
 ```json
-{ "detail": "Requested memory (2Ti) exceeds the maximum node capacity (262144Mi) for flavor 'cpu'" }
+{ "detail": "Requested memory (2Ti) exceeds the maximum node capacity (515481Mi) for flavor 'cpu'" }
 ```
 
 ```json
-{ "detail": "Requested CPU (128) exceeds the quota (64000m) for flavor 'cpu'" }
+{ "detail": "Requested CPU (128) exceeds the quota (64000m) for flavor 'gpu-a100'" }
 ```
 
 ```json
-{ "detail": "Requested memory (2Ti) exceeds the quota (262144Mi) for flavor 'cpu'" }
+{ "detail": "Requested memory (2Ti) exceeds the quota (512000Mi) for flavor 'gpu-a100'" }
 ```
 
 If `resources.gpu > 0` and the specified flavor has no `gpu_resource_name` configured (a non-GPU flavor), returns 400. If no GPU nodes are registered, returns 400. If the requested GPU exceeds the effective limit (`min(max node GPU, nominalQuota GPU)`) for the flavor, also returns 400.
@@ -261,7 +261,7 @@ In addition to the validation shared with `POST /v1/jobs` (resource format and l
 ```
 
 ```json
-{ "detail": "parallelism × requested memory (819200Mi) exceeds the total memory (524288Mi) for flavor 'cpu'" }
+{ "detail": "parallelism × requested memory (1228800Mi) exceeds the total memory (1024000Mi) for flavor 'cpu'" }
 ```
 
 ```json
@@ -739,7 +739,7 @@ Validation continues for the remaining jobs even after an error is found, and `d
 
 ```json
 {
-  "detail": "No jobs were modified because of validation errors\nJobs 3, 7: flavor 'cpu' does not support GPU\nJob 12: Requested CPU (64) exceeds the maximum node capacity (32000m) for flavor 'cpu'"
+  "detail": "No jobs were modified because of validation errors\nJobs 3, 7: flavor 'cpu' does not support GPU\nJob 12: Requested CPU (200) exceeds the maximum node capacity (128000m) for flavor 'cpu'"
 }
 ```
 
@@ -893,8 +893,8 @@ Retrieves ResourceQuota information for your namespace from the `namespace_resou
   "total_memory_mib_seconds": 269107200,
   "total_gpu_seconds": 0,
   "resource_quota": {
-    "hard_cpu_millicores": 300000,
-    "hard_memory_mib": 1280000,
+    "hard_cpu_millicores": 360000,
+    "hard_memory_mib": 1792000,
     "hard_gpu": 4,
     "hard_count": 50,
     "used_cpu_millicores": 280000,

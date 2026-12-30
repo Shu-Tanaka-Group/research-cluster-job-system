@@ -85,11 +85,12 @@ Check resource information automatically obtained from K8s nodes by the Watcher.
 cjobctl cluster resources
 ```
 
-The following 3 sections are displayed:
+The following 4 sections are displayed:
 
 - **Node Resources**: Per-node allocatable (CPU / Memory / GPU) and last update time
 - **Cluster Totals**: Total across all nodes (reference value). The Dispatcher's DRF normalization uses per-flavor capacity, so it does not use this value
-- **Max Node Allocatable**: Maximum node allocatable value per flavor. For Submit API resource excess rejection, the effective upper limit is `min(max node allocatable, nominalQuota)` combined with nominalQuota
+- **Per-Flavor Totals**: Totals and DRF Weight per flavor. These are the values used by the validation of `cjobctl cluster set-quota` (§1.9); CPU is summed after flooring each node to integer cores
+- **Per-Flavor Max Node Allocatable**: Maximum node allocatable value per flavor. For Submit API resource excess rejection, the effective upper limit is `min(max node allocatable, nominalQuota)` combined with nominalQuota
 
 Node additions and removals are automatically reflected by the Watcher at `NODE_RESOURCE_SYNC_INTERVAL_SEC` (default 300 seconds) intervals. No manual updates are needed.
 

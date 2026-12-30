@@ -8,20 +8,20 @@
   - sweep の K8s Job に設定する `backoffLimitPerIndex` は、v1.29 から既定で有効である。無効なクラスタでは、失敗したタスクが再試行され、失敗が重なると sweep 全体が打ち切られる（[dispatcher.md](dispatcher.md) §3.2 参照）
   - Watcher が Job の状態判定に使う `status.ready` フィールドは、`JobReadyPods` 機能が GA となった v1.26 から安定して提供される（[watcher.md](watcher.md) §3 参照）
 - ユーザーごとに namespace が分離されている（手動作成・スクリプトで自動化）
-- ユーザー namespace ごとに作業用 PVC が存在する
-- PVC の mount path はデフォルト `/home/jovyan` とし、ConfigMap の `WORKSPACE_MOUNT_PATH` で変更可能
+- ユーザー namespace ごとに作業用 PVC が存在する。PVC は JupyterHub 側が作成し、cjob は作成しない（要件は [deployment.md](../deployment.md) §4.2 参照）
+- Job Pod での PVC の mount path はデフォルト `/home/jovyan` とし、ConfigMap の `WORKSPACE_MOUNT_PATH` で変更可能。User Pod での PVC の mount path と一致していなければならない（理由は [deployment.md](../deployment.md) §6.1 参照）
 - Kueue を Kubernetes クラスタに導入する
 - 状態管理用に PostgreSQL を使用する（新規デプロイ）
 - ReadWriteMany 対応の StorageClass を導入済み（例: NFS subdir external provisioner）
 - ジョブキューシステム専用ノードには `cjob.io/flavor=<flavor名>` ラベルと `role=computing:NoSchedule` Taint が付与されている
-- 想定規模：現在はユーザー数 10 名・ノード 2 台。ノード数をユーザー数に比例して増設する運用で、長時間ジョブ中心のワークロードでは 100〜150 名まで対応可能（詳細は [performance.md](performance.md) §6 参照）
+- 想定規模：現在はユーザー数 10 名・ノード 2 台。ノード数をユーザー数に比例して増設する運用で、長時間ジョブ中心のワークロードの上限は、CPU のみの場合で 150〜200 名、CPU と GPU が混在する場合で 100〜130 名と推定している（詳細は [performance.md](performance.md) §6.3 参照）
 
 ## 2. 実行環境前提
 
 - **ジョブを実行する Pod の image は、既定ではジョブ投入を行う Pod と同じものを使う**。flavor に既定イメージが設定されている場合、およびユーザーが `cjob add --image` で明示指定した場合はそれが優先される（§2.1 参照）
 - 投入 Pod の image は User Pod の環境変数 `CJOB_IMAGE` から自動取得し、未設定の場合は `JUPYTER_IMAGE` にフォールバックする（JupyterHub 環境との後方互換）。両方未設定でも、flavor 既定イメージまたは `--image` で解決できればジョブは投入できる
 - JupyterHub の User Pod には `JUPYTER_IMAGE` に現在のコンテナイメージ名が設定されている
-- `cjob` CLI は Rust で実装したシングルバイナリとして GitHub Releases で配布する
+- `cjob` CLI は Rust で実装したシングルバイナリとして配布する。初回は GitHub Releases から取得し、以降は `cjob update` で Submit API から取得して更新する（[deployment.md](../deployment.md) §7.4 参照）
 - ユーザーは CLI バイナリを各自のホームディレクトリ（例: `/home/jovyan/.local/bin/`）に配置する
 - CLI は image には含めない
 - ベース OS は任意（`/bin/bash` が利用可能であること。例: Ubuntu 24.04）

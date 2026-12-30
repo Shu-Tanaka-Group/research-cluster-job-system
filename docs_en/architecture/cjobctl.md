@@ -289,8 +289,8 @@ Output example:
 
 ```
 Namespace      CPU (used/hard)   Memory (used/hard)   GPU (used/hard)   Jobs (used/hard)   Updated
-user-alice      20.0 / 300.0      80Gi / 1250Gi       0 / 4             3 / 50             2m ago
-user-bob       260.0 / 300.0     800Gi / 1250Gi       1 / 4            12 / 50             2m ago
+user-alice      20.0 / 360.0      80Gi / 1750Gi       0 / 4             3 / 50             2m ago
+user-bob       260.0 / 360.0     800Gi / 1750Gi       1 / 4            12 / 50             2m ago
 user-charlie   -                 -                    -                 -                   -
 ```
 
@@ -327,24 +327,24 @@ Output example:
 ```
 === Node Resources ===
 NODE              FLAVOR      CPU (cores)   Memory (GiB)   GPU   Updated
-node-compute-01   cpu              64         256.0          0   2026-03-27 10:05:00
-node-compute-02   cpu              64         256.0          0   2026-03-27 10:05:00
-node-gpu-01       gpu-a100         32         128.0          4   2026-03-27 10:05:00
+node-compute-01   cpu             128         503.4          0   2026-03-27 10:05:00
+node-compute-02   cpu             128         503.4          0   2026-03-27 10:05:00
+node-gpu-01       gpu-a100        128         503.6          4   2026-03-27 10:05:00
 
 === Cluster Totals ===
-CPU:    160 cores (160000m)
-Memory: 640.0 GiB (655360 MiB)
+CPU:    384 cores (384000m)
+Memory: 1510.4 GiB (1546648 MiB)
 GPU:    4
 
 === Per-Flavor Totals (set-quota reference) ===
 FLAVOR      CPU (cores)   Memory (GiB)   GPU   DRF Weight
-cpu              128         512.0          0   1.0
-gpu-a100          32         128.0          4   2.0
+cpu              256        1006.8          0   1.0
+gpu-a100         128         503.6          4   2.0
 
 === Per-Flavor Max Node Allocatable ===
 FLAVOR      CPU (cores)   Memory (GiB)   GPU
-cpu               64         256.0          0
-gpu-a100          32         128.0          4
+cpu              128         503.4          0
+gpu-a100         128         503.6          4
 ```
 
 `Per-Flavor Totals` matches the values used by the validation of `cjobctl cluster set-quota`. CPU is summed after flooring each node's `cpu_millicores` to integer cores (considering bin-packing); memory/GPU are simply summed. In contrast, `Cluster Totals` shows the total effective allocatable of all nodes (without flooring) as a reference value. The Dispatcher's DRF normalization uses per-flavor capacity (see [dispatcher.md](dispatcher.md) §1.1), so it does not use this value. `DRF Weight` displays the value set by `cjobctl cluster set-drf-weight`.
@@ -468,6 +468,7 @@ The CLI performs the following validation:
 - Non-updatable keys (`POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`) are rejected (since changes to DB connection require infrastructure work)
 - Value type check:
   - Integer-type key: must be parseable as `i64`
+  - Float-type key: must be parseable as `f64`
   - Boolean-type key: `true` or `false` (case-insensitive, normalized to lowercase when saved)
   - JSON-type key: must be valid JSON
   - String-type key: always valid

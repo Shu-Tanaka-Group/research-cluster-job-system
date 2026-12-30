@@ -933,8 +933,8 @@ $ cjob usage
 Resource Quota
 ──────────────────────────────────────────────────
   Resource       Used       Hard  Remaining    Use%
-  CPU           280.0      300.0       20.0   93.3%
-  Memory        800Gi     1250Gi      450Gi   64.0%
+  CPU           280.0      360.0       80.0   77.8%
+  Memory        800Gi     1750Gi      950Gi   45.7%
   GPU               1          4          3   25.0%
   Jobs             10         50         40   20.0%
 
@@ -965,13 +965,13 @@ Manages CLI binary versioning and updates. Binaries are distributed via the Subm
 
 1. Get the latest stable version (contents of the `latest` file) with `GET /v1/cli/version`
 2. Compare with the local CLI version (shown by `--version`)
-3. If it's the same version, display "Already up to date" and exit
+3. If it's the same version, display `Already up to date (<version>)` and exit
 4. If a newer version is available:
    1. Display confirmation prompt (skippable with `--yes`)
    2. Download binary with `GET /v1/cli/download?version=<version>`
    3. Replace the current executable with the new binary (temporary file + atomic rename)
    4. Grant execute permission (`0o755`) to the file after replacement
-   5. Display update complete message
+   5. Display `Update complete. (<version>)`
 
 ### With `--pre`
 

@@ -10,7 +10,7 @@
 ResourceQuota はリソースを均等分配するためではなく、バグ等による意図しない無制限消費を防ぐための安全網として機能する。
 
 設定根拠：
-- CPU / memory：クラスタ総量より少し大きめに設定し、Kueue の admission 制御に任せる。Job Pod（最大 dispatch_limit 分）に加えてユーザーが使用している他の計算リソース（ジョブ投入用Podやデータ解析用Podなど）の分も余裕として含める
+- CPU / memory：全 flavor の nominalQuota の合計に、Kueue を経由しない Pod（ジョブ投入用 Pod やデータ解析用 Pod など）の分を加えた値に設定し、Job Pod の制御は Kueue の admission に任せる。合計を下回る値にすると、空きリソースがあっても 1 ユーザーが全コアを使えない。以下の例は、[kueue.md](kueue.md) §2 の nominalQuota（`cpu` が 256 コア・1000Gi、`gpu-a100` が 64 コア・500Gi）の合計 320 コア・1500Gi に、40 コア・250Gi を加えた値である
 - Job 数：dispatch_limit(32) と `ttlSecondsAfterFinished`(300秒=5分) を考慮して設定する。SUCCEEDED/FAILED の K8s Job は、Watcher が FAILED への遷移時に削除するもの（制限時間超過とイメージ pull 失敗、[watcher.md](watcher.md) §3 ステップ 9・11）を除き、TTL 経過まで残るため、実行中ジョブ(最大32) と TTL ウィンドウ内の完了済みジョブの合計が ResourceQuota を超えないよう余裕を持たせて設定 → 50。TTL を短縮したことで通常運用では quota に到達する可能性は極めて低い。sweep 機能（1 Job で数百〜数千タスクを実行可能）があるため、Job 数の上限を抑えても実質的な計算能力は制限されない
 - GPU：GPU ノードの総 GPU 数に合わせて設定する。`"0"` に設定するとそのユーザーは GPU ジョブを実行できない。GPU を使わないユーザーには `"0"` を設定するか、GPU 関連の項目を省略する
 
@@ -23,10 +23,10 @@ metadata:
 spec:
   hard:
     count/jobs.batch: "50"
-    requests.cpu: "300"
-    requests.memory: "1250Gi"
-    limits.cpu: "300"
-    limits.memory: "1250Gi"
+    requests.cpu: "360"
+    requests.memory: "1750Gi"
+    limits.cpu: "360"
+    limits.memory: "1750Gi"
     requests.nvidia.com/gpu: "4"
     limits.nvidia.com/gpu: "4"
 ```
@@ -68,10 +68,10 @@ K8s Job を作成 → count/jobs.batch チェック（50件上限）
 
 | 制限 | 設定箇所 | 値 | 管理主体 | 適用単位 | 制限対象 |
 |---|---|---|---|---|---|
-| ResourceQuota `requests.cpu` / `limits.cpu` | ResourceQuota（user namespace） | 300 | Kubernetes | ユーザーごと | namespace 内の全 Pod（Job Pod + User Pod）が要求・使用できる CPU の合計上限 |
-| ResourceQuota `requests.memory` / `limits.memory` | ResourceQuota（user namespace） | 1250Gi | Kubernetes | ユーザーごと | namespace 内の全 Pod が要求・使用できるメモリの合計上限 |
-| ClusterQueue `nominalQuota` CPU | ClusterQueue | 256 | Kueue | クラスタ全体 | Kueue が Job Pod に割り当てるクラスタ全体の CPU 上限。ユーザー間で共有される |
-| ClusterQueue `nominalQuota` memory | ClusterQueue | 1000Gi | Kueue | クラスタ全体 | Kueue が Job Pod に割り当てるクラスタ全体のメモリ上限。ユーザー間で共有される |
+| ResourceQuota `requests.cpu` / `limits.cpu` | ResourceQuota（user namespace） | 360 | Kubernetes | ユーザーごと | namespace 内の全 Pod（Job Pod + User Pod）が要求・使用できる CPU の合計上限 |
+| ResourceQuota `requests.memory` / `limits.memory` | ResourceQuota（user namespace） | 1750Gi | Kubernetes | ユーザーごと | namespace 内の全 Pod が要求・使用できるメモリの合計上限 |
+| ClusterQueue `nominalQuota` CPU | ClusterQueue | `cpu`: 256、`gpu-a100`: 64 | Kueue | flavor ごと | Kueue がその flavor の Job Pod に割り当てる CPU の合計上限。ユーザー間で共有される |
+| ClusterQueue `nominalQuota` memory | ClusterQueue | `cpu`: 1000Gi、`gpu-a100`: 500Gi | Kueue | flavor ごと | Kueue がその flavor の Job Pod に割り当てるメモリの合計上限。ユーザー間で共有される |
 | `CPU_LIMIT_BUFFER_MULTIPLIER` | ConfigMap | 1.0 | Dispatcher | ジョブごと | CPU limit に適用する乗数。`1.0` で request == limit（デフォルト）。`1.05` 等に設定すると CPU limit のみを request の 1.05 倍にし、システムプロセスによる CFS throttling を軽減する。request は変更しない |
 
 ResourceQuota と ClusterQueue nominalQuota の違い：ResourceQuota は User Pod を含む namespace 内の全 Pod を対象とした上限（バグ等による無制限消費を防ぐ安全網）。ClusterQueue nominalQuota は Kueue が Job Pod の admission を判断するための上限であり、実際の実行スケジューリングを制御する。User Pod は Kueue を経由しないため ClusterQueue の制御対象外である。
@@ -93,6 +93,14 @@ ResourceQuota と ClusterQueue nominalQuota の違い：ResourceQuota は User P
 | `WATCHER_DISPATCH_BACKOFF_MAX_SEC` | ConfigMap | 7200 (2時間) | Watcher | ジョブごと | 差し戻し時に設定する `retry_after` の指数バックオフの上限秒数 |
 
 DISPATCHED 滞留ガードの詳細は [watcher.md](watcher.md) §3 ステップ 10 を参照。
+
+### K8s Job の消失検出に関する設定
+
+| 設定 | 設定箇所 | 値 | 管理主体 | 適用単位 | 説明 |
+|---|---|---|---|---|---|
+| `WATCHER_DISPATCH_GRACE_SEC` | ConfigMap | 30 | Watcher | ジョブごと | DISPATCHED のジョブに対応する K8s Job が見つからなくても、`dispatched_at` からこの秒数が経過するまでは FAILED に遷移させない。投入直後の K8s Job が Watcher の取得した一覧に含まれない race から保護する。`DISPATCH_BUDGET_CHECK_INTERVAL_SEC`（10 秒）の 2 倍以上に設定する |
+
+K8s Job の消失検出の詳細は [watcher.md](watcher.md) §3 ステップ 8 を参照。
 
 ### イメージ pull 失敗の検知に関する設定
 

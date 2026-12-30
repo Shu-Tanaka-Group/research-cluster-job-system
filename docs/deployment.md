@@ -123,6 +123,19 @@ cjobctl cli deploy --binary ./cli/target/x86_64-unknown-linux-musl/release/cjob 
 
 運用時の一連の手順は [operations.md](operations.md) §8 を参照。
 
+### 4.2 ユーザー作業用 PVC
+
+ユーザーのファイル（ソースコード・仮想環境・ジョブログ）を置く PVC。User Pod と Job Pod が同じ PVC をマウントする。JupyterHub 側が作成する前提であり、cjob のマニフェストと §11 の namespace 作成スクリプトは作成しない。
+
+次の要件を満たす必要がある。JupyterHub の設定は §12 を参照。
+
+| 項目 | 要件 | 理由 |
+|---|---|---|
+| namespace | ユーザー namespace | Job Pod は同じ namespace の PVC しかマウントできない |
+| PVC 名 | ユーザー名（namespace のアノテーション `cjob.io/username` の値）と一致する | Dispatcher がこの値を Job Pod の `claimName` に設定する。一致しない場合、Job Pod は起動できない |
+| アクセスモード | `ReadWriteMany` | User Pod と、複数のノードに配置される Job Pod が同時にマウントする |
+| User Pod でのマウントパス | `WORKSPACE_MOUNT_PATH` と一致する | §6.1 参照 |
+
 ---
 
 ## 5. Secret 設計
@@ -152,6 +165,7 @@ Submit API・Dispatcher・Watcher が共通で参照する。
 - `USER_NAMESPACE_LABEL` はサーバーコンポーネントのうち Submit API / Dispatcher の env には注入しない。Watcher は ResourceQuota 同期（[watcher.md](architecture/watcher.md) §1.3）で使用するため env に注入する。NetworkPolicy の `namespaceSelector` と cjobctl の `weight exclusive` コマンドも参照する
 - 各設定値の意味と設計根拠は [resources.md](architecture/resources.md) を参照
 - `LOG_BASE_DIR` のデフォルト値（`/home/jovyan/.cjob/logs`）は `WORKSPACE_MOUNT_PATH`（デフォルト `/home/jovyan`）配下のパスである。`WORKSPACE_MOUNT_PATH` を変更する場合は `LOG_BASE_DIR` も合わせて変更すること。`LOG_BASE_DIR` が `WORKSPACE_MOUNT_PATH` の外を指すとログが PVC に書き込まれず消失する
+- `WORKSPACE_MOUNT_PATH` は Job Pod で PVC をマウントするパスであり、User Pod（JupyterHub）で同じ PVC をマウントするパスと一致させること（§12 参照）。submit 時の `cwd` と環境変数（`PATH`・`VIRTUAL_ENV` など）は User Pod でのパスのまま Job Pod で再現され、CLI は `LOG_BASE_DIR` 配下のログを User Pod から直接読む。パスが異なると、作業ディレクトリ・仮想環境・ログを参照できない
 
 ### 6.2 各コンポーネントへの注入パターン
 
@@ -263,18 +277,37 @@ RUN apt-get update && apt-get install -y \
 
 ### 7.4 cjob CLI の配布
 
-`cjob` CLI は Rust 製シングルバイナリとして Submit API 経由で配布する。
-ビルド済みバイナリは `cjob-system` namespace の PVC（`cli-binary`）に配置し、Submit API がエンドポイント（`/v1/cli/version`、`/v1/cli/download`）として配信する。
-ユーザーは `cjob update` コマンドでセルフアップデートできる。
+`cjob` CLI は Rust 製シングルバイナリとして、次の 2 つの経路で配布する。
 
-初回インストール時はバイナリが存在しないため、管理者が直接配布するか、以下のように Submit API から取得する。
+| 経路 | 用途 |
+|---|---|
+| GitHub Releases（`cjob-linux-x86_64`） | 初回インストール。更新できなくなった場合などの再取得にも使える |
+| Submit API（`cjob update`） | インストール後の更新 |
+
+#### 初回インストール
+
+GitHub Releases から最新の安定版を取得する。
 
 ```bash
 mkdir -p /home/jovyan/.local/bin
-curl -L http://submit-api.cjob-system.svc.cluster.local:8080/v1/cli/download \
+curl -fL https://github.com/Shu-Tanaka-Group/research-cluster-job-system/releases/latest/download/cjob-linux-x86_64 \
   -o /home/jovyan/.local/bin/cjob
 chmod +x /home/jovyan/.local/bin/cjob
 ```
+
+User Pod から GitHub に接続できない環境では、Submit API から取得する。管理者が事前に `cjobctl cli deploy --release` でバイナリを配置しておく必要がある（§4.1 参照）。
+
+```bash
+mkdir -p /home/jovyan/.local/bin
+curl -fL http://submit-api.cjob-system.svc.cluster.local:8080/v1/cli/download \
+  -o /home/jovyan/.local/bin/cjob
+chmod +x /home/jovyan/.local/bin/cjob
+```
+
+#### 更新
+
+ビルド済みバイナリは `cjob-system` namespace の PVC（`cli-binary`）に配置し、Submit API がエンドポイント（`/v1/cli/version`、`/v1/cli/download`）として配信する。
+ユーザーは `cjob update` コマンドでセルフアップデートできる。
 
 #### CLI の環境変数
 
@@ -382,10 +415,10 @@ metadata:
 spec:
   hard:
     count/jobs.batch: "50"
-    requests.cpu: "300"
-    requests.memory: "1250Gi"
-    limits.cpu: "300"
-    limits.memory: "1250Gi"
+    requests.cpu: "360"
+    requests.memory: "1750Gi"
+    limits.cpu: "360"
+    limits.memory: "1750Gi"
     requests.nvidia.com/gpu: "4"
     limits.nvidia.com/gpu: "4"
 EOF
@@ -397,6 +430,8 @@ echo "Done: ns=${NS_NAME}, user=${USERNAME}"
 
 ## 12. JupyterHub 設定
 
+### ServiceAccount
+
 User Pod に `computing-user` ServiceAccount を付与するための KubeSpawner 設定。
 
 ```yaml
@@ -406,6 +441,27 @@ hub:
     KubeSpawner:
       service_account: computing-user
 ```
+
+### ユーザー作業用 PVC
+
+§4.2 の要件を満たすように、JupyterHub が作成する PVC を設定する。以下は Zero to JupyterHub の Helm チャートを使う場合の例である。
+
+```yaml
+# JupyterHub config.yaml
+singleuser:
+  storage:
+    homeMountPath: /home/jovyan        # WORKSPACE_MOUNT_PATH と一致させる
+    dynamic:
+      pvcNameTemplate: "{username}"
+      storageAccessModes: ["ReadWriteMany"]
+      storageClass: managed-nfs-storage  # ReadWriteMany に対応した StorageClass
+```
+
+- `pvcNameTemplate`: 未設定の場合は KubeSpawner の既定（`claim-{user_server}`）が使われ、PVC 名がユーザー名と一致しない。`{username}` は Kubernetes のリソース名に使える形へ変換された値であり、大文字や記号を含むユーザー名では元の名前と異なる場合がある。`cjob.io/username` には、実際に作成された PVC の名前と同じ値を設定する
+- `storageAccessModes`: 既定は `ReadWriteOnce` であるため、変更が必要である
+- `homeMountPath`: 既定は `/home/jovyan` であり、`WORKSPACE_MOUNT_PATH` のデフォルト値と一致する
+
+既に PVC を作成済みのユーザーには、これらの設定を変更しても反映されない場合がある。KubeSpawner は `remember_pvc_name` が有効なとき以前の PVC 名を使い続け、Kubernetes は作成済みの PVC のアクセスモードを変更できないためである。この場合は、要件を満たす PVC を用意してデータを移行する。
 
 ### Job Pod イメージの環境変数について
 

@@ -287,8 +287,8 @@ user-alice                     20.0           80.0        0.0        1         0
 
 ```
 Namespace      CPU (used/hard)   Memory (used/hard)   GPU (used/hard)   Jobs (used/hard)   Updated
-user-alice      20.0 / 300.0      80Gi / 1250Gi       0 / 4             3 / 50             2m ago
-user-bob       260.0 / 300.0     800Gi / 1250Gi       1 / 4            12 / 50             2m ago
+user-alice      20.0 / 360.0      80Gi / 1750Gi       0 / 4             3 / 50             2m ago
+user-bob       260.0 / 360.0     800Gi / 1750Gi       1 / 4            12 / 50             2m ago
 user-charlie   -                 -                    -                 -                   -
 ```
 
@@ -325,24 +325,24 @@ ClusterQueue は cluster-scoped リソースであり namespace で分離でき�
 ```
 === Node Resources ===
 NODE              FLAVOR      CPU (cores)   Memory (GiB)   GPU   Updated
-node-compute-01   cpu              64         256.0          0   2026-03-27 10:05:00
-node-compute-02   cpu              64         256.0          0   2026-03-27 10:05:00
-node-gpu-01       gpu-a100         32         128.0          4   2026-03-27 10:05:00
+node-compute-01   cpu             128         503.4          0   2026-03-27 10:05:00
+node-compute-02   cpu             128         503.4          0   2026-03-27 10:05:00
+node-gpu-01       gpu-a100        128         503.6          4   2026-03-27 10:05:00
 
 === Cluster Totals ===
-CPU:    160 cores (160000m)
-Memory: 640.0 GiB (655360 MiB)
+CPU:    384 cores (384000m)
+Memory: 1510.4 GiB (1546648 MiB)
 GPU:    4
 
 === Per-Flavor Totals (set-quota reference) ===
 FLAVOR      CPU (cores)   Memory (GiB)   GPU   DRF Weight
-cpu              128         512.0          0   1.0
-gpu-a100          32         128.0          4   2.0
+cpu              256        1006.8          0   1.0
+gpu-a100         128         503.6          4   2.0
 
 === Per-Flavor Max Node Allocatable ===
 FLAVOR      CPU (cores)   Memory (GiB)   GPU
-cpu               64         256.0          0
-gpu-a100          32         128.0          4
+cpu              128         503.4          0
+gpu-a100         128         503.6          4
 ```
 
 `Per-Flavor Totals` は `cjobctl cluster set-quota` のバリデーションが使用する値と一致する。CPU は各ノードの `cpu_millicores` を整数コアに切り下げてから合算（bin-packing 考慮）し、memory/GPU は単純合算。一方 `Cluster Totals` は全ノードの effective allocatable の合計（切り下げなし）を示す参考値である。Dispatcher の DRF 正規化は flavor ごとの容量を使うため（[dispatcher.md](dispatcher.md) §1.1 参照）、この値は使わない。`DRF Weight` は `cjobctl cluster set-drf-weight` で設定した値を表示する。
@@ -466,6 +466,7 @@ CLI 側で以下のバリデーションを行う:
 - 更新不可キー（`POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`）は拒否（DB 接続変更はインフラ作業が必要なため）
 - 値の型チェック:
   - 整数型キー: `i64` としてパース可能であること
+  - 実数型キー: `f64` としてパース可能であること
   - 真偽値型キー: `true` または `false`（大文字小文字不問、保存時は小文字に正規化）
   - JSON 型キー: 有効な JSON であること
   - 文字列型キー: 常に有効

@@ -122,19 +122,19 @@ CLI はこの API を呼ぶ薄いクライアントとして実装する。
 `flavor_quotas` テーブルにデータがない場合と、nominalQuota を数値に変換できない場合（[resources.md](resources.md) §3 参照）は、最大ノード allocatable のみでバリデーションする。sweep の上限（§2.1 参照）も同様に、allocatable 合計のみで判定する。
 
 ```json
-{ "detail": "Requested CPU (128) exceeds the maximum node capacity (64000m) for flavor 'cpu'" }
+{ "detail": "Requested CPU (200) exceeds the maximum node capacity (128000m) for flavor 'cpu'" }
 ```
 
 ```json
-{ "detail": "Requested memory (2Ti) exceeds the maximum node capacity (262144Mi) for flavor 'cpu'" }
+{ "detail": "Requested memory (2Ti) exceeds the maximum node capacity (515481Mi) for flavor 'cpu'" }
 ```
 
 ```json
-{ "detail": "Requested CPU (128) exceeds the quota (64000m) for flavor 'cpu'" }
+{ "detail": "Requested CPU (128) exceeds the quota (64000m) for flavor 'gpu-a100'" }
 ```
 
 ```json
-{ "detail": "Requested memory (2Ti) exceeds the quota (262144Mi) for flavor 'cpu'" }
+{ "detail": "Requested memory (2Ti) exceeds the quota (512000Mi) for flavor 'gpu-a100'" }
 ```
 
 `resources.gpu > 0` の場合、指定 flavor の `gpu_resource_name` が未設定（GPU なし flavor）なら 400 を返す。GPU ノードが登録されていなければ 400 を返す。要求 GPU が flavor の有効上限（`min(最大ノード GPU, nominalQuota GPU)`）を超える場合も 400 を返す。
@@ -259,7 +259,7 @@ CLI が受け付ける `_INDEX_` プレースホルダーは CLI クライアン
 ```
 
 ```json
-{ "detail": "parallelism × requested memory (819200Mi) exceeds the total memory (524288Mi) for flavor 'cpu'" }
+{ "detail": "parallelism × requested memory (1228800Mi) exceeds the total memory (1024000Mi) for flavor 'cpu'" }
 ```
 
 ```json
@@ -737,7 +737,7 @@ FOR NO KEY UPDATE;
 
 ```json
 {
-  "detail": "No jobs were modified because of validation errors\nJobs 3, 7: flavor 'cpu' does not support GPU\nJob 12: Requested CPU (64) exceeds the maximum node capacity (32000m) for flavor 'cpu'"
+  "detail": "No jobs were modified because of validation errors\nJobs 3, 7: flavor 'cpu' does not support GPU\nJob 12: Requested CPU (200) exceeds the maximum node capacity (128000m) for flavor 'cpu'"
 }
 ```
 
@@ -891,8 +891,8 @@ reset と投入（`POST /v1/jobs` / `POST /v1/sweep`）は、どちらも「確�
   "total_memory_mib_seconds": 269107200,
   "total_gpu_seconds": 0,
   "resource_quota": {
-    "hard_cpu_millicores": 300000,
-    "hard_memory_mib": 1280000,
+    "hard_cpu_millicores": 360000,
+    "hard_memory_mib": 1792000,
     "hard_gpu": 4,
     "hard_count": 50,
     "used_cpu_millicores": 280000,

@@ -140,6 +140,15 @@ cjob logs 3 --index 5
 cjob logs --follow 3 --index 5
 ```
 
+ログはホームディレクトリの `.cjob/logs/` 配下にファイルとして保存されています。エディタで開いたり、`grep` で検索したりするときは、次のパスを参照してください。
+
+| ジョブの種類 | 標準出力 | 標準エラー出力 |
+|---|---|---|
+| 通常のジョブ（`cjob add`） | `~/.cjob/logs/<job_id>/stdout.log` | `~/.cjob/logs/<job_id>/stderr.log` |
+| sweep のジョブ（`cjob sweep`） | `~/.cjob/logs/<job_id>/<番号>/stdout.log` | `~/.cjob/logs/<job_id>/<番号>/stderr.log` |
+
+管理者の設定によっては保存先が異なる場合があります。実際の保存先は、`cjob status <job_id>` の `log_dir` で確認できます。
+
 ### 2.7 一部のタスクが失敗した場合
 
 タスクが失敗しても、残りのタスクはそのまま実行されます。失敗したタスクは再試行されません。すべてのタスクが終わった時点で 1 つでも失敗があれば、ジョブの状態は `FAILED` になります。
@@ -272,7 +281,7 @@ cjob sweep -n 10 --image your-registry/cjob-cuda:2.2.0 -- python train.py --tria
 
 指定できるイメージは管理者が許可したものに限られます。許可されていないイメージや存在しないタグを指定した場合、ジョブの投入自体は成功しますが、実行開始時に失敗します。失敗の理由は `cjob status` の `last_error` で確認できます。存在しないタグを指定した場合は、イメージの取得をしばらく再試行するため、`FAILED` になるまで 10 分程度（管理者の設定による）かかります。
 
-> **注意**: 投入元とは異なるイメージでジョブを実行する場合、`${WORKSPACE_MOUNT_PATH}` 配下に作成した Python 仮想環境（venv）が使えるのは、そのイメージが投入元と同じ base から作られている場合に限られます。管理者が設定した flavor の既定イメージはこの条件を満たすように選ばれています。`--image` で自分でイメージを指定する場合は、venv を作り直す必要が生じることがあります。
+> **注意**: 投入元とは異なるイメージでジョブを実行する場合、ホームディレクトリ（`/home/jovyan`）配下に作成した Python 仮想環境（venv）が使えるのは、そのイメージが投入元と同じ base から作られている場合に限られます。管理者が設定した flavor の既定イメージはこの条件を満たすように選ばれています。`--image` で自分でイメージを指定する場合は、venv を作り直す必要が生じることがあります。
 
 ## 4. ジョブの実行を保留する（`cjob hold` / `cjob release`）
 
@@ -428,7 +437,7 @@ cjob set $(cjob list --status QUEUED --flavor cpu --format ids) --flavor cpu-sub
 $ cjob set 1-12 --flavor cpu
 Error: error (400 Bad Request): No jobs were modified because of validation errors
 Jobs 3, 7: flavor 'cpu' does not support GPU
-Job 12: Requested CPU (64) exceeds the maximum node capacity (32000m) for flavor 'cpu'
+Job 12: Requested CPU (200) exceeds the maximum node capacity (128000m) for flavor 'cpu'
 ```
 
 ## 6. プログラムが使う CPU コア数と `--cpu` の合わせ方
@@ -501,8 +510,8 @@ cjob sweep -n 50 --parallel 5 --cpu 4 -- python main.py --trial _INDEX_
 Resource Quota
 ──────────────────────────────────────────────────
   Resource       Used       Hard  Remaining    Use%
-  CPU           280.0      300.0       20.0   93.3%
-  Memory        800Gi     1250Gi      450Gi   64.0%
+  CPU           280.0      360.0       80.0   77.8%
+  Memory        800Gi     1750Gi      950Gi   45.7%
   GPU               1          4          3   25.0%
   Jobs             10         50         40   20.0%
 ```
