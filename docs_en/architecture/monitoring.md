@@ -58,7 +58,7 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO grafana_read
 
 ### 2.3 Verifying CJob Application Metrics Scraping
 
-The Submit API and Watcher expose Prometheus counter metrics. Configure scraping via Prometheus Operator's ServiceMonitor / PodMonitor.
+The Submit API, Watcher, and Dispatcher expose Prometheus counter metrics. Configure scraping via Prometheus Operator's ServiceMonitor / PodMonitor.
 
 | Component | Port | Path | Notes |
 |---|---|---|---|
@@ -71,7 +71,7 @@ The Submit API and Watcher expose Prometheus counter metrics. Configure scraping
 | Metric name | Type | Labels | Instrumentation point | Description |
 |---|---|---|---|---|
 | `cjob_jobs_submitted_total` | Counter | — | Submit API | Number of jobs submitted (incremented on successful `submit_job` / `submit_sweep`) |
-| `cjob_jobs_completed_total` | Counter | `status` | Watcher / Submit API | Number of completed jobs. `status` is `succeeded` / `failed` / `cancelled` |
+| `cjob_jobs_completed_total` | Counter | `status` | Watcher / Dispatcher / Submit API | Number of completed jobs. `status` is `succeeded` / `failed` / `cancelled` |
 | `cjob_jobs_unschedulable_requeued_total` | Counter | — | Watcher | Number of times the DISPATCHED stall guard requeued a job to QUEUED ([watcher.md](watcher.md) §3 Step 10). Sustained growth means there is a structural reason jobs cannot be placed on the cluster side |
 
 Instrumentation points for `cjob_jobs_completed_total`:
@@ -111,7 +111,7 @@ A summary row placed at the top of the dashboard. Allows understanding cluster s
 |---|---|---|---|---|
 | CPU Reservation Rate | Gauge | Prometheus | CPU reservation rate for cpu flavor (total job requests / quota limit) | green < 60%, yellow < 85%, red >= 85% |
 | CPU Sub Reservation Rate | Gauge | Prometheus | CPU reservation rate for cpu-sub flavor (total job requests / quota limit) | green < 60%, yellow < 85%, red >= 85% |
-| GPU Reservation Rate | Gauge | Prometheus | GPU reservation rate for gpu flavor (total job requests / quota limit) | green < 50%, yellow < 75%, red >= 75% |
+| GPU Reservation Rate | Gauge | Prometheus | GPU reservation rate for gpu-a100 flavor (total job requests / quota limit) | green < 50%, yellow < 75%, red >= 75% |
 | Jobs Awaiting Resource Allocation | Stat | PostgreSQL | Number of jobs in DB waiting for resource allocation (DISPATCHED) | green < 5, yellow < 20, red >= 20 |
 | Resource Allocation Wait (P50) | Stat | Prometheus | Median Kueue admission wait time (last 1 hour) | green < 60s, yellow < 300s, red >= 300s |
 
@@ -144,9 +144,9 @@ A summary row placed at the top of the dashboard. Allows understanding cluster s
 
 | Panel | Type | DataSource | Content |
 |---|---|---|---|
-| GPU Reservation Over Time | Time series | Prometheus | GPU reservation vs quota limit for gpu flavor |
-| GPU Node CPU Reservation | Time series | Prometheus | CPU reservation vs quota limit for gpu flavor |
-| GPU Node Memory Reservation | Time series | Prometheus | Memory reservation vs quota limit for gpu flavor (displayed in GiB) |
+| GPU Reservation Over Time | Time series | Prometheus | GPU reservation vs quota limit for gpu-a100 flavor |
+| GPU Node CPU Reservation | Time series | Prometheus | CPU reservation vs quota limit for gpu-a100 flavor |
+| GPU Node Memory Reservation | Time series | Prometheus | Memory reservation vs quota limit for gpu-a100 flavor (displayed in GiB) |
 
 #### Row 6: CPU Sub Flavor Details
 

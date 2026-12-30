@@ -566,7 +566,7 @@ integrations:
 
 #### CJob アプリケーションメトリクス
 
-Submit API と Watcher は Pod テンプレートに `prometheus.io/scrape` アノテーションを持つ。Annotation-based discovery を使用する Prometheus 環境ではこれだけで自動的に scrape される。
+Submit API・Watcher・Dispatcher は Pod テンプレートに `prometheus.io/scrape` アノテーションを持つ。Annotation-based discovery を使用する Prometheus 環境ではこれだけで自動的に scrape される。
 
 Prometheus Operator を使用する環境では、overlay の resources に `base/prometheus-operator` ディレクトリを追加する（`overlay-example/kustomization.yaml` 参照）。
 
@@ -574,6 +574,7 @@ Prometheus Operator を使用する環境では、overlay の resources に `bas
 |---|---|---|---|---|
 | ServiceMonitor `submit-api` | `prometheus-operator/servicemonitor-submit-api.yaml` | Submit API Service | `http` (8080) | `/metrics` |
 | PodMonitor `watcher` | `prometheus-operator/podmonitor-watcher.yaml` | Watcher Pod | `metrics` (9090) | `/metrics` |
+| PodMonitor `dispatcher` | `prometheus-operator/podmonitor-dispatcher.yaml` | Dispatcher Pod | `metrics` (9090) | `/metrics` |
 
 Prometheus Operator の `serviceMonitorNamespaceSelector` / `podMonitorNamespaceSelector` が `cjob-system` namespace を監視対象に含んでいることを確認する。
 

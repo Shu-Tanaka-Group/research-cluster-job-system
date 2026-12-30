@@ -561,7 +561,7 @@ integrations:
 
 #### CJob Application Metrics
 
-Submit API and Watcher have `prometheus.io/scrape` annotations in their Pod templates. In Prometheus environments using annotation-based discovery, this alone enables automatic scraping.
+Submit API, Watcher, and Dispatcher have `prometheus.io/scrape` annotations in their Pod templates. In Prometheus environments using annotation-based discovery, this alone enables automatic scraping.
 
 In environments using Prometheus Operator, add the `base/prometheus-operator` directory to the overlay resources (see `overlay-example/kustomization.yaml`).
 
@@ -569,6 +569,7 @@ In environments using Prometheus Operator, add the `base/prometheus-operator` di
 |---|---|---|---|---|
 | ServiceMonitor `submit-api` | `prometheus-operator/servicemonitor-submit-api.yaml` | Submit API Service | `http` (8080) | `/metrics` |
 | PodMonitor `watcher` | `prometheus-operator/podmonitor-watcher.yaml` | Watcher Pod | `metrics` (9090) | `/metrics` |
+| PodMonitor `dispatcher` | `prometheus-operator/podmonitor-dispatcher.yaml` | Dispatcher Pod | `metrics` (9090) | `/metrics` |
 
 Verify that Prometheus Operator's `serviceMonitorNamespaceSelector` / `podMonitorNamespaceSelector` includes the `cjob-system` namespace in its monitoring targets.
 
