@@ -237,7 +237,7 @@ flavor 既定イメージを設定する場合は次の 2 点を満たすこと�
 | HPC 系ツール | openmpi-bin | MPI ジョブへの対応 |
 | 基本ツール | git curl wget vim | 作業用 |
 
-含めないもの：`cjob` CLI（Submit API 経由で `cjob update` により配布）・ユーザーの Python パッケージ（各自が `/home/jovyan` 配下で venv を管理）・CUDA / GPU ドライバ（初期スコープ外）・Jupyter 本体（JupyterHub 側が管理）。
+含めないもの：`cjob` CLI（Submit API 経由で `cjob update` により配布）・ユーザーの Python パッケージ（各自が `/home/jovyan` 配下で venv を管理）・CUDA ランタイム（必要なジョブには、CUDA ランタイムを含むイメージを flavor 既定イメージまたは `--image` で指定する。§7.1）・GPU ドライバ（ノード側が提供する）・Jupyter 本体（JupyterHub 側が管理）。
 
 ### 7.3 Dockerfile
 
@@ -566,7 +566,7 @@ integrations:
 
 #### CJob アプリケーションメトリクス
 
-Submit API と Watcher は Pod テンプレートに `prometheus.io/scrape` アノテーションを持つ。Annotation-based discovery を使用する Prometheus 環境ではこれだけで自動的に scrape される。
+Submit API・Watcher・Dispatcher は Pod テンプレートに `prometheus.io/scrape` アノテーションを持つ。Annotation-based discovery を使用する Prometheus 環境ではこれだけで自動的に scrape される。
 
 Prometheus Operator を使用する環境では、overlay の resources に `base/prometheus-operator` ディレクトリを追加する（`overlay-example/kustomization.yaml` 参照）。
 
@@ -574,6 +574,7 @@ Prometheus Operator を使用する環境では、overlay の resources に `bas
 |---|---|---|---|---|
 | ServiceMonitor `submit-api` | `prometheus-operator/servicemonitor-submit-api.yaml` | Submit API Service | `http` (8080) | `/metrics` |
 | PodMonitor `watcher` | `prometheus-operator/podmonitor-watcher.yaml` | Watcher Pod | `metrics` (9090) | `/metrics` |
+| PodMonitor `dispatcher` | `prometheus-operator/podmonitor-dispatcher.yaml` | Dispatcher Pod | `metrics` (9090) | `/metrics` |
 
 Prometheus Operator の `serviceMonitorNamespaceSelector` / `podMonitorNamespaceSelector` が `cjob-system` namespace を監視対象に含んでいることを確認する。
 
@@ -749,10 +750,10 @@ cjobctl config set RESOURCE_FLAVORS --from-file flavors.json
 kubectl edit configmap cjob-config -n cjob-system
 ```
 
-`RESOURCE_FLAVORS` の JSON 配列に新しい flavor 定義を追加する。GPU を持つ flavor は `gpu_resource_name` を指定する。`kubectl edit` で直接編集した場合は `cjobctl config set` の構造バリデーション（[resources.md](architecture/resources.md) の「`RESOURCE_FLAVORS` のスキーマ制約」）を通らないため、未知フィールドを含む定義はコンポーネントの再起動時に初めて起動失敗として表面化する。
+`RESOURCE_FLAVORS` の JSON 配列に新しい flavor 定義を追加する。GPU を持つ flavor は `gpu_resource_name` を指定する。その flavor のジョブを投入 Pod とは別のイメージで実行する場合は `image` を指定する（設定前の確認事項は [operations.md](operations.md) §8.4.1 を参照）。`kubectl edit` で直接編集した場合は `cjobctl config set` の構造バリデーション（[resources.md](architecture/resources.md) の「`RESOURCE_FLAVORS` のスキーマ制約」）を通らないため、未知フィールドを含む定義はコンポーネントの再起動時に初めて起動失敗として表面化する。
 
 ```json
-{"name": "gpu-h100", "label_selector": "cjob.io/flavor=gpu-h100", "gpu_resource_name": "nvidia.com/gpu"}
+{"name": "gpu-h100", "label_selector": "cjob.io/flavor=gpu-h100", "gpu_resource_name": "nvidia.com/gpu", "image": "your-registry/cjob-cuda:2.1.0"}
 ```
 
 #### 5. コンポーネントを再起動する

@@ -170,7 +170,7 @@ Job Pod のコマンドを tee でラップし、stdout / stderr を PVC 上に�
 #### 設計方針
 
 - **Kueue の ResourceFlavor 機構を活用する**: 各 flavor は Kueue の `ResourceFlavor` オブジェクトに対応し、`nodeLabels` によって対象ノードが決定される。Dispatcher は flavor の `label_selector` を K8s Job の `nodeSelector` として設定し、Kueue がそれにマッチする ResourceFlavor を選択してノードにスケジュールする
-- **flavor 定義は設定で管理する**: ConfigMap `RESOURCE_FLAVORS` に JSON 配列として定義する。各 flavor は名前（`name`）、ノード選択用ラベルセレクタ（`label_selector`）、GPU リソース名（`gpu_resource_name`、任意）を持つ。flavor の追加・変更はコード変更なしに設定変更のみで対応できる
+- **flavor 定義は設定で管理する**: ConfigMap `RESOURCE_FLAVORS` に JSON 配列として定義する。各 flavor は名前（`name`）、ノード選択用ラベルセレクタ（`label_selector`）、GPU リソース名（`gpu_resource_name`、任意）、既定コンテナイメージ（`image`、任意）を持つ。flavor の追加・変更はコード変更なしに設定変更のみで対応できる
 - **ユーザーは `--flavor` オプションで指定する**: `cjob add --flavor gpu-a100 --gpu 1 -- python train.py` のように実行先 flavor を指定する。省略時は `DEFAULT_FLAVOR`（デフォルト: `cpu`）が使用される
 - **バリデーションは flavor 単位で行う**: Submit API はジョブのリソース要求を指定 flavor 内のノードに限定して検証する。flavor にないリソース（CPU flavor への GPU 要求など）は拒否する
 - **GPU リソース名は flavor ごとに定義する**: `nvidia.com/gpu`（NVIDIA）、`amd.com/gpu`（AMD）など、異なるベンダーの GPU リソース名を flavor 定義の `gpu_resource_name` で指定する。Dispatcher は K8s Job マニフェスト生成時にこの値を使用する
@@ -181,8 +181,8 @@ Job Pod のコマンドを tee でラップし、stdout / stderr を PVC 上に�
 ```json
 [
   {"name": "cpu", "label_selector": "cjob.io/flavor=cpu"},
-  {"name": "gpu-a100", "label_selector": "cjob.io/flavor=gpu-a100", "gpu_resource_name": "nvidia.com/gpu"},
-  {"name": "gpu-h100", "label_selector": "cjob.io/flavor=gpu-h100", "gpu_resource_name": "nvidia.com/gpu"}
+  {"name": "gpu-a100", "label_selector": "cjob.io/flavor=gpu-a100", "gpu_resource_name": "nvidia.com/gpu", "image": "your-registry/cjob-cuda:2.1.0"},
+  {"name": "gpu-h100", "label_selector": "cjob.io/flavor=gpu-h100", "gpu_resource_name": "nvidia.com/gpu", "image": "your-registry/cjob-cuda:2.1.0"}
 ]
 ```
 
@@ -257,7 +257,7 @@ PostgreSQL を定期スキャンして QUEUED ジョブを選択し、Kubernetes
 Kubernetes API を定期監視し、Job / Pod の実行状態を PostgreSQL に反映する。RUNNING / SUCCEEDED / FAILED への遷移検知・制限時間の強制・DISPATCHED のまま滞留したジョブの差し戻し（滞留ガード）・イメージ pull 失敗の検知・CANCELLED ジョブの K8s Job 削除・reset 時の DELETING クリーンアップを担う。Dispatcher と同じく Replica 1 固定。
 
 **Kubernetes Job / Job Pod**
-Dispatcher が作成する実行単位。Job Pod はユーザーの投入時の環境（image・cwd・env・command）を再現して実行し、stdout / stderr を PVC 上のログディレクトリに書き出す。User Pod と同一 image を使用する。
+Dispatcher が作成する実行単位。Job Pod はユーザーの投入時の環境（cwd・env・command）を再現して実行し、stdout / stderr を PVC 上のログディレクトリに書き出す。image は、Submit API が `--image` > flavor 既定イメージ > 投入 Pod のイメージの順で解決した値（`jobs.image`）を使用する（[api.md](api.md) §2.2 参照）。
 
 **Kueue**
 Kubernetes Job の admission 制御を担う。ClusterQueue でクラスタ全体のリソース上限を管理し、BestEffortFIFO により空きリソースをユーザー間で公平に利用できるようにする。preemption は無効化しており実行中ジョブを強制終了しない。

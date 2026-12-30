@@ -56,7 +56,7 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO grafana_read
 
 ### 2.3 CJob アプリケーションメトリクスの scrape 確認
 
-Submit API と Watcher は Prometheus カウンターメトリクスを提供する。Prometheus Operator の ServiceMonitor / PodMonitor で scrape を設定する。
+Submit API・Watcher・Dispatcher は Prometheus カウンターメトリクスを提供する。Prometheus Operator の ServiceMonitor / PodMonitor で scrape を設定する。
 
 | コンポーネント | ポート | パス | 備考 |
 |---|---|---|---|
@@ -69,7 +69,7 @@ Submit API と Watcher は Prometheus カウンターメトリクスを提供す
 | メトリクス名 | 型 | ラベル | 計装箇所 | 説明 |
 |---|---|---|---|---|
 | `cjob_jobs_submitted_total` | Counter | — | Submit API | ジョブ投入数（`submit_job` / `submit_sweep` 成功時に increment） |
-| `cjob_jobs_completed_total` | Counter | `status` | Watcher / Submit API | ジョブ完了数。`status` は `succeeded` / `failed` / `cancelled` |
+| `cjob_jobs_completed_total` | Counter | `status` | Watcher / Dispatcher / Submit API | ジョブ完了数。`status` は `succeeded` / `failed` / `cancelled` |
 | `cjob_jobs_unschedulable_requeued_total` | Counter | — | Watcher | DISPATCHED 滞留ガードがジョブを QUEUED に差し戻した回数（[watcher.md](watcher.md) §3 ステップ 10）。増加が続く場合はクラスタ側に配置不能の構造的要因がある |
 
 `cjob_jobs_completed_total` の計装箇所:
@@ -109,7 +109,7 @@ kubectl apply --server-side -f https://github.com/kubernetes-sigs/kueue/releases
 |---|---|---|---|---|
 | CPU 予約率 | Gauge | Prometheus | cpu の CPU 予約率（ジョブ要求合計 / クォータ上限） | green < 60%, yellow < 85%, red >= 85% |
 | CPU Sub 予約率 | Gauge | Prometheus | cpu-sub の CPU 予約率（ジョブ要求合計 / クォータ上限） | green < 60%, yellow < 85%, red >= 85% |
-| GPU 予約率 | Gauge | Prometheus | gpu の GPU 予約率（ジョブ要求合計 / クォータ上限） | green < 50%, yellow < 75%, red >= 75% |
+| GPU 予約率 | Gauge | Prometheus | gpu-a100 の GPU 予約率（ジョブ要求合計 / クォータ上限） | green < 50%, yellow < 75%, red >= 75% |
 | リソース割当待ちジョブ数 | Stat | PostgreSQL | DB 上でリソース割当を待っているジョブ数（DISPATCHED） | green < 5, yellow < 20, red >= 20 |
 | リソース割当待ち (P50) | Stat | Prometheus | Kueue の admission wait time の中央値（直近 1 時間） | green < 60s, yellow < 300s, red >= 300s |
 
@@ -142,9 +142,9 @@ kubectl apply --server-side -f https://github.com/kubernetes-sigs/kueue/releases
 
 | Panel | Type | DataSource | 内容 |
 |---|---|---|---|
-| GPU 予約量の推移 | Time series | Prometheus | gpu の GPU 予約量 vs クォータ上限 |
-| GPU ノード CPU 予約量 | Time series | Prometheus | gpu の CPU 予約量 vs クォータ上限 |
-| GPU ノード メモリ予約量 | Time series | Prometheus | gpu のメモリ予約量 vs クォータ上限（GiB 表示） |
+| GPU 予約量の推移 | Time series | Prometheus | gpu-a100 の GPU 予約量 vs クォータ上限 |
+| GPU ノード CPU 予約量 | Time series | Prometheus | gpu-a100 の CPU 予約量 vs クォータ上限 |
+| GPU ノード メモリ予約量 | Time series | Prometheus | gpu-a100 のメモリ予約量 vs クォータ上限（GiB 表示） |
 
 #### Row 6: CPU Sub Flavor の詳細
 

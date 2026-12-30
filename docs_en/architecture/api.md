@@ -3,11 +3,11 @@
 # API Design
 
 The CLI is implemented as a thin client that calls this API.
-All endpoints perform authentication and authorization via ServiceAccount JWT (see [auth_policy.md](../auth_policy.md) for details).
+All endpoints except `GET /v1/flavors`, `GET /v1/cli/*`, and the paths outside `/v1` (`/healthz`, `/metrics`, `/docs`, `/redoc`, `/openapi.json`) perform authentication and authorization via ServiceAccount JWT (see [auth_policy.md](../auth_policy.md) for details; §7.3 of the same document lists the endpoints that do not require authentication and the reasons).
 
 ## 1. Common Error Response Specification
 
-The following errors may occur across all endpoints.
+The following errors may occur in common across multiple endpoints. 401 and 403 occur only in endpoints that require authentication.
 
 | HTTP Status | Trigger Condition | Response Body Example |
 |---|---|---|
@@ -25,7 +25,7 @@ The following errors may occur across all endpoints.
 
 **403 policy**: Returned when JWT authentication succeeds but the namespace lacks the `cjob.io/username` annotation and cannot be recognized as a CJob user.
 
-**Rate limiting policy**: Since the Submit API calls the K8s TokenReview API for each request, large numbers of requests can put load on the K8s API server. However, the Submit API's own CPU/memory limits (500m / 512Mi) effectively serve as throughput caps, so explicit rate limiting is deemed unnecessary at the current scale (approximately 10 users). If the number of users grows to several dozen or more, consider per-namespace rate limiting using `slowapi` or similar.
+**Rate limiting policy**: Since the Submit API calls the K8s TokenReview API for each request that requires authentication, large numbers of requests can put load on the K8s API server. However, the Submit API's own CPU/memory limits (500m / 512Mi) effectively serve as throughput caps, so explicit rate limiting is deemed unnecessary at the current scale (approximately 10 users). If the number of users grows to several dozen or more, consider per-namespace rate limiting using `slowapi` or similar.
 
 ## 2. POST /v1/jobs
 

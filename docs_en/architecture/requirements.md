@@ -10,11 +10,12 @@ The main features provided by this system are as follows.
 
 - Submit shell commands as jobs
 - Submit parameter sweeps as jobs (parallel execution via Indexed Job)
+- Specify the container image that runs a job (when omitted, the flavor default image or the submitting Pod's image is used)
 - View a list of submitted jobs
 - Check the status of individual jobs
 - Cancel jobs
 - Hold and release job execution (individual, bulk, or all)
-- Modify parameters of submitted jobs (for jobs in QUEUED / HELD state, flavor, CPU, memory, GPU, and execution time limit can be changed)
+- Modify parameters of submitted jobs (for jobs in QUEUED / HELD state, flavor, CPU, memory, GPU, execution time limit, and container image can be changed)
 - Delete completed jobs (individual or bulk)
 - View job logs (including real-time tracking)
 - Check own resource usage (daily CPU, memory, and GPU consumption; remaining ResourceQuota for the namespace)
