@@ -428,7 +428,7 @@ cjob set $(cjob list --status QUEUED --flavor cpu --format ids) --flavor cpu-sub
 $ cjob set 1-12 --flavor cpu
 Error: error (400 Bad Request): No jobs were modified because of validation errors
 Jobs 3, 7: flavor 'cpu' does not support GPU
-Job 12: Requested CPU (64) exceeds the maximum node capacity (32000m) for flavor 'cpu'
+Job 12: Requested CPU (200) exceeds the maximum node capacity (128000m) for flavor 'cpu'
 ```
 
 ## 6. プログラムが使う CPU コア数と `--cpu` の合わせ方
@@ -501,8 +501,8 @@ cjob sweep -n 50 --parallel 5 --cpu 4 -- python main.py --trial _INDEX_
 Resource Quota
 ──────────────────────────────────────────────────
   Resource       Used       Hard  Remaining    Use%
-  CPU           280.0      300.0       20.0   93.3%
-  Memory        800Gi     1250Gi      450Gi   64.0%
+  CPU           280.0      360.0       80.0   77.8%
+  Memory        800Gi     1750Gi      950Gi   45.7%
   GPU               1          4          3   25.0%
   Jobs             10         50         40   20.0%
 ```

@@ -259,7 +259,7 @@ WHERE usage_date <= CURRENT_DATE - :retention_days;
 - **jobs テーブルと独立**: FK を持たないため、`cjob reset` の `DELETE FROM jobs` に影響されない
 - **日別に分割**: スライディングウィンドウにより、一括リセットの断崖（リセット直後に全員の消費量が 0 になる問題）を解消する。毎日、最も古い日が自然に脱落するため、消費量の変化が滑らかになる
 - **リソース種別ごとにカラムを分離**: CPU・メモリ・GPU の消費パターンが異なるため、Dispatcher が重み付けを柔軟に設定できるよう分離する
-- **BIGINT の十分性**: `time_limit_seconds`（最大 604800）× `cpu_millicores`（最大 300000）でも 1 日あたり最大約 1.8 × 10^11。BIGINT（最大 9.2 × 10^18）で十分
+- **BIGINT の十分性**: `time_limit_seconds`（最大 604800）× `cpu_millicores`（最大 360000）でも 1 日あたり最大約 2.2 × 10^11。BIGINT（最大 9.2 × 10^18）で十分
 - **flavor 列**: DRF 計算で flavor ごとに独立して dominant share を算出するため、flavor 単位で消費量を分離して記録する。`drf_weight` は記録時ではなく計算時に適用することで、weight 変更が既存の履歴データに即座に反映される
 - **保持期間の分離**: `USAGE_RETENTION_DAYS` を `FAIR_SHARE_WINDOW_DAYS` と別のキーにすることで、DRF 以外の用途（利用統計等）で消費量データを参照する際に、より長い期間のデータを保持できる。ただし `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` を満たす必要がある（§5.4 参照）
 - **行数の見積もり**: namespace 数 × ウィンドウ日数 × flavor 数。20 namespace × 7 日 × 3 flavor = 420 行程度であり、集計クエリのコストは無視できる

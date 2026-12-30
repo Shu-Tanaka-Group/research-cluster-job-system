@@ -382,10 +382,10 @@ metadata:
 spec:
   hard:
     count/jobs.batch: "50"
-    requests.cpu: "300"
-    requests.memory: "1250Gi"
-    limits.cpu: "300"
-    limits.memory: "1250Gi"
+    requests.cpu: "360"
+    requests.memory: "1750Gi"
+    limits.cpu: "360"
+    limits.memory: "1750Gi"
     requests.nvidia.com/gpu: "4"
     limits.nvidia.com/gpu: "4"
 EOF

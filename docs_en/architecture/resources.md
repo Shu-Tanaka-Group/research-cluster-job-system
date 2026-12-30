@@ -12,7 +12,7 @@ The policy allows a single user to use all cores if resources are available, wit
 ResourceQuota functions not as an equal distribution mechanism, but as a safety net to prevent unintended unlimited consumption due to bugs or similar issues.
 
 Configuration rationale:
-- CPU / memory: Set slightly larger than the cluster total and rely on Kueue's admission control. Includes headroom for Job Pods (up to dispatch_limit) plus other compute resources the user is using (e.g., job submission Pods and data analysis Pods).
+- CPU / memory: Set to the sum of the nominalQuota of all flavors plus the amount for Pods that do not go through Kueue (e.g., job submission Pods and data analysis Pods), and leave the control of Job Pods to Kueue's admission. With a value below the sum, a single user cannot use all cores even when resources are available. The example below is the sum of the nominalQuota in [kueue.md](kueue.md) §2 (256 cores / 1000Gi for `cpu` and 64 cores / 500Gi for `gpu-a100`), which is 320 cores / 1500Gi, plus 40 cores / 250Gi.
 - Job count: Set taking into account dispatch_limit(32) and `ttlSecondsAfterFinished`(300 seconds = 5 minutes). Since SUCCEEDED/FAILED K8s Jobs remain until TTL expires, except those the Watcher deletes on the transition to FAILED (time limit exceeded and image pull failure, [watcher.md](watcher.md) §3 Steps 9 and 11), the quota is set with enough margin so that the sum of running jobs (max 32) and completed jobs within the TTL window does not exceed the ResourceQuota → 50. With the shortened TTL, the probability of reaching the quota in normal operation is extremely low. Because the sweep feature (capable of running hundreds to thousands of tasks in a single Job) is available, limiting the number of Jobs does not practically limit computational capacity.
 - GPU: Set according to the total number of GPUs on GPU nodes. Setting to `"0"` prevents that user from running GPU jobs. Set to `"0"` or omit the GPU-related entries for users who do not use GPUs.
 
@@ -25,10 +25,10 @@ metadata:
 spec:
   hard:
     count/jobs.batch: "50"
-    requests.cpu: "300"
-    requests.memory: "1250Gi"
-    limits.cpu: "300"
-    limits.memory: "1250Gi"
+    requests.cpu: "360"
+    requests.memory: "1750Gi"
+    limits.cpu: "360"
+    limits.memory: "1750Gi"
     requests.nvidia.com/gpu: "4"
     limits.nvidia.com/gpu: "4"
 ```
@@ -70,10 +70,10 @@ Why `count/jobs.batch` is set to 50: Even when operating within the dispatch_bud
 
 | Limit | Location | Value | Manager | Scope | Target |
 |---|---|---|---|---|---|
-| ResourceQuota `requests.cpu` / `limits.cpu` | ResourceQuota (user namespace) | 300 | Kubernetes | Per user | Total upper limit of CPU that all Pods in the namespace (Job Pods + User Pods) can request and use. |
-| ResourceQuota `requests.memory` / `limits.memory` | ResourceQuota (user namespace) | 1250Gi | Kubernetes | Per user | Total upper limit of memory that all Pods in the namespace can request and use. |
-| ClusterQueue `nominalQuota` CPU | ClusterQueue | 256 | Kueue | Cluster-wide | Cluster-wide CPU limit that Kueue allocates to Job Pods. Shared across users. |
-| ClusterQueue `nominalQuota` memory | ClusterQueue | 1000Gi | Kueue | Cluster-wide | Cluster-wide memory limit that Kueue allocates to Job Pods. Shared across users. |
+| ResourceQuota `requests.cpu` / `limits.cpu` | ResourceQuota (user namespace) | 360 | Kubernetes | Per user | Total upper limit of CPU that all Pods in the namespace (Job Pods + User Pods) can request and use. |
+| ResourceQuota `requests.memory` / `limits.memory` | ResourceQuota (user namespace) | 1750Gi | Kubernetes | Per user | Total upper limit of memory that all Pods in the namespace can request and use. |
+| ClusterQueue `nominalQuota` CPU | ClusterQueue | `cpu`: 256, `gpu-a100`: 64 | Kueue | Per flavor | Total upper limit of CPU that Kueue allocates to Job Pods of the flavor. Shared across users. |
+| ClusterQueue `nominalQuota` memory | ClusterQueue | `cpu`: 1000Gi, `gpu-a100`: 500Gi | Kueue | Per flavor | Total upper limit of memory that Kueue allocates to Job Pods of the flavor. Shared across users. |
 | `CPU_LIMIT_BUFFER_MULTIPLIER` | ConfigMap | 1.0 | Dispatcher | Per job | Multiplier applied to the CPU limit. At `1.0`, request == limit (default). Setting to e.g. `1.05` sets the CPU limit to 1.05× the request, reducing CFS throttling from system processes. The request is not changed. |
 
 Difference between ResourceQuota and ClusterQueue nominalQuota: ResourceQuota is an upper limit for all Pods in the namespace including User Pods (a safety net to prevent unlimited consumption due to bugs). ClusterQueue nominalQuota is the limit Kueue uses to decide Job Pod admission and controls the actual execution scheduling. User Pods do not go through Kueue and are not subject to ClusterQueue control.

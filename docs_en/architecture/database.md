@@ -261,7 +261,7 @@ WHERE usage_date <= CURRENT_DATE - :retention_days;
 - **Independence from jobs table**: No FK, so unaffected by `cjob reset`'s `DELETE FROM jobs`
 - **Daily partitioning**: The sliding window eliminates the sudden cliff of a bulk reset (the problem where everyone's consumption becomes 0 immediately after a reset). Each day, the oldest day naturally drops out, smoothing consumption changes
 - **Separate columns per resource type**: CPU, memory, and GPU have different consumption patterns, so they are separated to allow the Dispatcher to set weights flexibly
-- **BIGINT sufficiency**: Even `time_limit_seconds` (max 604800) × `cpu_millicores` (max 300000) gives at most approximately 1.8 × 10^11 per day. BIGINT (max 9.2 × 10^18) is sufficient
+- **BIGINT sufficiency**: Even `time_limit_seconds` (max 604800) × `cpu_millicores` (max 360000) gives at most approximately 2.2 × 10^11 per day. BIGINT (max 9.2 × 10^18) is sufficient
 - **flavor column**: DRF calculation independently computes dominant share per flavor, so consumption is recorded separately per flavor. `drf_weight` is applied at calculation time rather than at recording time, so weight changes immediately reflect in existing historical data
 - **Separate retention period**: Making `USAGE_RETENTION_DAYS` a separate key from `FAIR_SHARE_WINDOW_DAYS` allows longer retention of consumption data for use cases beyond DRF (usage statistics, etc.). However, `USAGE_RETENTION_DAYS >= FAIR_SHARE_WINDOW_DAYS` must be satisfied (see §5.4)
 - **Row count estimate**: namespace count × window days × flavor count. Approximately 20 namespaces × 7 days × 3 flavors = ~420 rows, making aggregation query cost negligible

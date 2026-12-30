@@ -931,8 +931,8 @@ $ cjob usage
 Resource Quota
 ──────────────────────────────────────────────────
   Resource       Used       Hard  Remaining    Use%
-  CPU           280.0      300.0       20.0   93.3%
-  Memory        800Gi     1250Gi      450Gi   64.0%
+  CPU           280.0      360.0       80.0   77.8%
+  Memory        800Gi     1750Gi      950Gi   45.7%
   GPU               1          4          3   25.0%
   Jobs             10         50         40   20.0%
 
