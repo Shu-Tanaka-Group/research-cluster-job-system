@@ -277,18 +277,37 @@ RUN apt-get update && apt-get install -y \
 
 ### 7.4 cjob CLI の配布
 
-`cjob` CLI は Rust 製シングルバイナリとして Submit API 経由で配布する。
-ビルド済みバイナリは `cjob-system` namespace の PVC（`cli-binary`）に配置し、Submit API がエンドポイント（`/v1/cli/version`、`/v1/cli/download`）として配信する。
-ユーザーは `cjob update` コマンドでセルフアップデートできる。
+`cjob` CLI は Rust 製シングルバイナリとして、次の 2 つの経路で配布する。
 
-初回インストール時はバイナリが存在しないため、管理者が直接配布するか、以下のように Submit API から取得する。
+| 経路 | 用途 |
+|---|---|
+| GitHub Releases（`cjob-linux-x86_64`） | 初回インストール。更新できなくなった場合などの再取得にも使える |
+| Submit API（`cjob update`） | インストール後の更新 |
+
+#### 初回インストール
+
+GitHub Releases から最新の安定版を取得する。
 
 ```bash
 mkdir -p /home/jovyan/.local/bin
-curl -L http://submit-api.cjob-system.svc.cluster.local:8080/v1/cli/download \
+curl -fL https://github.com/Shu-Tanaka-Group/research-cluster-job-system/releases/latest/download/cjob-linux-x86_64 \
   -o /home/jovyan/.local/bin/cjob
 chmod +x /home/jovyan/.local/bin/cjob
 ```
+
+User Pod から GitHub に接続できない環境では、Submit API から取得する。管理者が事前に `cjobctl cli deploy --release` でバイナリを配置しておく必要がある（§4.1 参照）。
+
+```bash
+mkdir -p /home/jovyan/.local/bin
+curl -fL http://submit-api.cjob-system.svc.cluster.local:8080/v1/cli/download \
+  -o /home/jovyan/.local/bin/cjob
+chmod +x /home/jovyan/.local/bin/cjob
+```
+
+#### 更新
+
+ビルド済みバイナリは `cjob-system` namespace の PVC（`cli-binary`）に配置し、Submit API がエンドポイント（`/v1/cli/version`、`/v1/cli/download`）として配信する。
+ユーザーは `cjob update` コマンドでセルフアップデートできる。
 
 #### CLI の環境変数
 

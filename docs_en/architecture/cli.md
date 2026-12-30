@@ -965,13 +965,13 @@ Manages CLI binary versioning and updates. Binaries are distributed via the Subm
 
 1. Get the latest stable version (contents of the `latest` file) with `GET /v1/cli/version`
 2. Compare with the local CLI version (shown by `--version`)
-3. If it's the same version, display "Already up to date" and exit
+3. If it's the same version, display `Already up to date (<version>)` and exit
 4. If a newer version is available:
    1. Display confirmation prompt (skippable with `--yes`)
    2. Download binary with `GET /v1/cli/download?version=<version>`
    3. Replace the current executable with the new binary (temporary file + atomic rename)
    4. Grant execute permission (`0o755`) to the file after replacement
-   5. Display update complete message
+   5. Display `Update complete. (<version>)`
 
 ### With `--pre`
 

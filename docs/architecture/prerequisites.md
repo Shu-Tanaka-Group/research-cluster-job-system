@@ -21,7 +21,7 @@
 - **ジョブを実行する Pod の image は、既定ではジョブ投入を行う Pod と同じものを使う**。flavor に既定イメージが設定されている場合、およびユーザーが `cjob add --image` で明示指定した場合はそれが優先される（§2.1 参照）
 - 投入 Pod の image は User Pod の環境変数 `CJOB_IMAGE` から自動取得し、未設定の場合は `JUPYTER_IMAGE` にフォールバックする（JupyterHub 環境との後方互換）。両方未設定でも、flavor 既定イメージまたは `--image` で解決できればジョブは投入できる
 - JupyterHub の User Pod には `JUPYTER_IMAGE` に現在のコンテナイメージ名が設定されている
-- `cjob` CLI は Rust で実装したシングルバイナリとして GitHub Releases で配布する
+- `cjob` CLI は Rust で実装したシングルバイナリとして配布する。初回は GitHub Releases から取得し、以降は `cjob update` で Submit API から取得して更新する（[deployment.md](../deployment.md) §7.4 参照）
 - ユーザーは CLI バイナリを各自のホームディレクトリ（例: `/home/jovyan/.local/bin/`）に配置する
 - CLI は image には含めない
 - ベース OS は任意（`/bin/bash` が利用可能であること。例: Ubuntu 24.04）

@@ -23,7 +23,7 @@ This system is built on the following assumptions.
 - **By default, the Pod that executes jobs uses the same image as the Pod that submits them.** When the flavor has a default image set, or when the user specifies one explicitly with `cjob add --image`, that takes precedence (see §2.1)
 - The submitting Pod's image is automatically obtained from the User Pod's environment variable `CJOB_IMAGE`, falling back to `JUPYTER_IMAGE` if it is not set (for backward compatibility with JupyterHub environments). Even when both are unset, jobs can be submitted as long as the image can be resolved from the flavor default image or `--image`
 - JupyterHub User Pods have `JUPYTER_IMAGE` set to the current container image name
-- The `cjob` CLI is implemented in Rust as a single binary and distributed via GitHub Releases
+- The `cjob` CLI is implemented in Rust and distributed as a single binary. Users obtain it from GitHub Releases the first time, and afterwards update it from the Submit API with `cjob update` (see [deployment.md](../deployment.md) §7.4)
 - Users place the CLI binary in their own home directory (e.g., `/home/jovyan/.local/bin/`)
 - The CLI is not included in the image
 - The base OS is arbitrary (`/bin/bash` must be available; e.g., Ubuntu 24.04)

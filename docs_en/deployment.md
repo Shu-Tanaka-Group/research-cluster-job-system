@@ -279,18 +279,37 @@ RUN apt-get update && apt-get install -y \
 
 ### 7.4 cjob CLI Distribution
 
-The `cjob` CLI is distributed as a Rust single binary via the Submit API.
-Pre-built binaries are placed on a PVC (`cli-binary`) in the `cjob-system` namespace, and the Submit API serves them through endpoints (`/v1/cli/version`, `/v1/cli/download`).
-Users can self-update with the `cjob update` command.
+The `cjob` CLI is a Rust single binary distributed through the following two channels.
 
-For initial installation, since the binary doesn't exist yet, the administrator either distributes it directly or the user fetches it from the Submit API as follows:
+| Channel | Purpose |
+|---|---|
+| GitHub Releases (`cjob-linux-x86_64`) | Initial installation. Can also be used to obtain the binary again, for example when it can no longer be updated |
+| Submit API (`cjob update`) | Updates after installation |
+
+#### Initial Installation
+
+Obtain the latest stable version from GitHub Releases.
 
 ```bash
 mkdir -p /home/jovyan/.local/bin
-curl -L http://submit-api.cjob-system.svc.cluster.local:8080/v1/cli/download \
+curl -fL https://github.com/Shu-Tanaka-Group/research-cluster-job-system/releases/latest/download/cjob-linux-x86_64 \
   -o /home/jovyan/.local/bin/cjob
 chmod +x /home/jovyan/.local/bin/cjob
 ```
+
+In environments where User Pods cannot connect to GitHub, obtain it from the Submit API. The administrator must have deployed the binary with `cjobctl cli deploy --release` beforehand (see §4.1).
+
+```bash
+mkdir -p /home/jovyan/.local/bin
+curl -fL http://submit-api.cjob-system.svc.cluster.local:8080/v1/cli/download \
+  -o /home/jovyan/.local/bin/cjob
+chmod +x /home/jovyan/.local/bin/cjob
+```
+
+#### Updates
+
+Pre-built binaries are placed on a PVC (`cli-binary`) in the `cjob-system` namespace, and the Submit API serves them through endpoints (`/v1/cli/version`, `/v1/cli/download`).
+Users can self-update with the `cjob update` command.
 
 #### CLI Environment Variables
 
