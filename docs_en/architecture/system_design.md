@@ -172,7 +172,7 @@ Compute nodes in the cluster are classified by **ResourceFlavor** according to t
 #### Design Policy
 
 - **Leverage Kueue's ResourceFlavor mechanism**: Each flavor corresponds to a Kueue `ResourceFlavor` object, and target nodes are determined by `nodeLabels`. The Dispatcher sets the flavor's `label_selector` as the K8s Job's `nodeSelector`, and Kueue selects the matching ResourceFlavor to schedule onto nodes
-- **Flavor definitions are managed in configuration**: Defined as a JSON array in the ConfigMap `RESOURCE_FLAVORS`. Each flavor has a name (`name`), a node selection label selector (`label_selector`), and an optional GPU resource name (`gpu_resource_name`). Adding or changing flavors requires only configuration changes, not code changes
+- **Flavor definitions are managed in configuration**: Defined as a JSON array in the ConfigMap `RESOURCE_FLAVORS`. Each flavor has a name (`name`), a node selection label selector (`label_selector`), an optional GPU resource name (`gpu_resource_name`), and an optional default container image (`image`). Adding or changing flavors requires only configuration changes, not code changes
 - **Users specify using the `--flavor` option**: For example, `cjob add --flavor gpu-a100 --gpu 1 -- python train.py`. When omitted, `DEFAULT_FLAVOR` (default: `cpu`) is used
 - **Validation is performed per flavor**: The Submit API validates job resource requests against nodes within the specified flavor. Resources not available in the flavor (e.g., a GPU request for a CPU flavor) are rejected
 - **GPU resource names are defined per flavor**: GPU resource names for different vendors, such as `nvidia.com/gpu` (NVIDIA) and `amd.com/gpu` (AMD), are specified in the flavor definition's `gpu_resource_name`. The Dispatcher uses this value when generating K8s Job manifests
@@ -183,8 +183,8 @@ Compute nodes in the cluster are classified by **ResourceFlavor** according to t
 ```json
 [
   {"name": "cpu", "label_selector": "cjob.io/flavor=cpu"},
-  {"name": "gpu-a100", "label_selector": "cjob.io/flavor=gpu-a100", "gpu_resource_name": "nvidia.com/gpu"},
-  {"name": "gpu-h100", "label_selector": "cjob.io/flavor=gpu-h100", "gpu_resource_name": "nvidia.com/gpu"}
+  {"name": "gpu-a100", "label_selector": "cjob.io/flavor=gpu-a100", "gpu_resource_name": "nvidia.com/gpu", "image": "your-registry/cjob-cuda:2.1.0"},
+  {"name": "gpu-h100", "label_selector": "cjob.io/flavor=gpu-h100", "gpu_resource_name": "nvidia.com/gpu", "image": "your-registry/cjob-cuda:2.1.0"}
 ]
 ```
 
@@ -259,7 +259,7 @@ Periodically scans PostgreSQL to select QUEUED jobs and creates Kubernetes Jobs.
 Periodically monitors the Kubernetes API and reflects Job / Pod execution state into PostgreSQL. Handles detection of transitions to RUNNING / SUCCEEDED / FAILED, time-limit enforcement, requeueing of jobs that stall in DISPATCHED (stall guard), image pull failure detection, deletion of K8s Jobs for CANCELLED jobs, and DELETING cleanup during reset. Fixed at 1 replica, same as the Dispatcher.
 
 **Kubernetes Job / Job Pod**
-The unit of execution created by the Dispatcher. The Job Pod reproduces and executes the user's submission-time environment (image, cwd, env, command) and writes stdout / stderr to the log directory on PVC. Uses the same image as the User Pod.
+The unit of execution created by the Dispatcher. The Job Pod reproduces and executes the user's submission-time environment (cwd, env, command) and writes stdout / stderr to the log directory on PVC. For the image, it uses the value resolved by the Submit API (`jobs.image`) in the order `--image` > flavor default image > submitting Pod's image (see [api.md](api.md) §2.2).
 
 **Kueue**
 Handles admission control for Kubernetes Jobs. Manages cluster-wide resource limits via ClusterQueue and enables fair resource sharing among users via BestEffortFIFO. Preemption is disabled and running jobs are not forcibly terminated.

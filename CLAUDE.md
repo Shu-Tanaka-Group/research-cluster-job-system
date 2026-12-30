@@ -13,7 +13,7 @@ CJob は、Kubernetes 環境上で動作するユーザー向けジョブキュ�
 - **API**: FastAPI + Pydantic
 - **DB**: PostgreSQL（SQLAlchemy + psycopg）
 - **実行基盤**: Kubernetes Job + Kueue
-- **実行環境**: fixed image（`/bin/bash` が利用可能な任意の OS）+ namespace PVC（`/home/jovyan`）
+- **実行環境**: コンテナイメージ（`--image` > flavor 既定イメージ > 投入 Pod のイメージの順で解決。`/bin/bash` が利用可能な任意の OS）+ namespace PVC（`/home/jovyan`）
 - **認証**: ServiceAccount JWT + TokenReview（Keycloak は JupyterHub ログイン時のみ）
 
 ### アーキテクチャ

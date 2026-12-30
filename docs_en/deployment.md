@@ -239,7 +239,7 @@ When setting a flavor default image, satisfy the following two points.
 | HPC tools | openmpi-bin | MPI job support |
 | Basic tools | git curl wget vim | Utility |
 
-Not included: `cjob` CLI (distributed via Submit API through `cjob update`), user Python packages (each user manages venvs under `/home/jovyan`), CUDA / GPU drivers (outside initial scope), Jupyter itself (managed by JupyterHub).
+Not included: `cjob` CLI (distributed via Submit API through `cjob update`), user Python packages (each user manages venvs under `/home/jovyan`), the CUDA runtime (for jobs that require it, specify an image containing the CUDA runtime via the flavor default image or `--image`; see §7.1), GPU drivers (provided by the node), Jupyter itself (managed by JupyterHub).
 
 ### 7.3 Dockerfile
 
@@ -744,10 +744,10 @@ cjobctl config set RESOURCE_FLAVORS --from-file flavors.json
 kubectl edit configmap cjob-config -n cjob-system
 ```
 
-Add the new flavor definition to the `RESOURCE_FLAVORS` JSON array. For flavors with GPU, specify `gpu_resource_name`. When editing directly with `kubectl edit`, the structural validation of `cjobctl config set` ("Schema Constraints for `RESOURCE_FLAVORS`" in [resources.md](architecture/resources.md)) is bypassed, so a definition containing an unknown field only surfaces as a startup failure when the components are restarted.
+Add the new flavor definition to the `RESOURCE_FLAVORS` JSON array. For flavors with GPU, specify `gpu_resource_name`. To run that flavor's jobs with an image different from the submitting Pod's, specify `image` (see [operations.md](operations.md) §8.4.1 for what to verify before setting it). When editing directly with `kubectl edit`, the structural validation of `cjobctl config set` ("Schema Constraints for `RESOURCE_FLAVORS`" in [resources.md](architecture/resources.md)) is bypassed, so a definition containing an unknown field only surfaces as a startup failure when the components are restarted.
 
 ```json
-{"name": "gpu-h100", "label_selector": "cjob.io/flavor=gpu-h100", "gpu_resource_name": "nvidia.com/gpu"}
+{"name": "gpu-h100", "label_selector": "cjob.io/flavor=gpu-h100", "gpu_resource_name": "nvidia.com/gpu", "image": "your-registry/cjob-cuda:2.1.0"}
 ```
 
 #### 5. Restart Components
