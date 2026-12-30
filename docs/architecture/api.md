@@ -1,7 +1,7 @@
 # API 設計
 
 CLI はこの API を呼ぶ薄いクライアントとして実装する。
-`GET /v1/flavors`、`GET /v1/cli/*`、および `/v1` 以外のパス（`/healthz`、`/metrics`、`/docs`、`/redoc`、`/openapi.json`）を除く全エンドポイントで、ServiceAccount JWT による認証・認可を行う（詳細は [auth_policy.md](../auth_policy.md) 参照。認証不要のエンドポイントの一覧と根拠は同 §7.3）。
+`GET /v1/flavors`、`GET /v1/cli/*`、および `/v1` 以外のパス（`/healthz`、`/metrics`）を除く全エンドポイントで、ServiceAccount JWT による認証・認可を行う（詳細は [auth_policy.md](../auth_policy.md) 参照。認証不要のエンドポイントの一覧と根拠は同 §7.3）。
 
 ## 1. 共通エラーレスポンス仕様
 

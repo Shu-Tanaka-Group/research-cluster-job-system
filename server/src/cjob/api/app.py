@@ -42,7 +42,9 @@ def create_app() -> FastAPI:
 
     warn_missing_config_keys(settings, SUBMIT_API_CONFIG_KEYS)
 
-    app = FastAPI(title="CJob Submit API", lifespan=lifespan)
+    # openapi_url=None also disables /docs and /redoc, which FastAPI would
+    # otherwise expose without authentication (docs/auth_policy.md section 7.3).
+    app = FastAPI(title="CJob Submit API", lifespan=lifespan, openapi_url=None)
     app.include_router(router)
     app.mount("/metrics", make_asgi_app())
 
