@@ -246,12 +246,13 @@ def cancel_job(job_id: int, token: str = Depends(extract_bearer)):
 | `GET /v1/cli/version`、`GET /v1/cli/versions`、`GET /v1/cli/download` | CLI のバージョンとバイナリ | CLI の初回インストールと更新 |
 | `/healthz` | 固定の応答 | kubelet の liveness / readiness probe |
 | `/metrics` | namespace を区別しないジョブ数のカウンターと、プロセスのメトリクス | Prometheus による scrape |
-| `/docs`、`/redoc`、`/openapi.json` | API の仕様 | なし（FastAPI が既定で公開する） |
 
 認証を不要とする根拠は次のとおり。
 
 - いずれも、特定のユーザーやジョブに関する情報を返さず、状態も変更しない
 - 到達元は NetworkPolicy により User namespace と監視用 namespace に限られる（§5）
+
+FastAPI が既定で公開する API 仕様のエンドポイント（`/openapi.json`、`/docs`、`/redoc` など）は、利用する機能がなく、認証なしで公開する必要がないため無効にする。
 
 ---
 

@@ -3,7 +3,7 @@
 # API Design
 
 The CLI is implemented as a thin client that calls this API.
-All endpoints except `GET /v1/flavors`, `GET /v1/cli/*`, and the paths outside `/v1` (`/healthz`, `/metrics`, `/docs`, `/redoc`, `/openapi.json`) perform authentication and authorization via ServiceAccount JWT (see [auth_policy.md](../auth_policy.md) for details; §7.3 of the same document lists the endpoints that do not require authentication and the reasons).
+All endpoints except `GET /v1/flavors`, `GET /v1/cli/*`, and the paths outside `/v1` (`/healthz`, `/metrics`) perform authentication and authorization via ServiceAccount JWT (see [auth_policy.md](../auth_policy.md) for details; §7.3 of the same document lists the endpoints that do not require authentication and the reasons).
 
 ## 1. Common Error Response Specification
 

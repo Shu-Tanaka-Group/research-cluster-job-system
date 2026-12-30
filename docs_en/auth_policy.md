@@ -247,12 +247,13 @@ The following endpoints do not verify the JWT.
 | `GET /v1/cli/version`, `GET /v1/cli/versions`, `GET /v1/cli/download` | CLI versions and binaries | Initial installation and updates of the CLI |
 | `/healthz` | Fixed response | kubelet liveness / readiness probes |
 | `/metrics` | Job counters without a per-namespace breakdown, and process metrics | Scraping by Prometheus |
-| `/docs`, `/redoc`, `/openapi.json` | API schema | None (exposed by FastAPI by default) |
 
 Authentication is not required for the following reasons.
 
 - None of them return information about specific users or jobs, and none of them change any state
 - NetworkPolicy limits the sources that can reach them to User namespaces and the monitoring namespace (§5)
+
+The API schema endpoints that FastAPI exposes by default (such as `/openapi.json`, `/docs`, and `/redoc`) are disabled, because no feature uses them and there is no need to expose them without authentication.
 
 ---
 
