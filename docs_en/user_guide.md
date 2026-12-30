@@ -142,6 +142,15 @@ cjob logs 3 --index 5
 cjob logs --follow 3 --index 5
 ```
 
+Logs are saved as files under `.cjob/logs/` in your home directory. To open them in an editor or search them with `grep`, refer to the following paths.
+
+| Job type | Standard output | Standard error |
+|---|---|---|
+| Regular job (`cjob add`) | `~/.cjob/logs/<job_id>/stdout.log` | `~/.cjob/logs/<job_id>/stderr.log` |
+| sweep job (`cjob sweep`) | `~/.cjob/logs/<job_id>/<index>/stdout.log` | `~/.cjob/logs/<job_id>/<index>/stderr.log` |
+
+The location may differ depending on the administrator's settings. You can check the actual location in `log_dir` of `cjob status <job_id>`.
+
 ### 2.7 When Some Tasks Fail
 
 Even if a task fails, the remaining tasks still run. Failed tasks are not retried. If at least one task has failed when all tasks have finished, the job status becomes `FAILED`.
@@ -274,7 +283,7 @@ cjob sweep -n 10 --image your-registry/cjob-cuda:2.2.0 -- python train.py --tria
 
 The images you can specify are limited to those the administrator allows. If you specify a disallowed image or a nonexistent tag, job submission itself succeeds but the job fails when execution starts. The reason for the failure can be checked in `last_error` of `cjob status`. If you specify a nonexistent tag, the system keeps retrying the image pull for a while, so it takes about 10 minutes (depending on the administrator's settings) for the job to become `FAILED`.
 
-> **Note**: When running a job with an image different from the submitting environment, a Python virtual environment (venv) created under `${WORKSPACE_MOUNT_PATH}` is usable only if that image is built from the same base as the submitting environment. Flavor default images set by the administrator are chosen to satisfy this condition. When you specify an image yourself with `--image`, you may need to rebuild the venv.
+> **Note**: When running a job with an image different from the submitting environment, a Python virtual environment (venv) created under your home directory (`/home/jovyan`) is usable only if that image is built from the same base as the submitting environment. Flavor default images set by the administrator are chosen to satisfy this condition. When you specify an image yourself with `--image`, you may need to rebuild the venv.
 
 ## 4. Holding Job Execution (`cjob hold` / `cjob release`)
 

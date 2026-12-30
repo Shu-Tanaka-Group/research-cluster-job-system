@@ -8,8 +8,8 @@
   - sweep の K8s Job に設定する `backoffLimitPerIndex` は、v1.29 から既定で有効である。無効なクラスタでは、失敗したタスクが再試行され、失敗が重なると sweep 全体が打ち切られる（[dispatcher.md](dispatcher.md) §3.2 参照）
   - Watcher が Job の状態判定に使う `status.ready` フィールドは、`JobReadyPods` 機能が GA となった v1.26 から安定して提供される（[watcher.md](watcher.md) §3 参照）
 - ユーザーごとに namespace が分離されている（手動作成・スクリプトで自動化）
-- ユーザー namespace ごとに作業用 PVC が存在する
-- PVC の mount path はデフォルト `/home/jovyan` とし、ConfigMap の `WORKSPACE_MOUNT_PATH` で変更可能
+- ユーザー namespace ごとに作業用 PVC が存在する。PVC は JupyterHub 側が作成し、cjob は作成しない（要件は [deployment.md](../deployment.md) §4.2 参照）
+- Job Pod での PVC の mount path はデフォルト `/home/jovyan` とし、ConfigMap の `WORKSPACE_MOUNT_PATH` で変更可能。User Pod での PVC の mount path と一致していなければならない（理由は [deployment.md](../deployment.md) §6.1 参照）
 - Kueue を Kubernetes クラスタに導入する
 - 状態管理用に PostgreSQL を使用する（新規デプロイ）
 - ReadWriteMany 対応の StorageClass を導入済み（例: NFS subdir external provisioner）

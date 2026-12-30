@@ -10,8 +10,8 @@ This system is built on the following assumptions.
   - `backoffLimitPerIndex`, which is set on the K8s Jobs of sweeps, is enabled by default since v1.29. On a cluster where it is disabled, failed tasks are retried, and the whole sweep is aborted after repeated failures (see [dispatcher.md](dispatcher.md) §3.2)
   - The `status.ready` field that the Watcher uses for Job state determination is stably available since v1.26, when the `JobReadyPods` feature reached GA (see [watcher.md](watcher.md) §3)
 - Namespaces are isolated per user (created manually or automated via scripts)
-- A working PVC exists per user namespace
-- The PVC mount path defaults to `/home/jovyan` and can be changed via the `WORKSPACE_MOUNT_PATH` key in ConfigMap
+- A working PVC exists per user namespace. JupyterHub creates the PVC; cjob does not (see [deployment.md](../deployment.md) §4.2 for the requirements)
+- The PVC mount path in Job Pods defaults to `/home/jovyan` and can be changed via the `WORKSPACE_MOUNT_PATH` key in ConfigMap. It must match the PVC mount path in User Pods (see [deployment.md](../deployment.md) §6.1 for the reason)
 - Kueue is deployed to the Kubernetes cluster
 - PostgreSQL is used for state management (new deployment)
 - A ReadWriteMany-capable StorageClass is installed (e.g., NFS subdir external provisioner)
