@@ -1,11 +1,11 @@
 # API 設計
 
 CLI はこの API を呼ぶ薄いクライアントとして実装する。
-全エンドポイントで ServiceAccount JWT による認証・認可を行う（詳細は [auth_policy.md](../auth_policy.md) 参照）。
+`GET /v1/flavors`、`GET /v1/cli/*`、および `/v1` 以外のパス（`/healthz`、`/metrics`、`/docs`、`/redoc`、`/openapi.json`）を除く全エンドポイントで、ServiceAccount JWT による認証・認可を行う（詳細は [auth_policy.md](../auth_policy.md) 参照。認証不要のエンドポイントの一覧と根拠は同 §7.3）。
 
 ## 1. 共通エラーレスポンス仕様
 
-全エンドポイントで共通して発生しうるエラーを以下に定義する。
+複数のエンドポイントで共通して発生しうるエラーを以下に定義する。401 と 403 は、認証が必要なエンドポイントだけで発生する。
 
 | HTTP ステータス | 発生条件 | レスポンスボディ例 |
 |---|---|---|
@@ -23,7 +23,7 @@ CLI はこの API を呼ぶ薄いクライアントとして実装する。
 
 **403 の方針**：JWT 認証は成功したが、namespace に `cjob.io/username` annotation が設定されておらず CJob ユーザーとして認識できない場合に返す。
 
-**レート制限の方針**：Submit API は各リクエストで K8s TokenReview API を呼ぶため、大量リクエストは K8s API サーバへの負荷につながりうる。ただし Submit API 自身の CPU/memory limit（500m / 512Mi）が事実上のスループット上限として機能するため、現在の規模（10 名程度）においては明示的なレート制限は不要と判断する。ユーザー数が数十名以上に拡大する場合は `slowapi` 等による namespace ごとのレート制限を検討すること。
+**レート制限の方針**：Submit API は認証が必要な各リクエストで K8s TokenReview API を呼ぶため、大量リクエストは K8s API サーバへの負荷につながりうる。ただし Submit API 自身の CPU/memory limit（500m / 512Mi）が事実上のスループット上限として機能するため、現在の規模（10 名程度）においては明示的なレート制限は不要と判断する。ユーザー数が数十名以上に拡大する場合は `slowapi` 等による namespace ごとのレート制限を検討すること。
 
 ## 2. POST /v1/jobs
 

@@ -7,7 +7,7 @@ Keycloak を追加で使用せず、Kubernetes ネイティブの機能で完結
 
 | 層 | 手段 | 役割 |
 |---|---|---|
-| L3/L4 | NetworkPolicy | User namespace 以外からの Submit API アクセスを遮断 |
+| L3/L4 | NetworkPolicy | Submit API へのアクセス元を User namespace と監視用 namespace に限定 |
 | L7 認証 | ServiceAccount JWT + TokenReview | リクエストが本当にどの namespace から来たかを K8s が保証 |
 | L7 認可 | Submit API のチェック | JWT の namespace と操作対象ジョブの namespace を照合 |
 
@@ -123,7 +123,16 @@ roleRef:
 
 ## 5. NetworkPolicy の設計
 
-各 User namespace から Submit API への通信のみを許可する。
+Submit API への通信は、次の 2 つの NetworkPolicy で許可した namespace からのものに限る。
+
+| NetworkPolicy | 許可する通信元 | 目的 |
+|---|---|---|
+| `allow-submit-api` | 各 User namespace | CLI からの API 呼び出し |
+| `allow-metrics-scrape` | 監視用 namespace（base の既定は `monitoring`） | Prometheus による `/metrics` の scrape |
+
+どちらもポート単位（TCP 8080）の許可であり、パスは制限できない。このため、監視用 namespace からは `/metrics` 以外のエンドポイントにも到達できる。ジョブなどのユーザー情報を扱うエンドポイントは、JWT 認証（§7.1）で保護する。
+
+`allow-submit-api` の定義を以下に示す。`allow-metrics-scrape` は [deployment.md](deployment.md) §10 を参照。
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -225,7 +234,24 @@ def cancel_job(job_id: int, token: str = Depends(extract_bearer)):
     # キャンセル処理...
 ```
 
-全エンドポイントで同様に、JWT の namespace を検索条件に含める。
+認証が必要な他のエンドポイントでも同様に、JWT の namespace を検索条件に含める。
+
+### 7.3 認証不要のエンドポイント
+
+次のエンドポイントは JWT を検証しない。
+
+| エンドポイント | 返す内容 | 用途 |
+|---|---|---|
+| `GET /v1/flavors` | flavor ごとのノード名・ノードの容量・nominalQuota・既定イメージ名 | CLI による flavor の一覧・詳細の表示 |
+| `GET /v1/cli/version`、`GET /v1/cli/versions`、`GET /v1/cli/download` | CLI のバージョンとバイナリ | CLI の初回インストールと更新 |
+| `/healthz` | 固定の応答 | kubelet の liveness / readiness probe |
+| `/metrics` | namespace を区別しないジョブ数のカウンターと、プロセスのメトリクス | Prometheus による scrape |
+| `/docs`、`/redoc`、`/openapi.json` | API の仕様 | なし（FastAPI が既定で公開する） |
+
+認証を不要とする根拠は次のとおり。
+
+- いずれも、特定のユーザーやジョブに関する情報を返さず、状態も変更しない
+- 到達元は NetworkPolicy により User namespace と監視用 namespace に限られる（§5）
 
 ---
 
@@ -256,7 +282,7 @@ CLI は環境変数 `CJOB_INSECURE_SKIP_VERIFY` で TLS 証明書検証の有無
 | JWT の発行 | K8s が Pod 作成時に自動発行し、K8s の秘密鍵で署名する |
 | JWT の偽造 | ユーザーはトークンを読めるが、秘密鍵を持たないため偽造できない |
 | namespace の確定 | Submit API が K8s の TokenReview API に問い合わせるため、クライアントの申告に依存しない |
-| ネットワーク制御 | NetworkPolicy により User namespace 以外からの到達を遮断する |
+| ネットワーク制御 | NetworkPolicy により、User namespace と監視用 namespace 以外からの到達を遮断する |
 
 ---
 
@@ -273,7 +299,7 @@ CLI は環境変数 `CJOB_INSECURE_SKIP_VERIFY` で TLS 証明書検証の有無
     └─ Authorization: Bearer <JWT> を付与して Submit API へリクエスト
 
 [NetworkPolicy]
-  User namespace 以外からのリクエストをネットワーク層で遮断
+  User namespace と監視用 namespace 以外からのリクエストをネットワーク層で遮断
 
 [Submit API]
   TokenReview で JWT を検証 → namespace を確定（認証）

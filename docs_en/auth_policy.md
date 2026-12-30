@@ -9,7 +9,7 @@ No additional Keycloak is used; everything is handled using Kubernetes-native fe
 
 | Layer | Mechanism | Role |
 |---|---|---|
-| L3/L4 | NetworkPolicy | Block Submit API access from outside User namespaces |
+| L3/L4 | NetworkPolicy | Restrict the sources that can access the Submit API to User namespaces and the monitoring namespace |
 | L7 Authentication | ServiceAccount JWT + TokenReview | K8s guarantees which namespace the request truly originates from |
 | L7 Authorization | Submit API checks | Match the JWT namespace against the target job's namespace |
 
@@ -124,7 +124,16 @@ Refer to [deployment.md §11](deployment.md#11-namespace-creation-script-complet
 
 ## 5. NetworkPolicy Design
 
-Only communication from each User namespace to the Submit API is permitted.
+Communication to the Submit API is limited to the namespaces permitted by the following two NetworkPolicies.
+
+| NetworkPolicy | Permitted source | Purpose |
+|---|---|---|
+| `allow-submit-api` | Each User namespace | API calls from the CLI |
+| `allow-metrics-scrape` | The monitoring namespace (`monitoring` by default in base) | Scraping of `/metrics` by Prometheus |
+
+Both permit traffic per port (TCP 8080) and cannot restrict paths. The monitoring namespace can therefore also reach endpoints other than `/metrics`. Endpoints that handle user information such as jobs are protected by JWT authentication (§7.1).
+
+The definition of `allow-submit-api` is shown below. For `allow-metrics-scrape`, see [deployment.md](deployment.md) §10.
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -226,7 +235,24 @@ def cancel_job(job_id: int, token: str = Depends(extract_bearer)):
     # Cancellation processing...
 ```
 
-Similarly, the JWT namespace is included as a search condition in all endpoints.
+Similarly, the JWT namespace is included as a search condition in the other endpoints that require authentication.
+
+### 7.3 Endpoints That Do Not Require Authentication
+
+The following endpoints do not verify the JWT.
+
+| Endpoint | Returned content | Use |
+|---|---|---|
+| `GET /v1/flavors` | Node names, node capacity, nominalQuota, and default image name for each flavor | Displaying the flavor list and details in the CLI |
+| `GET /v1/cli/version`, `GET /v1/cli/versions`, `GET /v1/cli/download` | CLI versions and binaries | Initial installation and updates of the CLI |
+| `/healthz` | Fixed response | kubelet liveness / readiness probes |
+| `/metrics` | Job counters without a per-namespace breakdown, and process metrics | Scraping by Prometheus |
+| `/docs`, `/redoc`, `/openapi.json` | API schema | None (exposed by FastAPI by default) |
+
+Authentication is not required for the following reasons.
+
+- None of them return information about specific users or jobs, and none of them change any state
+- NetworkPolicy limits the sources that can reach them to User namespaces and the monitoring namespace (§5)
 
 ---
 
@@ -257,7 +283,7 @@ The CLI controls TLS certificate verification via the environment variable `CJOB
 | JWT Issuance | K8s automatically issues the JWT at Pod creation and signs it with K8s's private key |
 | JWT Forgery | Users can read the token but cannot forge it since they do not have the private key |
 | Namespace Determination | The Submit API queries the K8s TokenReview API, so it does not rely on client-provided claims |
-| Network Control | NetworkPolicy blocks access from outside User namespaces |
+| Network Control | NetworkPolicy blocks access from outside User namespaces and the monitoring namespace |
 
 ---
 
@@ -274,7 +300,7 @@ The CLI controls TLS certificate verification via the environment variable `CJOB
     └─ Sends request to Submit API with Authorization: Bearer <JWT>
 
 [NetworkPolicy]
-  Blocks requests from outside User namespaces at the network layer
+  Blocks requests from outside User namespaces and the monitoring namespace at the network layer
 
 [Submit API]
   Verifies JWT via TokenReview → determines namespace (authentication)
