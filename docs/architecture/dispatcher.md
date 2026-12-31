@@ -357,7 +357,7 @@ class Dispatcher:
 
 Kueue の `BestEffortFIFO` は、先頭のジョブが admit できない場合に後続の小さなジョブを先に admit する。`preemption: Never` の制約下では、小さなジョブが継続的に投入される環境でノード丸ごと使うような巨大ジョブが starvation される可能性がある。
 
-この問題に対し、Dispatcher が time_limit を活用して時間方向の隙間充填を行う。空間方向のパッキング（ノード配置）は Kueue + K8s Scheduler に任せ、Dispatcher は「大きなジョブのためにリソースが空くまで、隙間に収まるジョブだけを dispatch する」制御に専念する。
+この問題に対し、Dispatcher が time_limit を活用して時間方向の隙間充填を行う。空間方向のパッキング（ノード配置）は Kueue の Topology Aware Scheduling（[kueue.md](kueue.md) §1.4）に任せ、Dispatcher は「大きなジョブのためにリソースが空くまで、隙間に収まるジョブだけを dispatch する」制御に専念する。
 
 #### 2.4.2 滞留ジョブの検知
 
@@ -551,7 +551,9 @@ def apply_gap_filling(
 - **リソース推定の精度**: RUNNING ジョブのみを集計するため、最近 DISPATCHED されて Kueue に admit 済みだがまだ RUNNING に遷移していないジョブのリソース消費は反映されない。結果として利用可能リソースを若干過大評価する場合がある。DRF スコアでは in-flight CTE により DISPATCHING/DISPATCHED ジョブの予測消費量を加算しているが（§1.2 参照）、隙間充填のリソース推定は ClusterQueue の実消費（RUNNING のみ）に基づくため、同様の補正は行わない。Kueue が最終的な admission を判断するため実害はない
 - **ノード配置は考慮しない**: 隙間充填のリソース推定は flavor ごとの合計値で行い、個々のノードの空き状況は考慮しない。合計では収まるが特定ノードに空きがない場合は §2.6 の per-node bin-packing プレチェックでフィルタされる
 - **time_limit_seconds が実行時間と大きく乖離する場合**: ユーザーが time_limit を実際の実行時間より大幅に長く設定すると、T の推定が保守的になりすぎて隙間充填の効果が薄れる。ただしこれは制御が保守的な方向（dispatch を控える）にずれるだけで、starvation を悪化させることはない
-- **残りの Pod が配置されない sweep は保護されない**: 滞留ジョブの検知は DISPATCHED のジョブと差し戻されたジョブだけを対象とする。一部のタスクが実行された sweep は RUNNING になるため（[watcher.md](watcher.md) §4.3 参照）、残りの Pod がノードの空きを待っていても隙間充填は発動しない。同一 `(namespace, flavor)` の小さいジョブが空きを先に使い続けると、残りの Pod が配置されないまま制限時間に達する場合がある
+- **残りの Pod が配置されない sweep は検知の対象外である**: 滞留ジョブの検知は DISPATCHED のジョブと差し戻されたジョブだけを対象とする。一部のタスクが実行された sweep は RUNNING になるため（[watcher.md](watcher.md) §4.3 参照）、残りの Pod が配置を待っていても隙間充填は発動しない。sweep の並列数分の枠は Topology Aware Scheduling が終了まで確保するため（[kueue.md](kueue.md) §1.4）、通常は他のジョブに枠を取られて待つことはない。残りの Pod が配置を待つのは、次の場合である
+  - **割り当てられたノードが停止した場合**: Kueue が代わりのノードを探すが、他のノードに空きがなければ、空くまで待つ。その間も Dispatcher は他のジョブを dispatch するため、空いた枠を小さいジョブが先に使い続けると、代わりのノードが見つからないまま sweep が制限時間に達する場合がある
+  - **割り当てられたノードが cordon された場合と、cjob 以外の Pod が枠を使った場合**: Pod は割り当てられたノードでしか実行できないため、他のジョブの dispatch を控えても解消しない
 
 ### 2.5 ResourceQuota プレチェック
 
@@ -589,7 +591,14 @@ candidates = filter_by_resource_quota(session, candidates)  # 追加
 
 ### 2.6 per-node bin-packing プレチェック
 
-Dispatcher は dispatch 候補に対してノード単位の残量を確認し、どのノードにも配置できないジョブを候補から除外する（QUEUED に留める）。これにより、Kueue の ClusterQueue が flavor 単位の合計 nominalQuota でのみ admit を判定する制約を補い、「合計値では収まるが個々のノードに配置できないジョブが DISPATCHED のまま滞留する」事象を防ぐ。本プレチェックは滞留の発生確率を下げるものであり、§2.6.5 の限界によってすり抜けた滞留は Watcher の DISPATCHED 滞留ガードが差し戻す（[watcher.md](watcher.md) §3 ステップ 10 参照）。両者は相補的である。
+Dispatcher は dispatch 候補に対してノード単位の残量を確認し、どのノードにも配置できないジョブを候補から除外する（QUEUED に留める）。これにより、「合計値では収まるが個々のノードに配置できないジョブが DISPATCHED のまま滞留する」事象を防ぐ。
+
+ノードに収まらないジョブは、Kueue も Topology Aware Scheduling（TAS、[kueue.md](kueue.md) §1.4）により admit しない。TAS と併用するのは、そのようなジョブを Kueue に渡さずに QUEUED に留めるためである。渡すと、次の 2 点が悪化する。
+
+- 収まらないジョブが `(namespace, flavor)` ごとに最大 `DISPATCH_BUDGET_PER_NAMESPACE` 件まで Kueue に渡り、その中では DRF の優先順位ではなく作成順に処理される
+- Kueue で `WATCHER_DISPATCH_TIMEOUT_SEC` 以上待ったジョブを滞留ガードが差し戻し、バックオフの間は、空きが出ても開始できない
+
+本プレチェックは滞留の発生確率を下げるものであり、§2.6.5 の限界によってすり抜けた滞留は Watcher の DISPATCHED 滞留ガードが差し戻す（[watcher.md](watcher.md) §3 ステップ 10 参照）。両者は相補的である。
 
 ```python
 # ※ 概念説明のための擬似コードである。
@@ -609,9 +618,9 @@ candidates = filter_by_node_capacity(session, candidates, settings)  # 追加
    - 通常ジョブ（`completions IS NULL`）: `node_name` で指定された 1 ノードから `cpu_millicores` / `memory_mib` / `gpu` をそれぞれ控除する
    - sweep ジョブ（`completions IS NOT NULL`）: `node_name` はカンマ区切りの累積記録（Watcher が pod 配置を観測した全ノード）であり、各ノードの現在の pod 数は不明。`parallelism` 個の pod をリストされたノードに**均等分配**したものとして、各ノードから `floor(parallelism / N) × per_pod_resource` を控除する（N はリスト中のノード数）。`parallelism mod N` の余り pod 分はリスト先頭から 1 ノードずつ 1 pod 余分に振る
 3. **DISPATCHING/DISPATCHED ジョブの消費を least-loaded 仮配置で控除する**:
-   - これらのジョブは `node_name` が未確定（Watcher は RUNNING 遷移時に記録する）であるため、kube-scheduler が選ぶであろうノードを推定する
-   - 各ジョブの per-pod リソース要求が**収まるノードのうち最も残量が大きいもの**（least-loaded; kube-scheduler のデフォルト LeastAllocated と一致）を選び、そのノードから 1 pod 分を控除する
-   - sweep の場合は `parallelism` 個の pod それぞれを least-loaded で順次配置する。途中で配置できない pod があった場合は残量が尽きたとみなしてその時点で打ち切る（実際の kube-scheduler の挙動と一致させるため）
+   - これらのジョブは `node_name` が未確定（Watcher は RUNNING 遷移時に記録する）であるため、消費するノードを仮に決める
+   - 各ジョブの per-pod リソース要求が**収まるノードのうち最も残量が大きいもの**（least-loaded）を選び、そのノードから 1 pod 分を控除する
+   - sweep の場合は `parallelism` 個の pod それぞれを least-loaded で順次配置する。途中で配置できない pod があった場合は残量が尽きたとみなしてその時点で打ち切る
 
 `node_resources` テーブルが空（Watcher 未起動）の場合は本チェックをスキップし、全候補を通過させる。
 
@@ -621,16 +630,16 @@ candidates = filter_by_node_capacity(session, candidates, settings)  # 追加
 
 1. 候補の per-pod リソース要求（通常ジョブは 1 pod、sweep ジョブは `parallelism` 個の pod）に対して**全 pod が least-loaded で配置可能か**を試行する
 2. **通常ジョブ**: 1 pod が収まるノードがあれば通過、なければ除外（QUEUED に留置）
-3. **sweep ジョブ**: `parallelism` 個の pod 全てが配置できる場合のみ通過、1 つでも配置できなければ除外。この判定にすることで、partial 起動の新規 sweep が既に起動済みの sweep の pod 配置と競合することを防ぐ
+3. **sweep ジョブ**: `parallelism` 個の pod 全てが配置できる場合のみ通過、1 つでも配置できなければ除外。TAS も全 Pod が収まる sweep だけを admit するため、同じ条件で判定する
 4. 通過した候補が消費するリソースは選択されたノードの残量から控除し、後続候補の判定に反映する（同サイクル内累積追跡で過剰 dispatch を防止）
 5. 候補の `flavor` に対応するノードが `node_resources` に存在しない場合は制限なしとして通過させる（flavor 設定変更直後など）
 
 #### 2.6.3 設計判断
 
-- **least-loaded 戦略の選択**: kube-scheduler のデフォルトスコアリング（`LeastAllocated`）が pod を最も空いているノードに配置する挙動と一致させる。これにより仮配置と実 admission の乖離が小さくなり、同一サイクル内で複数候補を評価する際に「すべてのノードから少しずつ控除されて per-node 残量が一様に小さくなる」保守的な動きとなる。best-fit（最小残量へ集中）では仮配置が偏り、未使用ノードを誤って空いていると判定して過剰 admit を引き起こす
-- **DISPATCHING/DISPATCHED の least-loaded 仮配置**: RUNNING のみを控除する楽観評価では、Watcher が `node_name` を記録するまでの数秒〜十数秒の間に複数ジョブが投入された場合、同一ノードへの過剰 admit が再発する。least-loaded 仮配置で in-flight ジョブを擬似的にノードへ割り当てることで、サイクル間の race も含めて per-node 残量を一貫した状態で評価できる
+- **least-loaded 戦略の選択**: 仮配置では、消費を空きの大きいノードから順に控除する。実際の割り当て先は Kueue が選び、空きの少ないノードを優先するため（[kueue.md](kueue.md) §1.4）、仮配置とは一致しない。仮配置の選び方が影響するのは、ノードが未確定のジョブの控除と、同一サイクル内の累積控除だけである。1 つの候補の Pod はすべて同じ大きさなので、候補が収まるかどうかの判定は選び方によらない。ずれの影響は §2.6.5 を参照
+- **DISPATCHING/DISPATCHED の least-loaded 仮配置**: RUNNING のみを控除する楽観評価では、Watcher が `node_name` を記録するまでの数秒〜十数秒の間に複数ジョブが投入された場合、同じ残量に対して過剰に dispatch する。least-loaded 仮配置で in-flight ジョブを擬似的にノードへ割り当てることで、サイクル間の race も含めて per-node 残量を一貫した状態で評価できる
 - **sweep RUNNING ジョブの均等分配**: Watcher が記録する `node_name` は累積記録のため、現在実行中の pod 数を per-node に正確にマッピングできない。均等分配は近似だが、cluster-wide で合計消費量が正確であり、典型ケースで合理的な per-node 推定となる。次サイクルで状態が更新されれば自然に補正される
-- **sweep 新規 admit で全 pod fit を要求**: 1 タスクのみで admit すると、新規 sweep の Pending pod が既存 sweep の pod rotation と競合し、起動済み sweep の next task が配置できない事象が起きうる。全 pod fit を要求することで起動済み sweep が邪魔されないことを保証する。代わりに大型 sweep の起動が遅れる場合があるが、隙間充填（§2.4）が `GAP_FILLING_STALL_THRESHOLD_SEC` 経過後に最終救済として効く
+- **sweep 新規 dispatch で全 pod fit を要求**: TAS は全 Pod が収まる sweep だけを admit する。一部の Pod しか収まらない sweep を dispatch しても、Kueue で待つだけである。起動済みの sweep の枠は TAS が保護するため、本プレチェックで保護する必要はない。代わりに大型 sweep の起動が遅れる場合があるが、隙間充填（§2.4）が `GAP_FILLING_STALL_THRESHOLD_SEC` 経過後に最終救済として効く
 - **既存の隙間充填（§2.4）との関係**: 隙間充填は同一 `(namespace, flavor)` の滞留ジョブが存在する場合のみ起動し、flavor 単位の合計利用可能リソースで判定する。本プレチェックは全 dispatch サイクルで動作し、per-node 残量で判定する。両者は独立に動作し、本プレチェックの導入により隙間充填まで進む滞留事象自体が減ることが期待される
 - **K8s API は参照しない**: per-node 残量は DB の `node_resources` テーブルのみから算出する。これにより K8s API 障害が Dispatcher に波及しない。`node_resources` の同期遅延（`NODE_RESOURCE_SYNC_INTERVAL_SEC`、デフォルト 300 秒）はノード追加・撤去の検知遅延として現れるが、in-flight ジョブの least-loaded 仮配置と RUNNING ジョブの控除はリアルタイムの DB 状態で行われるため、ジョブ流入による per-node 残量変動は即座に反映される
 
@@ -638,15 +647,18 @@ candidates = filter_by_node_capacity(session, candidates, settings)  # 追加
 
 | 設定 | ConfigMap キー | デフォルト値 | 説明 |
 |---|---|---|---|
-| per-node bin-packing プレチェックの有効/無効 | `NODE_BIN_PACKING_ENABLED` | true | false にすると本プレチェックをスキップする（従来動作） |
+| per-node bin-packing プレチェックの有効/無効 | `NODE_BIN_PACKING_ENABLED` | true | false にすると本プレチェックをスキップする。ノードに収まらないジョブも dispatch され、Kueue で待つ |
 
 #### 2.6.5 制約と限界
 
-- **kube-scheduler の選択を予測しきれない**: least-loaded による仮配置は kube-scheduler のデフォルト挙動を模倣するが、anti-affinity・topology spread・追加プラグイン等の影響で実選択と乖離する可能性がある。乖離が起きると候補は通過しても実 admit で配置できないケースが残る。ただし通過させない場合と比べて改善される
+- **Kueue の割り当て先とは一致しない**: 仮配置は空きの大きいノードから控除するが、Kueue は空きの少ないノードを優先する。このため、ノードが未確定のジョブがある間は、判定が次のどちらかにずれる場合がある。どちらもジョブが失われたり、ノードに過剰に配置されたりすることはない
+  - 実際には収まる候補を除外する。例えば、空きが 10 CPU のノード 2 台に 4 CPU のジョブを 2 つ dispatch した直後は、残量を各 6 CPU と見積もり、8 CPU の候補を除外する。Kueue が 2 つを同じノードに割り当てると、もう 1 台には 10 CPU の空きがある。`node_name` が記録された次のサイクルで dispatch される
+  - 実際には収まらない候補を通過させる。通過したジョブは、空きが出るまで Kueue で待つ
+- **sweep の終盤に他のジョブを待たせる**: 残りタスク数が並列数を下回っても、sweep が終了するまで `parallelism` 個の Pod の分を控除し続ける。TAS も同じ量の枠を終了まで確保するため（[kueue.md](kueue.md) §1.4）、残りタスク数に合わせて控除を減らしても、通過したジョブは Kueue で待つ。開始が早まらないうえに、隙間充填と滞留ガードが不要に発動するため、控除は減らさない
 - **sweep RUNNING の per-node 推定誤差**: 均等分配は近似であり、実際の pod 配置が偏っている場合に誤差が生じる。誤差は cluster-wide では相殺されるが、特定ノードの判定が緩く/厳しくなる可能性がある。誤差の影響は小さく、次サイクルで状態が更新されれば自然に補正される
 - **node_resources の同期遅延**: Watcher が 300 秒間隔でしか同期しないため、ノード追加・撤去の検知に最大 5 分の遅延がある。新ノード追加時は古い情報で判定するため候補が誤って除外されるが、5 分後に補正される
 - **node_name が DB に未記録の RUNNING ジョブ**: Watcher が Pod の取得に失敗すると、`node_name` が NULL のまま RUNNING になる。このジョブは実際のノードが不明なため、DISPATCHING/DISPATCHED ジョブと同じ least-loaded 仮配置で控除する。仮配置先が実際のノードと異なる間は、実際のノードの残量を多く見積もる。Watcher は次に取得できたサイクルで `node_name` を記録するため、通常は一時的である（[watcher.md](watcher.md) §4.3.1 参照）
-- **すり抜けた滞留の後始末**: 上記の限界により候補が通過しても実 admit で配置できないケースは残る。この滞留は Watcher の DISPATCHED 滞留ガードが `WATCHER_DISPATCH_TIMEOUT_SEC` 経過後に `QUEUED` へ差し戻し、指数バックオフを設定する（[watcher.md](watcher.md) §3 ステップ 10 参照）。プレチェックが「空いている」と誤判定し続ける構造的なケース（cjob 以外の Pod による占有等）では dispatch → 差し戻し のループになるが、バックオフにより浪費は減衰する
+- **すり抜けた滞留の後始末**: 上記の限界により、候補が通過しても admit されないケースは残る。この滞留は Watcher の DISPATCHED 滞留ガードが `WATCHER_DISPATCH_TIMEOUT_SEC` 経過後に `QUEUED` へ差し戻し、指数バックオフを設定する（[watcher.md](watcher.md) §3 ステップ 10 参照）。プレチェックが「空いている」と誤判定し続ける構造的なケース（cjob 以外の Pod による占有等）では dispatch → 差し戻し のループになるが、バックオフにより浪費は減衰する
 
 #### 2.6.6 擬似コード
 

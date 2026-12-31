@@ -699,12 +699,11 @@ def _find_least_loaded(
 ) -> int | None:
     """Return the index of the node with the largest CPU residual that fits.
 
-    Mirrors kube-scheduler's default LeastAllocated scoring (spread). This
-    causes virtual placements to spread across nodes, matching what
-    kube-scheduler would actually do. Spread placement is also more
-    conservative for subsequent candidates within the same cycle than
-    best-fit (concentrate), since residuals shrink across all nodes rather
-    than draining one node at a time.
+    This does not predict the node that Kueue assigns: Topology Aware
+    Scheduling prefers the node with the least free capacity. Whether a single
+    candidate fits does not depend on the choice, because all of its pods have
+    the same size. See docs/architecture/dispatcher.md §2.6.5 for the effect on
+    jobs whose node is not known yet.
     """
     best_idx: int | None = None
     best_remaining: int | None = None
@@ -788,9 +787,8 @@ def _subtract_in_flight_least_loaded(
     """Subtract DISPATCHING/DISPATCHED job consumption via least-loaded placement.
 
     These jobs have not been observed running by Watcher yet, so node_name
-    is unknown. Simulate kube-scheduler's default LeastAllocated scoring
-    (spread) so that candidates evaluated later see a residual that already
-    accounts for in-flight jobs.
+    is unknown. Place them virtually so that candidates evaluated later see a
+    residual that already accounts for in-flight jobs.
 
     Also handles RUNNING jobs whose node_name the Watcher could not record yet
     (watcher.md §4.3.1).
@@ -823,8 +821,7 @@ def _subtract_in_flight_least_loaded(
         for _ in range(num_pods):
             idx = _find_least_loaded(nodes, cpu, mem, gpu)
             if idx is None:
-                # No fit; stop. This matches kube-scheduler behaviour where
-                # the remaining pods stay Pending until capacity frees up.
+                # No fit; treat the residual as used up and stop.
                 break
             nodes[idx]["cpu"] = int(nodes[idx]["cpu"]) - cpu
             nodes[idx]["mem"] = int(nodes[idx]["mem"]) - mem
@@ -838,8 +835,8 @@ def filter_by_node_capacity(
 
     For each candidate, simulate bin-packing of its pods (1 for non-sweep,
     parallelism for sweep) onto per-flavor node residuals via least-loaded
-    placement (kube-scheduler's default LeastAllocated). A candidate is
-    admitted only when ALL of its pods can be placed.
+    placement. A candidate is dispatched only when ALL of its pods can be
+    placed, which is also the condition for Kueue to admit it.
 
     Residuals are derived from node_resources minus consumption of RUNNING
     jobs (via node_name) and DISPATCHING/DISPATCHED jobs (via least-loaded

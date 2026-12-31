@@ -114,7 +114,7 @@ K8s Job の消失検出の詳細は [watcher.md](watcher.md) §3 ステップ 8 
 
 | 設定 | 設定箇所 | 値 | 管理主体 | 適用単位 | 説明 |
 |---|---|---|---|---|---|
-| `NODE_BIN_PACKING_ENABLED` | ConfigMap | true | Dispatcher | 全体 | per-node bin-packing プレチェックの有効/無効。false にするとプレチェックをスキップし、Kueue の flavor 単位 nominalQuota のみで admit する従来動作になる |
+| `NODE_BIN_PACKING_ENABLED` | ConfigMap | true | Dispatcher | 全体 | per-node bin-packing プレチェックの有効/無効。false にするとプレチェックをスキップし、ノードに収まらないジョブも dispatch する。そのジョブは Kueue の Topology Aware Scheduling（[kueue.md](kueue.md) §1.4）により admit されず、`DISPATCHED` のまま待つ |
 
 per-node bin-packing プレチェックの詳細は [dispatcher.md](dispatcher.md) §2.6 を参照。
 
