@@ -195,7 +195,7 @@ The Dispatcher alone cannot detect K8s Job completion / failure, so the Watcher 
 
 10. Requeue jobs stalled in `DISPATCHED` back to `QUEUED` (guard for unschedulable jobs)
 
-    cjob does not set `activeDeadlineSeconds` on K8s Jobs (Step 9), so there is no mechanism to terminate a job pinned in `DISPATCHED` because it cannot be placed on any node. Left alone, such a job occupies ClusterQueue quota and namespace ResourceQuota indefinitely, blocking admission of other users' jobs. The Dispatcher's per-node bin-packing pre-check ([dispatcher.md](dispatcher.md) §2.6) lowers the probability of a stall, but stalls remain possible because kube-scheduler's choice cannot be predicted exactly and because `node_resources` is synced with a delay (§2.6.5). This step is the last line of defence.
+    cjob does not set `activeDeadlineSeconds` on K8s Jobs (Step 9), so there is no mechanism to terminate a job pinned in `DISPATCHED` because it cannot be placed on any node. Left alone, such a job occupies ClusterQueue quota and namespace ResourceQuota indefinitely, blocking admission of other users' jobs. The Dispatcher's per-node bin-packing pre-check ([dispatcher.md](dispatcher.md) §2.6) lowers the probability of a stall, but stalls remain possible because the provisional placement differs from the nodes assigned by Kueue and because `node_resources` is synced with a delay (§2.6.5). This step is the last line of defence.
 
     **Targets:** jobs satisfying all of the following
 
@@ -399,7 +399,7 @@ The second condition exists for sweeps made up of very short tasks. If each task
 
 `status.failed` being 1 or more is not sufficient on its own, because it also counts failures in which no container started, such as Pods rejected by the node. The "has-run check" excludes them so that the time limit does not start and usage is not added while nothing has run. When it cannot be confirmed that the tasks never started, for example because fetching Pods failed, the sweep is treated as having run and transitions.
 
-**When the remaining Pods are not placed:** a sweep in which some tasks have finished and the remaining Pods are not placed also becomes `RUNNING`. It is no longer a target of the stall guard, so if the Pods are never placed, it waits until its time limit and becomes `FAILED` (`time limit exceeded`), occupying ClusterQueue quota and the namespace's ResourceQuota in the meantime. It is not requeued because the time limit is treated as a limit from the start of the first task until all tasks finish (§4.2). Requeueing would run the completed tasks again and restart the measurement.
+**When the remaining Pods are not placed:** Kueue's Topology Aware Scheduling reserves the slots for the sweep's parallelism until the sweep finishes ([kueue.md](kueue.md) §1.4). Other jobs do not take these slots, but the remaining Pods wait to be placed if an assigned node has stopped or been cordoned, or if non-cjob Pods have used the slots. Such a sweep also becomes `RUNNING` if some of its tasks have finished. It is no longer a target of the stall guard, so if the Pods are never placed, it waits until its time limit and becomes `FAILED` (`time limit exceeded`), occupying ClusterQueue quota and the namespace's ResourceQuota in the meantime. It is not requeued because the time limit is treated as a limit from the start of the first task until all tasks finish (§4.2). Requeueing would run the completed tasks again and restart the measurement.
 
 **Expected constraints:**
 

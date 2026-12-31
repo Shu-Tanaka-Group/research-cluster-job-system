@@ -618,6 +618,16 @@ integrations:
     # - Pos # ←PodやDeploymentなどを範囲対象から外す
 ```
 
+同じ `controller_manager_config.yaml` の最上位（`integrations` と同じ階層）に、次の `featureGates` を追加する。ノードが停止したときに、正常なノードで実行中のタスクまで中断されることを防ぐためである（[architecture/kueue.md](architecture/kueue.md) §1.4 参照）。
+
+```yaml
+featureGates:
+  TASFailedNodeReplacementFailFast: false
+  TASReplaceNodeOnPodTermination: false
+```
+
+feature gate は Deployment の起動引数 `--feature-gates` でも指定できるが、使わない。両方で指定すると、kueue-controller-manager が起動しない。
+
 ### 15.1 Prometheus メトリクスの scrape 設定
 
 #### CJob アプリケーションメトリクス
@@ -671,11 +681,11 @@ kubectl rollout restart deployment kueue-controller-manager -n kueue-system
 
 ### 15.3 Kueue リソースの作成
 
-ClusterQueue および ResourceFlavor の YAML はリポジトリに同梱していない。`nominalQuota`・`nodeLabels`・`nodeTaints`・flavor 名といった値は各クラスタのノード構成に依存し、デフォルト値をそのまま適用すると設定漏れや誤った quota での運用に繋がりかねないため、管理者が自環境に合わせて作成する運用としている。
+Topology・ResourceFlavor・ClusterQueue の YAML はリポジトリに同梱していない。`nominalQuota`・`nodeLabels`・`nodeTaints`・flavor 名といった値は各クラスタのノード構成に依存し、デフォルト値をそのまま適用すると設定漏れや誤った quota での運用に繋がりかねないため、管理者が自環境に合わせて作成する運用としている。
 
 テンプレートと設定例は [architecture/kueue.md](architecture/kueue.md) を参照する:
 
-- §1 ResourceFlavor: 命名規則、テンプレート、CPU / GPU ノード用の設定例
+- §1 ResourceFlavor: 命名規則、テンプレート、CPU / GPU ノード用の設定例、Topology（§1.4）
 - §2 ClusterQueue: テンプレート、flavor ごとの `nominalQuota` の設定方法、`queueingStrategy` / `preemption` の設計判断
 
 LocalQueue は各 user namespace に作成するため、§11 の namespace 作成スクリプトで扱う（ここでは扱わない）。
@@ -684,11 +694,12 @@ LocalQueue は各 user namespace に作成するため、§11 の namespace 作�
 
 ```bash
 # 管理者が作成したファイルのパスに読み替える
+kubectl apply -f <path-to-topology.yaml>
 kubectl apply -f <path-to-resource-flavor.yaml>
 kubectl apply -f <path-to-cluster-queue.yaml>
 ```
 
-ResourceFlavor を先に作成する必要がある（ClusterQueue が参照するため）。適用後は `cjobctl cluster show-quota` で ClusterQueue の nominalQuota が期待通り設定されていることを確認する。後から flavor を追加する手順は §16.3 を参照。
+参照される側から順に作成する（ClusterQueue は ResourceFlavor を、ResourceFlavor は Topology を参照するため）。`topologyName` は ClusterQueue に含める全 flavor の ResourceFlavor に設定する。1 つでも設定がないと、`topologyName` を設定した flavor のジョブがすべて admit されなくなる（[architecture/kueue.md](architecture/kueue.md) §1.4 参照）。適用後は `cjobctl cluster show-quota` で ClusterQueue の nominalQuota が期待通り設定されていることを確認する。後から flavor を追加する手順は §16.3 を参照。
 
 ---
 
@@ -698,7 +709,7 @@ ResourceFlavor を先に作成する必要がある（ClusterQueue が参照す�
 
 **重要:** ConfigMap `JOB_NODE_TAINT`・Kueue ResourceFlavor の `nodeTaints`・ノードの Taint の 3 箇所は同じ値に統一する必要がある。不一致の場合、Job Pod がスケジュールされない。
 
-**Taint を使わない運用（共用ノード）:** 専用ノードを持たない環境では `JOB_NODE_TAINT` を空文字列に設定し、Kueue ResourceFlavor の `nodeTaints` を省略し、ノードへの Taint 付与を行わない。
+**計算ノードは cjob 専用とする:** cjob のジョブと DaemonSet 以外の Pod を計算ノードに置かない（[architecture/prerequisites.md](architecture/prerequisites.md) §1 参照）。cjob 以外のワークロードとノードを共用する運用はサポートしない。Taint を省略できるのは、cjob 以外の Pod が置かれないことを別の方法（admission policy による制限など）で保証できる場合に限る。省略する場合は、`JOB_NODE_TAINT` を空文字列に設定し、Kueue ResourceFlavor の `nodeTaints` と `tolerations` を省略し、ノードへの Taint 付与を行わない。
 
 ### maxPods の調整
 
@@ -777,6 +788,7 @@ metadata:
 spec:
   nodeLabels:
     cjob.io/flavor: "<flavor名>"    # ステップ 1 で付与したラベルと一致させる
+  topologyName: cjob-topology       # 必須（既存の flavor と同じ Topology を指定する）
   nodeTaints:
     - key: "role"
       value: "computing"
@@ -786,6 +798,12 @@ spec:
       operator: "Equal"
       value: "computing"
       effect: "NoSchedule"
+```
+
+**重要:** `topologyName` を設定せずにステップ 3 に進むと、既存の flavor のジョブもすべて admit されなくなる（[architecture/kueue.md](architecture/kueue.md) §1.4 参照）。`topologyName` を設定すると、以後 `spec` は変更できない。変更する場合は [operations.md](operations.md) §8.7 の手順で作り直す。ステップ 3 の前に、全 flavor の `TOPOLOGYNAME` に値があることを確認する。
+
+```bash
+kubectl get resourceflavors -o custom-columns=NAME:.metadata.name,TOPOLOGYNAME:.spec.topologyName
 ```
 
 #### 3. ClusterQueue に flavor を追加する
@@ -932,8 +950,10 @@ kubectl apply -k /path/to/my-overlay
 # IF NOT EXISTS を使用しているため再デプロイ時も安全に再実行できる。
 
 # 5. Kueue リソースの作成
-#    ResourceFlavor / ClusterQueue の YAML は環境依存のため管理者が作成する。
+#    Kueue は §15 の設定（integrations と featureGates）でインストールしておく。
+#    Topology / ResourceFlavor / ClusterQueue の YAML は環境依存のため管理者が作成する。
 #    §15.3 および architecture/kueue.md のテンプレートを参照。
+kubectl apply -f <path-to-topology.yaml>
 kubectl apply -f <path-to-resource-flavor.yaml>
 kubectl apply -f <path-to-cluster-queue.yaml>
 

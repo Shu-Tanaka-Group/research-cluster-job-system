@@ -359,7 +359,7 @@ The ORM objects of the candidates must not be referenced inside the loop. SQLAlc
 
 Kueue's `BestEffortFIFO` admits smaller subsequent jobs first when the head-of-line job cannot be admitted. Under the `preemption: Never` constraint, large jobs requiring an entire node may starve in environments where small jobs are continuously submitted.
 
-To address this, the Dispatcher uses time_limit to perform gap filling in the time dimension. Space-based packing (node placement) is delegated to Kueue + K8s Scheduler, while the Dispatcher focuses exclusively on the control of "dispatching only jobs that fit in the gap until resources free up for large jobs."
+To address this, the Dispatcher uses time_limit to perform gap filling in the time dimension. Space-based packing (node placement) is delegated to Kueue's Topology Aware Scheduling ([kueue.md](kueue.md) §1.4), while the Dispatcher focuses exclusively on the control of "dispatching only jobs that fit in the gap until resources free up for large jobs."
 
 #### 2.4.2 Detecting Stalled Jobs
 
@@ -553,7 +553,9 @@ def apply_gap_filling(
 - **Resource estimation accuracy**: Since only RUNNING jobs are aggregated, resource consumption of recently DISPATCHED jobs admitted by Kueue but not yet transitioned to RUNNING is not reflected. This may result in a slight overestimate of available resources. While DRF scores add estimated consumption of DISPATCHING/DISPATCHED jobs via the in-flight CTE (see §1.2), gap-filling resource estimation is based on actual ClusterQueue consumption (RUNNING only), so a similar correction is not applied. Kueue makes the final admission decision, so there is no practical harm
 - **Node placement is not considered**: Gap-filling resource estimation uses per-flavor totals and does not consider individual node availability. Cases where the total fits but a specific node has no capacity are filtered by the per-node bin-packing pre-check in §2.6
 - **When time_limit_seconds significantly deviates from actual runtime**: If a user sets time_limit much longer than the actual runtime, T estimation becomes too conservative and the effectiveness of gap filling diminishes. However, this only biases control in the conservative direction (fewer dispatches) and does not worsen starvation
-- **Sweeps whose remaining Pods are not placed are not protected**: Stalled job detection only covers DISPATCHED jobs and requeued jobs. A sweep in which some tasks have run becomes RUNNING (see [watcher.md](watcher.md) §4.3), so gap filling is not triggered even if its remaining Pods are waiting for a free node. If small jobs in the same `(namespace, flavor)` keep taking the free capacity first, the sweep may reach its time limit without the remaining Pods being placed
+- **Sweeps whose remaining Pods are not placed are not covered by the detection**: Stalled job detection only covers DISPATCHED jobs and requeued jobs. A sweep in which some tasks have run becomes RUNNING (see [watcher.md](watcher.md) §4.3), so gap filling is not triggered even if its remaining Pods are waiting to be placed. Because Topology Aware Scheduling reserves the slots for the sweep's parallelism until the sweep finishes ([kueue.md](kueue.md) §1.4), a sweep normally does not wait because other jobs have taken its slots. The remaining Pods wait to be placed in the following cases
+  - **An assigned node has stopped**: Kueue looks for a replacement node, but if the other nodes have no free capacity, the Pods wait until some becomes available. The Dispatcher keeps dispatching other jobs in the meantime, so if small jobs keep taking the freed capacity first, the sweep may reach its time limit without a replacement node being found
+  - **An assigned node has been cordoned, or non-cjob Pods have used the slots**: The Pods can only run on their assigned node, so holding back the dispatch of other jobs does not resolve the wait
 
 ### 2.5 ResourceQuota Pre-check
 
@@ -591,7 +593,14 @@ Other 403s (RBAC denial, PodSecurityPolicy, etc. — true permanent errors) stil
 
 ### 2.6 Per-node Bin-packing Pre-check
 
-The Dispatcher checks per-node remaining capacity against dispatch candidates and excludes jobs that cannot be placed on any node (leaving them in QUEUED). This compensates for Kueue's constraint that the ClusterQueue admits jobs based only on per-flavor total nominalQuota, preventing the situation where "jobs that fit in the total but cannot be placed on individual nodes stall in DISPATCHED." This pre-check lowers the probability of a stall; stalls that slip through because of the limits in §2.6.5 are requeued by the Watcher's DISPATCHED stall guard (see [watcher.md](watcher.md) §3 Step 10). The two are complementary.
+The Dispatcher checks per-node remaining capacity against dispatch candidates and excludes jobs that cannot be placed on any node (leaving them in QUEUED). This prevents the situation where "jobs that fit in the total but cannot be placed on individual nodes stall in DISPATCHED."
+
+Kueue does not admit jobs that do not fit on the nodes either, because of Topology Aware Scheduling (TAS, [kueue.md](kueue.md) §1.4). The pre-check is used together with TAS to keep such jobs in QUEUED instead of passing them to Kueue. Passing them to Kueue would make the following two points worse.
+
+- Up to `DISPATCH_BUDGET_PER_NAMESPACE` jobs that do not fit are passed to Kueue per `(namespace, flavor)`, and among them, jobs are processed in creation order instead of DRF priority order
+- The stall guard requeues jobs that have waited in Kueue for `WATCHER_DISPATCH_TIMEOUT_SEC` or longer, and they cannot start during the backoff even if capacity becomes free
+
+This pre-check lowers the probability of a stall; stalls that slip through because of the limits in §2.6.5 are requeued by the Watcher's DISPATCHED stall guard (see [watcher.md](watcher.md) §3 Step 10). The two are complementary.
 
 ```python
 # This is pseudocode for conceptual explanation.
@@ -611,9 +620,9 @@ candidates = filter_by_node_capacity(session, candidates, settings)  # added
    - Normal jobs (`completions IS NULL`): subtract `cpu_millicores` / `memory_mib` / `gpu` from the single node specified by `node_name`
    - Sweep jobs (`completions IS NOT NULL`): `node_name` is a cumulative record (all nodes the Watcher has observed pods placed on), and the current pod count per node is unknown. Treat `parallelism` pods as **evenly distributed** across the listed nodes, and subtract `floor(parallelism / N) × per_pod_resource` from each node (N is the number of nodes in the list). The remainder pods from `parallelism mod N` are assigned 1 extra pod each, starting from the front of the list
 3. **Subtract DISPATCHING/DISPATCHED job consumption via least-loaded provisional placement:**
-   - These jobs have `node_name` not yet determined (the Watcher records it on transition to RUNNING), so the node that kube-scheduler is likely to select is estimated
-   - For each job's per-pod resource request, select **the node with the largest remaining capacity among those that can fit** (least-loaded; matching kube-scheduler's default LeastAllocated), and subtract 1 pod's worth from that node
-   - For sweep jobs, each of `parallelism` pods is placed sequentially using least-loaded. If a pod cannot be placed midway, treat remaining capacity as exhausted and stop at that point (to match the actual kube-scheduler behavior)
+   - These jobs have `node_name` not yet determined (the Watcher records it on transition to RUNNING), so the node whose capacity they consume is decided provisionally
+   - For each job's per-pod resource request, select **the node with the largest remaining capacity among those that can fit** (least-loaded), and subtract 1 pod's worth from that node
+   - For sweep jobs, each of `parallelism` pods is placed sequentially using least-loaded. If a pod cannot be placed midway, treat remaining capacity as exhausted and stop at that point
 
 If the `node_resources` table is empty (Watcher not yet started), this check is skipped and all candidates pass through.
 
@@ -623,16 +632,16 @@ For each candidate job, attempt bin-packing against the node remaining capacitie
 
 1. For the candidate's per-pod resource request (1 pod for normal jobs, `parallelism` pods for sweep jobs), attempt **whether all pods can be placed using least-loaded**
 2. **Normal jobs**: pass if there is a node that can fit 1 pod, otherwise exclude (held in QUEUED)
-3. **Sweep jobs**: pass only if all `parallelism` pods can be placed; exclude if even one cannot be placed. This decision prevents a partial-launch new sweep from conflicting with already-running sweep pod placements
+3. **Sweep jobs**: pass only if all `parallelism` pods can be placed; exclude if even one cannot be placed. TAS also admits only sweeps whose Pods all fit, so the same condition is used
 4. The resources consumed by passed candidates are subtracted from the selected node's remaining capacity and reflected in subsequent candidate decisions (intra-cycle cumulative tracking prevents over-dispatch)
 5. If no node corresponding to the candidate's `flavor` exists in `node_resources`, pass through without restriction (e.g., immediately after flavor configuration changes)
 
 #### 2.6.3 Design Decisions
 
-- **Choice of least-loaded strategy**: matches kube-scheduler's default scoring (`LeastAllocated`), which places pods on the most-empty nodes. This reduces the divergence between provisional placement and actual admission, and when evaluating multiple candidates within the same cycle, produces a conservative behavior where "a little is subtracted from every node, making per-node remaining capacity uniformly smaller." Best-fit (concentrating on the smallest remaining capacity) skews provisional placement, mistakenly judging unused nodes as available and causing over-admission
-- **Least-loaded provisional placement for DISPATCHING/DISPATCHED**: An optimistic evaluation that subtracts only RUNNING leads to recurrence of over-admission on the same node when multiple jobs are submitted during the few to tens of seconds before the Watcher records `node_name`. By pseudo-assigning in-flight jobs to nodes via least-loaded provisional placement, per-node remaining capacity can be evaluated consistently, including races between cycles
+- **Choice of least-loaded strategy**: Provisional placement subtracts consumption starting from the nodes with the most free capacity. The actual assignment is made by Kueue, which prefers nodes with less free capacity ([kueue.md](kueue.md) §1.4), so it does not match the provisional placement. The choice of strategy only affects the subtraction for jobs whose node is not yet determined and the intra-cycle cumulative subtraction. All Pods of one candidate have the same size, so whether the candidate fits does not depend on the strategy. See §2.6.5 for the effect of the difference
+- **Least-loaded provisional placement for DISPATCHING/DISPATCHED**: An optimistic evaluation that subtracts only RUNNING dispatches too many jobs against the same remaining capacity when multiple jobs are submitted during the few to tens of seconds before the Watcher records `node_name`. By pseudo-assigning in-flight jobs to nodes via least-loaded provisional placement, per-node remaining capacity can be evaluated consistently, including races between cycles
 - **Even distribution for sweep RUNNING jobs**: Because the `node_name` recorded by the Watcher is a cumulative record, the currently running pod count cannot be accurately mapped per node. Even distribution is an approximation, but cluster-wide total consumption is accurate, and it provides a reasonable per-node estimate in typical cases. State updates in the next cycle naturally correct it
-- **Requiring all pods to fit for new sweep admission**: If admission is granted with only 1 task, Pending pods of a new sweep can conflict with the pod rotation of existing sweeps, preventing the next task of an already-running sweep from being placed. Requiring all pods to fit guarantees that already-running sweeps are not disturbed. As a tradeoff, large sweeps may experience delayed startup, but gap filling (§2.4) acts as a last resort after `GAP_FILLING_STALL_THRESHOLD_SEC` elapses
+- **Requiring all pods to fit for new sweep dispatch**: TAS admits only sweeps whose Pods all fit. Dispatching a sweep of which only some Pods fit just makes it wait in Kueue. TAS protects the slots of already-running sweeps, so this pre-check does not need to protect them. As a tradeoff, large sweeps may experience delayed startup, but gap filling (§2.4) acts as a last resort after `GAP_FILLING_STALL_THRESHOLD_SEC` elapses
 - **Relationship with existing gap filling (§2.4)**: Gap filling activates only when stalled jobs exist in the same `(namespace, flavor)` and judges based on per-flavor total available resources. This pre-check operates in every dispatch cycle and judges based on per-node remaining capacity. The two operate independently, and the introduction of this pre-check is expected to reduce stall events that proceed to gap filling
 - **K8s API is not queried**: per-node remaining capacity is computed solely from the DB's `node_resources` table. This prevents K8s API failures from propagating to the Dispatcher. Synchronization delay of `node_resources` (`NODE_RESOURCE_SYNC_INTERVAL_SEC`, default 300 seconds) manifests as a detection delay for node additions/removals, but in-flight job least-loaded provisional placement and RUNNING job subtraction are performed on real-time DB state, so per-node remaining capacity changes from job inflow are reflected immediately
 
@@ -640,15 +649,18 @@ For each candidate job, attempt bin-packing against the node remaining capacitie
 
 | Setting | ConfigMap Key | Default Value | Description |
 |---|---|---|---|
-| Per-node bin-packing pre-check enable/disable | `NODE_BIN_PACKING_ENABLED` | true | Set to false to skip this pre-check (legacy behavior) |
+| Per-node bin-packing pre-check enable/disable | `NODE_BIN_PACKING_ENABLED` | true | Set to false to skip this pre-check. Jobs that do not fit on any node are also dispatched and wait in Kueue |
 
 #### 2.6.5 Constraints and Limitations
 
-- **Cannot fully predict kube-scheduler's choice**: Least-loaded provisional placement mimics kube-scheduler's default behavior, but may diverge from the actual choice due to anti-affinity, topology spread, additional plugins, etc. When divergence occurs, candidates may pass through but cannot be placed during actual admission. However, this is an improvement compared to not passing them through
+- **Does not match the nodes assigned by Kueue**: Provisional placement subtracts from nodes with more free capacity, whereas Kueue prefers nodes with less free capacity. While there are jobs whose node is not yet determined, the decision can therefore be wrong in one of the following two ways. In neither case are jobs lost or too many Pods placed on a node
+  - A candidate that would actually fit is excluded. For example, right after two 4-CPU jobs are dispatched to two nodes with 10 free CPUs each, the remaining capacity is estimated at 6 CPUs per node, and an 8-CPU candidate is excluded. If Kueue assigns both jobs to the same node, the other node has 10 free CPUs. The candidate is dispatched in the next cycle after `node_name` is recorded
+  - A candidate that does not actually fit passes. A job that has passed waits in Kueue until capacity becomes free
+- **Other jobs wait near the end of a sweep**: Even when the number of remaining tasks falls below the parallelism, the amount for `parallelism` Pods is subtracted until the sweep finishes. TAS also reserves the same number of slots until the end ([kueue.md](kueue.md) §1.4), so even if the subtraction were reduced to match the remaining tasks, the jobs that pass would wait in Kueue. They would not start any earlier, and gap filling and the stall guard would be triggered unnecessarily, so the subtraction is not reduced
 - **Per-node estimation error for sweep RUNNING jobs**: Even distribution is an approximation, and errors occur when actual pod placement is skewed. The error cancels out cluster-wide, but the judgment for specific nodes may become looser or stricter. The impact of the error is small, and state updates in the next cycle naturally correct it
 - **node_resources synchronization delay**: Because the Watcher synchronizes only every 300 seconds, there is up to 5 minutes of delay in detecting node additions/removals. When new nodes are added, judgment uses old information so candidates may be wrongly excluded, but it is corrected after 5 minutes
 - **RUNNING jobs with no node_name recorded in the DB**: When the Watcher fails to fetch Pods, a job becomes RUNNING with `node_name` still NULL. Because its actual node is unknown, it is subtracted with the same least-loaded provisional placement as DISPATCHING/DISPATCHED jobs. While the provisional node differs from the actual node, the remaining capacity of the actual node is overestimated. This is normally temporary, because the Watcher records `node_name` in the next cycle in which the fetch succeeds (see [watcher.md](watcher.md) §4.3.1)
-- **Cleaning up stalls that slip through**: Because of the limits above, cases remain where a candidate passes but cannot actually be placed at admission time. Such a stall is requeued to `QUEUED` by the Watcher's DISPATCHED stall guard after `WATCHER_DISPATCH_TIMEOUT_SEC`, with an exponential backoff (see [watcher.md](watcher.md) §3 Step 10). In structural cases where the pre-check keeps judging nodes as free (occupation by non-cjob Pods, etc.) this becomes a dispatch → requeue loop, but the backoff decays the waste
+- **Cleaning up stalls that slip through**: Because of the limits above, cases remain where a candidate passes but is not admitted. Such a stall is requeued to `QUEUED` by the Watcher's DISPATCHED stall guard after `WATCHER_DISPATCH_TIMEOUT_SEC`, with an exponential backoff (see [watcher.md](watcher.md) §3 Step 10). In structural cases where the pre-check keeps judging nodes as free (occupation by non-cjob Pods, etc.) this becomes a dispatch → requeue loop, but the backoff decays the waste
 
 #### 2.6.6 Pseudocode
 

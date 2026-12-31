@@ -27,6 +27,7 @@ K3S_VERSION="${K3S_VERSION:-v1.36.4+k3s1}"
 # Must match docs/deployment.md section 15 (checked by
 # server/tests/test_deployment_config.py)
 KUEUE_VERSION="v0.16.4"
+KUEUE_FEATURE_GATES="{TASFailedNodeReplacementFailFast: false, TASReplaceNodeOnPodTermination: false}"
 STABLE_SECONDS="${STABLE_SECONDS:-60}"
 
 # Must be shorter than STABLE_SECONDS, so that a loop stuck in the first cycle is
@@ -150,14 +151,15 @@ install_kueue() {
     local manifest="$STATE_DIR/kueue-$KUEUE_VERSION.yaml"
     curl -fsSL -o "$manifest.orig" \
         "https://github.com/kubernetes-sigs/kueue/releases/download/$KUEUE_VERSION/manifests.yaml"
-    # Keep only batch/job, as in docs/deployment.md section 15. Otherwise Kueue
-    # also manages the submit-client Pod.
-    awk '
+    # Configure Kueue as in docs/deployment.md section 15. With frameworks other
+    # than batch/job, Kueue would also manage the submit-client Pod.
+    awk -v gates="$KUEUE_FEATURE_GATES" '
+        /^ *kind: Configuration$/ { print; sub(/kind:.*/, "featureGates: " gates); configs++ }
         /^ *frameworks:$/ { in_list = 1; print; next }
         in_list && /^ *- / { if ($0 ~ /"batch\/job"/) { print; kept++ } next }
         { in_list = 0; print }
-        END { exit kept == 1 ? 0 : 1 }
-    ' "$manifest.orig" >"$manifest" || die "unexpected integrations.frameworks in the Kueue manifest"
+        END { exit kept == 1 && configs == 1 ? 0 : 1 }
+    ' "$manifest.orig" >"$manifest" || die "unexpected controller_manager_config.yaml in the Kueue manifest"
     k apply --server-side -f "$manifest" >/dev/null
     k -n kueue-system rollout status deployment/kueue-controller-manager --timeout=300s
 }
@@ -267,6 +269,20 @@ check_jobs() {
     log "[2] Running jobs"
     k -n "$USER_NS" exec -i submit-client -- python - <"$OVERLAY/smoke_job.py"
     ok "the jobs finished and added usage as expected"
+    assert_topology_assigned
+}
+
+# Kueue also admits the jobs when Topology Aware Scheduling is not in effect.
+assert_topology_assigned() {
+    local levels
+    levels="$(k -n "$USER_NS" get workloads \
+        -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.admission.podSetAssignments[0].topologyAssignment.levels[*]}{"\n"}{end}')"
+    [ -n "$levels" ] || die "no Kueue workloads found"
+    if printf '%s\n' "$levels" | grep -qv ' kubernetes.io/hostname$'; then
+        die "workloads without a node assigned by Kueue:
+$levels"
+    fi
+    ok "Kueue assigned a node to every job"
 }
 
 # Abort if the Pods differ from <before>, the earlier output of pod_restarts, or

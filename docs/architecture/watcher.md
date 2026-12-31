@@ -193,7 +193,7 @@ Dispatcher だけでは K8s Job の完了・失敗を検知できないため、
 
 10. `DISPATCHED` のまま滞留したジョブを `QUEUED` に差し戻す（配置不能ジョブのガード）
 
-    cjob は K8s Job に `activeDeadlineSeconds` を設定しない（ステップ 9）ため、どのノードにも配置できないまま `DISPATCHED` に張り付いたジョブを終了させる仕組みが存在しない。放置すると ClusterQueue の quota と namespace の ResourceQuota を無期限に占有し、他ユーザーのジョブの admit を妨げる。Dispatcher の per-node bin-packing プレチェック（[dispatcher.md](dispatcher.md) §2.6）は滞留の発生確率を下げるが、kube-scheduler の選択予測との乖離や `node_resources` の同期遅延により滞留は残り得る（§2.6.5）。本ステップはその最終防衛線である。
+    cjob は K8s Job に `activeDeadlineSeconds` を設定しない（ステップ 9）ため、どのノードにも配置できないまま `DISPATCHED` に張り付いたジョブを終了させる仕組みが存在しない。放置すると ClusterQueue の quota と namespace の ResourceQuota を無期限に占有し、他ユーザーのジョブの admit を妨げる。Dispatcher の per-node bin-packing プレチェック（[dispatcher.md](dispatcher.md) §2.6）は滞留の発生確率を下げるが、Kueue の割り当て先とのずれや `node_resources` の同期遅延により滞留は残り得る（§2.6.5）。本ステップはその最終防衛線である。
 
     **対象:** 以下をすべて満たすジョブ
 
@@ -397,7 +397,7 @@ K8s Job の `status.conditions` に従う（通常ジョブと同じロジック
 
 `status.failed` が 1 以上であるだけでは遷移させない。ノードに拒否された Pod など、コンテナが起動しなかった失敗も数えられるためである。何も実行されていないうちに制限時間の計測と使用量の加算を始めないよう、「実行の判定」で除く。Pod の取得に失敗した場合など、未起動と確認できない場合は、実行されたものとして遷移させる。
 
-**残りの Pod が配置されない場合:** 一部のタスクが終わり、残りの Pod が配置されない sweep も `RUNNING` になる。滞留ガードの対象から外れるため、配置されなければ制限時間まで待って `FAILED`（`time limit exceeded`）になり、その間は ClusterQueue の quota と namespace の ResourceQuota を占有する。差し戻さないのは、制限時間を「最初のタスクの開始から全タスクの終了まで」の上限として扱うためである（§4.2）。差し戻すと、完了済みのタスクを再実行し、計測もやり直すことになる。
+**残りの Pod が配置されない場合:** sweep の並列数分の枠は、Kueue の Topology Aware Scheduling が終了まで確保する（[kueue.md](kueue.md) §1.4）。他のジョブに枠を取られることはないが、割り当てられたノードが停止または cordon された場合と、cjob 以外の Pod が枠を使った場合は、残りの Pod が配置を待つ。このような sweep も、一部のタスクが終わっていれば `RUNNING` になる。滞留ガードの対象から外れるため、配置されなければ制限時間まで待って `FAILED`（`time limit exceeded`）になり、その間は ClusterQueue の quota と namespace の ResourceQuota を占有する。差し戻さないのは、制限時間を「最初のタスクの開始から全タスクの終了まで」の上限として扱うためである（§4.2）。差し戻すと、完了済みのタスクを再実行し、計測もやり直すことになる。
 
 **想定される制約:**
 

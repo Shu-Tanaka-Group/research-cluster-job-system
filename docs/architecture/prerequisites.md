@@ -13,7 +13,8 @@
 - Kueue を Kubernetes クラスタに導入する
 - 状態管理用に PostgreSQL を使用する（新規デプロイ）
 - ReadWriteMany 対応の StorageClass を導入済み（例: NFS subdir external provisioner）
-- ジョブキューシステム専用ノードには `cjob.io/flavor=<flavor名>` ラベルと `role=computing:NoSchedule` Taint が付与されている
+- 計算ノードは cjob 専用とする。cjob のジョブと DaemonSet 以外の Pod を置かない。Kueue の Topology Aware Scheduling は、ジョブに割り当てたノードの枠を、後から配置された cjob 以外の Pod が使うことを防げないためである（[kueue.md](kueue.md) §1.4 参照）
+- 計算ノードには `cjob.io/flavor=<flavor名>` ラベルと `role=computing:NoSchedule` Taint が付与されている。Taint を省略できるのは、cjob 以外の Pod が置かれないことを別の方法で保証できる場合に限る（[deployment.md](../deployment.md) §16 参照）
 - 想定規模：現在はユーザー数 10 名・ノード 2 台。ノード数をユーザー数に比例して増設する運用で、長時間ジョブ中心のワークロードの上限は、CPU のみの場合で 150〜200 名、CPU と GPU が混在する場合で 100〜130 名と推定している（詳細は [performance.md](performance.md) §6.3 参照）
 
 ## 2. 実行環境前提

@@ -314,7 +314,7 @@ This label is referenced in the following 2 places:
 | Kueue ResourceFlavor (`nodeLabels`) | Schedule Job Pods only to labeled nodes |
 | Watcher (`label_selector` in `RESOURCE_FLAVORS`) | Sync allocatable resources of labeled nodes to DB |
 
-Taints prevent non-job Pods from being scheduled on compute nodes. The ConfigMap `JOB_NODE_TAINT`, Kueue ResourceFlavor `nodeTaints`, and node Taint must all have the same value. If `JOB_NODE_TAINT` is an empty string, no taint is applied.
+Taints prevent non-job Pods from being scheduled on compute nodes. The ConfigMap `JOB_NODE_TAINT`, Kueue ResourceFlavor `nodeTaints`, and node Taint must all have the same value. If `JOB_NODE_TAINT` is an empty string, no taint is applied. Even then, another method must guarantee that no Pods other than jobs and DaemonSets are placed on compute nodes (see [deployment.md](deployment.md) §16).
 
 ### 7.2 Verifying Resource Information Sync
 
@@ -343,6 +343,25 @@ Use `--force` if you want to set the quota before the Watcher sync completes.
 cjobctl cluster set-quota --flavor cpu --cpu <new-total> --memory <new-total> --force
 ```
 
+### 7.4 Stopping a Compute Node for Maintenance
+
+Cordon the node to be maintained so that no new jobs are assigned to it.
+
+```bash
+kubectl cordon <node-name>
+```
+
+**Cordoning does not move already assigned sweeps to other nodes.** The Pods of subsequent tasks stay assigned to the cordoned node and wait to be placed (see [kueue.md](architecture/kueue.md) §1.4). The sweep may stay `RUNNING` and reach its time limit without its remaining tasks being run. Therefore, either confirm that the node is not running a sweep before cordoning it, or handle the sweep after cordoning in one of the following ways.
+
+- Stop the node. After the node has been NotReady for 30 seconds or longer, Kueue looks for a replacement node and reassigns the subsequent Pods. Tasks that were running when the node stopped fail
+- If the maintenance is short, restore the node with `kubectl uncordon <node-name>`. The Pods waiting to be placed then start
+
+The following command shows the job Pods running on a node.
+
+```bash
+kubectl get pods -A -l kueue.x-k8s.io/podset --field-selector spec.nodeName=<node-name>,status.phase=Running
+```
+
 ## 8. Adding a New Flavor
 
 When adding nodes that don't belong to an existing flavor (different CPU architecture, different GPU model, etc.), a new flavor must be created.
@@ -354,7 +373,7 @@ kubectl label node <node-name> cjob.io/flavor=<flavor-name>
 kubectl taint node <node-name> role=computing:NoSchedule
 ```
 
-For operations without taints (when sharing nodes with other workloads), do not apply taints.
+Compute nodes are dedicated to cjob and are not shared with other workloads. The taint can be omitted only when `JOB_NODE_TAINT` is an empty string (see [deployment.md](deployment.md) §16 for the conditions).
 
 ### 8.2 Create Kueue ResourceFlavor
 
@@ -366,11 +385,12 @@ metadata:
 spec:
   nodeLabels:
     cjob.io/flavor: "<flavor-name>"    # Must match the label applied in §8.1
-  nodeTaints:               # Omit if not using taints
+  topologyName: cjob-topology       # Required (use the same Topology as the existing flavors)
+  nodeTaints:               # Omit if JOB_NODE_TAINT is an empty string
     - key: "role"
       value: "computing"
       effect: "NoSchedule"
-  tolerations:              # Omit if not using taints
+  tolerations:              # Omit if JOB_NODE_TAINT is an empty string
     - key: "role"
       operator: "Equal"
       value: "computing"
@@ -383,6 +403,12 @@ Save the above YAML to a file and apply it.
 
 ```bash
 kubectl apply -f <flavor-name>-resourceflavor.yaml
+```
+
+**If you proceed to §8.3 without setting `topologyName`, no jobs of the existing flavors are admitted either** (see [kueue.md](architecture/kueue.md) §1.4). Before §8.3, confirm that `TOPOLOGYNAME` has a value for every flavor.
+
+```bash
+kubectl get resourceflavors -o custom-columns=NAME:.metadata.name,TOPOLOGYNAME:.spec.topologyName
 ```
 
 ### 8.3 Add Flavor to ClusterQueue
@@ -452,6 +478,94 @@ cjobctl cluster show-quota
 # Verify job submission
 cjob add --flavor <flavor-name> -- echo hello
 ```
+
+### 8.7 Recreating ResourceFlavors
+
+The `spec` of a ResourceFlavor with `topologyName` cannot be changed. Recreate the ResourceFlavors of all flavors to make the following changes.
+
+- **Changing the taint**: `JOB_NODE_TAINT` is shared by all flavors, so the ResourceFlavors and nodes of all flavors are changed together
+- **Disabling Topology Aware Scheduling**: if some flavors lack `topologyName`, jobs of the remaining flavors are not admitted, so it is removed from all flavors
+
+Node labels must match the flavor name (§8.1), so they are not changed in this procedure. To change a flavor name, add it as a new flavor.
+
+During the work, no new jobs are admitted for any flavor. Running jobs continue.
+
+1. Stop the Dispatcher and stop admission by Kueue
+
+   ```bash
+   kubectl scale deployment dispatcher -n cjob-system --replicas=0
+   kubectl patch clusterqueue cjob-cluster-queue --type=merge -p '{"spec":{"stopPolicy":"Hold"}}'
+   ```
+
+   If only the Dispatcher is stopped, jobs that are already dispatched and waiting for admission by Kueue are admitted in the middle of the work. Do not specify `HoldAndDrain`, because it evicts running jobs
+
+2. **Only when changing the taint**, wait until there are no running jobs
+
+   ```bash
+   cjobctl jobs list --status RUNNING
+   ```
+
+   Subsequent Pods of a running sweep only have the toleration for the old taint. If the node taint is changed first, those Pods are not placed and the sweep reaches its time limit
+
+3. Save the flavor settings of the ClusterQueue
+
+   ```bash
+   kubectl get clusterqueue cjob-cluster-queue -o jsonpath='{.spec.resourceGroups}' > resource-groups.json
+   cat resource-groups.json
+   ```
+
+   **Confirm that the `nominalQuota` of every flavor is shown before proceeding to step 4.** Running this step after step 4 overwrites the saved settings with empty content. When resuming interrupted work, use the file that is already saved
+
+4. Remove all flavor references from the ClusterQueue
+
+   ```bash
+   kubectl patch clusterqueue cjob-cluster-queue --type=merge -p '{"spec":{"resourceGroups":[]}}'
+   ```
+
+   Deletion of a ResourceFlavor does not complete while a ClusterQueue references it. If only some flavors are removed, the Watcher deletes their rows from `flavor_quotas`, and the configured `drf_weight` (§3.1) is lost. If all flavors are removed, the Watcher skips the sync and logs a warning
+
+5. Delete the ResourceFlavors of all flavors and create them with the new definition
+
+   ```bash
+   kubectl delete resourceflavor <flavor-name>
+   kubectl apply -f <flavor-name>-resourceflavor.yaml
+   ```
+
+   When changing the taint, change both `nodeTaints` and `tolerations`. Then change the taint of the nodes of all flavors and `JOB_NODE_TAINT` to the same value. `JOB_NODE_TAINT` takes effect when the Dispatcher is started in step 9
+
+   ```bash
+   kubectl taint node <node-name> <new-taint>
+   kubectl taint node <node-name> <old-taint>-
+   cjobctl config set JOB_NODE_TAINT <new-taint>
+   ```
+
+6. Restore the flavors of the ClusterQueue
+
+   ```bash
+   kubectl patch clusterqueue cjob-cluster-queue --type=merge -p "{\"spec\":{\"resourceGroups\":$(cat resource-groups.json)}}"
+   ```
+
+7. Restart kueue-controller-manager
+
+   ```bash
+   kubectl rollout restart deployment kueue-controller-manager -n kueue-system
+   kubectl rollout status deployment kueue-controller-manager -n kueue-system
+   ```
+
+   When a ResourceFlavor is recreated, Kueue forgets the node slots assigned to running jobs (see [kueue.md](architecture/kueue.md) §1.4). If you proceed to step 8 without restarting, other jobs are admitted into the slots of running sweeps
+
+8. Resume admission by Kueue and wait until the ClusterQueue becomes Active. Right after the restart, this may take several tens of seconds
+
+   ```bash
+   kubectl patch clusterqueue cjob-cluster-queue --type=merge -p '{"spec":{"stopPolicy":"None"}}'
+   kubectl wait --for=condition=Active clusterqueue/cjob-cluster-queue --timeout=120s
+   ```
+
+9. Start the Dispatcher and verify with the method in §8.6
+
+   ```bash
+   kubectl scale deployment dispatcher -n cjob-system --replicas=1
+   ```
 
 ## 9. CLI Binary Management
 

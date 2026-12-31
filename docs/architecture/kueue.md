@@ -11,7 +11,7 @@ ResourceFlavor の `metadata.name` は、DB の `node_resources.flavor` / `jobs.
 各 ResourceFlavor はノードのラベルセレクタで対象ノード群を識別する。flavor の追加は以下の手順で行う:
 
 1. 対象ノードに共通キー `cjob.io/flavor` のラベル（例: `cjob.io/flavor=gpu-a100`）を付与する
-2. Kueue ResourceFlavor オブジェクトを作成する
+2. Kueue ResourceFlavor オブジェクトを作成する（`topologyName` を必ず設定する。§1.4 参照）
 3. ClusterQueue の `resourceGroups[0].flavors` リストに追加する
 4. ConfigMap `RESOURCE_FLAVORS` に flavor 定義を追加する
 
@@ -25,7 +25,8 @@ metadata:
 spec:
   nodeLabels:
     cjob.io/flavor: "<flavor名>"    # 対象ノードを識別するラベル（値は flavor 名と一致させる）
-  nodeTaints:               # Taint を使う場合のみ（JOB_NODE_TAINT と一致させる）
+  topologyName: cjob-topology       # 全 flavor に必須（§1.4）
+  nodeTaints:               # JOB_NODE_TAINT と一致させる
     - key: "role"
       value: "computing"
       effect: "NoSchedule"
@@ -36,7 +37,7 @@ spec:
       effect: "NoSchedule"
 ```
 
-**注意:** `nodeTaints` と `tolerations` の値は、ConfigMap `cjob-config` の `JOB_NODE_TAINT`（デフォルト: `role=computing:NoSchedule`）およびノードに付与する Taint と一致している必要がある。3 箇所が不一致の場合、Job Pod がスケジュールされない。`JOB_NODE_TAINT` を空文字列に設定した場合は、ResourceFlavor の `nodeTaints` と `tolerations` を省略する。
+**注意:** `nodeTaints` と `tolerations` の値は、ConfigMap `cjob-config` の `JOB_NODE_TAINT`（デフォルト: `role=computing:NoSchedule`）およびノードに付与する Taint と一致している必要がある。3 箇所が不一致の場合、Job Pod がスケジュールされない。`JOB_NODE_TAINT` を空文字列に設定した場合は、ResourceFlavor の `nodeTaints` と `tolerations` を省略する。Taint を省略できるのは、計算ノードに cjob 以外の Pod が置かれないことを別の方法で保証できる場合に限る（[deployment.md](../deployment.md) §16 参照）。
 
 ### 1.3 設定例
 
@@ -50,6 +51,7 @@ metadata:
 spec:
   nodeLabels:
     cjob.io/flavor: "cpu"
+  topologyName: cjob-topology
   nodeTaints:
     - key: "role"
       value: "computing"
@@ -71,6 +73,7 @@ metadata:
 spec:
   nodeLabels:
     cjob.io/flavor: "gpu-a100"
+  topologyName: cjob-topology
   nodeTaints:
     - key: "role"
       value: "computing"
@@ -83,6 +86,67 @@ spec:
 ```
 
 GPU ノードには CPU ノードと同じ taint（`role=computing:NoSchedule`）を付与する。追加の taint は不要。Dispatcher 側の toleration 設定も変更不要であり、ノードの振り分けは Kueue の ResourceFlavor `nodeLabels` が担う。全 flavor が共通キー `cjob.io/flavor` を使用するため、Kueue は同一キー・異なる値の矛盾を検出し、cross-flavor の admit を防止できる。
+
+### 1.4 Topology Aware Scheduling
+
+全 flavor で Kueue の Topology Aware Scheduling（TAS）を有効にする。
+
+**目的:** flavor ごとの合計の quota だけで admit を判定すると、どのノードにも収まらないジョブの Pod も作られ、配置待ちになる。sweep の次のタスクの Pod は前の Pod の終了後に作られるため、その間に配置待ちの Pod が枠を取り、sweep の残りの Pod が配置されないまま制限時間に達する場合がある。TAS を有効にすると、Kueue がノードごとの空きを計算し、全 Pod が収まるジョブだけを admit する。sweep の並列数分の枠は、sweep が終了するまで、割り当てたノードに確保される。
+
+#### Topology
+
+全 flavor で 1 つの Topology を共有する。
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: Topology
+metadata:
+  name: cjob-topology
+spec:
+  levels:
+    - nodeLabel: "kubernetes.io/hostname"
+```
+
+階層を `kubernetes.io/hostname` だけにするのは、次の理由による。
+
+- cjob に必要なのはノード単位の空きの判定だけで、ラックなどの単位でまとめて配置する要件はない
+- 最下層が `kubernetes.io/hostname` の場合に限り、Kueue は割り当て先を選ぶときにノードの Taint を考慮する
+
+`kubernetes.io/hostname` は kubelet が全ノードに付与するため、ラベルの追加は不要である。`levels` は作成後に変更できない。
+
+#### ResourceFlavor の設定
+
+**ClusterQueue に含まれる全 flavor の ResourceFlavor に `topologyName` を設定する。** 全 flavor に設定されていれば、Job に TAS 用の annotation がなくても TAS が適用される。1 つでも設定のない flavor があると、annotation のない Job は TAS の対象と見なされず、`topologyName` を設定した flavor の新しいジョブがすべて admit されなくなる。flavor を追加するときに設定を忘れると、既存の flavor のジョブも止まる。
+
+`topologyName` を設定した ResourceFlavor の `spec` は変更できない。Taint の変更や TAS の無効化には、ResourceFlavor の作り直しが必要である（[operations.md](../operations.md) §8.7 参照）。`topologyName` のない ResourceFlavor に追加することはできる。
+
+#### 割り当ての動作
+
+- ノードごとの空きは、Ready かつスケジュール可能なノードの allocatable から、admit 済みのジョブに割り当てた量と、TAS の対象でない Pod（DaemonSet の Pod など）の request を差し引いて求める
+- 割り当て先のノードは kube-scheduler ではなく Kueue が選ぶ。Kueue は Pod の `nodeSelector` にノード名（`kubernetes.io/hostname`）を設定してから Pod を開始させる。TAS 用の annotation のないジョブには、全 Pod が 1 台に収まるノードのうち、空きが最も少ないものを選ぶ。1 台に収まらなければ、空きの少ないノードから順に割り当てる
+- sweep の後続の Pod は、割り当て済みのノードのうち、枠が空いたノードに割り当てられる
+
+#### ノードの停止に関する feature gate
+
+次の 2 つの feature gate を無効にする（設定方法は [deployment.md](../deployment.md) §15 参照）。どちらも Kueue v0.16.4 では既定で有効であり、公式ドキュメントも有効にすることを推奨している。それでも無効にするのは、実行中のジョブを強制終了しない方針（§2）を優先するためである。
+
+| feature gate | 有効な場合の動作 | 無効にする理由 |
+|---|---|---|
+| `TASFailedNodeReplacementFailFast` | 停止したノードの代わりを 1 回だけ探し、見つからなければジョブ全体を中断する | 正常なノードで実行中のタスクも止まる |
+| `TASReplaceNodeOnPodTermination` | ノードが停止し、そのノードの Pod が終了処理に入ると、30 秒待たずに代わりを探す。割り当てが外れたノードに残る Pod は Kueue が失敗にする | 代わりのノードがないと、停止したノードに割り当てられた後続の Pod が失敗にされる。sweep は再試行しない（`backoffLimitPerIndex: 0`）ため、残りの全タスクが実行されないまま失敗になる |
+
+両方を無効にすると、Kueue はノードが 30 秒以上 NotReady になるか削除されたときに代わりのノードを探し、見つかるまで続ける。失敗するのは停止したノードで実行中だったタスクだけで、正常なノードのタスクは継続し、後続の Pod は代わりのノードが見つかるまで待つ。
+
+ただし、1 つのジョブに割り当てられた複数のノードが同時に停止した場合は、この設定でもジョブ全体が中断される。
+
+#### 想定される制約
+
+- **cjob 以外の Pod からは枠を保護できない**: Kueue は、TAS の対象でない Pod がノードに置かれることを止められない。計算ノードを cjob 専用とする前提（[prerequisites.md](prerequisites.md) §1）が必要である
+- **sweep の終盤にノードの枠が解放されない**: 残りタスク数が並列数を下回ると flavor の合計の quota は減るが、ノードの枠は sweep が終了するまで並列数分のまま確保される。その間、空いているように見えるノードでも他のジョブは待つ。Kueue の仕様であり、設定では変えられない。影響は、残りタスク数が並列数を下回ってから最後のタスクが終わるまでに限られ、長くても残りのタスクのうち最も長いものの実行時間である
+- **cordon したノードの sweep は他のノードに移らない**: cordon は代わりのノードを探す条件に含まれない。割り当て済みの sweep の後続の Pod は、cordon したノードに割り当てられたまま配置を待つ（保守の手順は [operations.md](../operations.md) §7.4 参照）
+- **ResourceFlavor を作り直すと、実行中のジョブの割り当てが失われる**: Kueue はノードごとの割り当て量を ResourceFlavor ごとにメモリ上で管理し、ResourceFlavor を削除すると破棄する。同じ名前で作り直しても、実行中のジョブの分は数え直されない。kueue-controller-manager を再起動すると、Workload に記録された割り当てから計算し直す（手順は [operations.md](../operations.md) §8.7 参照）
+- **Kueue のログにエラーが繰り返し記録される**: 完了数が並列数を超える sweep では、`failed to read rank information from pods` が記録される。割り当ては正しく行われるため、対処は不要である
+- **Kueue の更新時に確認が必要である**: TAS と上記の feature gate は v0.16.4 では beta である。更新する前に、feature gate の名前・既定値・動作が変わっていないことを確認する
 
 ## 2. ClusterQueue
 
@@ -123,7 +187,7 @@ Kueue は同じリソース名を複数の `resourceGroups` に含めること�
 
 ### flavor の追加
 
-新しい flavor を追加する場合は、`resourceGroups[0].flavors` リストに新しいエントリを追加する。各 flavor は `coveredResources` に含まれる全リソースの nominalQuota を宣言する必要がある（そのリソースを持たない場合は `"0"` に設定する）。
+新しい flavor を追加する場合は、`resourceGroups[0].flavors` リストに新しいエントリを追加する。先に、その ResourceFlavor に `topologyName` が設定されていることを確認する（§1.4）。各 flavor は `coveredResources` に含まれる全リソースの nominalQuota を宣言する必要がある（そのリソースを持たない場合は `"0"` に設定する）。
 
 ```yaml
 # 例: H100 GPU ノードの flavor を追加
@@ -153,7 +217,7 @@ Dispatcher は Job Pod の `nodeSelector` にユーザーが指定した flavor 
 
 preemption を禁止する理由：研究計算ではジョブが途中で強制終了されると結果が失われるケースが多いため。
 
-以上の設定により：`BestEffortFIFO` により空きリソースは他ユーザーが利用できる。`preemption.withinClusterQueue: Never` により実行中のジョブは強制終了されない。Dispatcher が Job Pod に設定する `nodeSelector` により、Kueue は対応する flavor の ResourceFlavor のみを admission 候補とし、ノードへの振り分けも `nodeLabels` に従って行われる。
+以上の設定により：`BestEffortFIFO` により空きリソースは他ユーザーが利用できる。`preemption.withinClusterQueue: Never` により実行中のジョブは強制終了されない。Dispatcher が Job Pod に設定する `nodeSelector` により、Kueue は対応する flavor の ResourceFlavor のみを admission 候補とし、ノードへの振り分けも `nodeLabels` に従って行われる。各 flavor の中では、TAS が割り当て先のノードを決める（§1.4）。
 
 ## 3. LocalQueue
 

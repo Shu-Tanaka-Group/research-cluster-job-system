@@ -312,7 +312,7 @@ cjobctl config show
 | Kueue ResourceFlavor（`nodeLabels`） | Job Pod をラベル付きノードにのみスケジュールする |
 | Watcher（`RESOURCE_FLAVORS` の `label_selector`） | ラベル付きノードの allocatable リソースを DB に同期する |
 
-taint はジョブ以外の Pod が計算ノードにスケジュールされることを防ぐ。ConfigMap `JOB_NODE_TAINT`・Kueue ResourceFlavor の `nodeTaints`・ノードの Taint の 3 箇所は同じ値に統一する必要がある。`JOB_NODE_TAINT` が空文字列の場合は taint を付与しない。
+taint はジョブ以外の Pod が計算ノードにスケジュールされることを防ぐ。ConfigMap `JOB_NODE_TAINT`・Kueue ResourceFlavor の `nodeTaints`・ノードの Taint の 3 箇所は同じ値に統一する必要がある。`JOB_NODE_TAINT` が空文字列の場合は taint を付与しない。この場合も、ジョブと DaemonSet 以外の Pod が計算ノードに置かれないことを、別の方法で保証する必要がある（[deployment.md](deployment.md) §16 参照）。
 
 ### 7.2 リソース情報の反映確認
 
@@ -341,6 +341,25 @@ Watcher の同期が完了する前に quota を設定したい場合は `--forc
 cjobctl cluster set-quota --flavor cpu --cpu <new-total> --memory <new-total> --force
 ```
 
+### 7.4 計算ノードを保守で停止する
+
+保守の対象のノードには、新しいジョブが割り当てられないように cordon する。
+
+```bash
+kubectl cordon <node-name>
+```
+
+**cordon しても、割り当て済みの sweep は他のノードに移らない。** 後続のタスクの Pod は、cordon したノードに割り当てられたまま配置を待つ（[kueue.md](architecture/kueue.md) §1.4 参照）。sweep は `RUNNING` のまま、残りのタスクが実行されずに制限時間に達する場合がある。このため、sweep を実行していないことを確認してから cordon するか、cordon した後の sweep を次のどちらかで扱う。
+
+- ノードを停止する。30 秒以上 NotReady になると、Kueue が代わりのノードを探し、後続の Pod を割り当て直す。停止した時点で実行中だったタスクは失敗する
+- 短時間で終わる保守であれば、`kubectl uncordon <node-name>` で戻す。配置を待っていた Pod が開始される
+
+ノードで実行中のジョブの Pod は、次のコマンドで確認できる。
+
+```bash
+kubectl get pods -A -l kueue.x-k8s.io/podset --field-selector spec.nodeName=<node-name>,status.phase=Running
+```
+
 ## 8. 新しい flavor の追加
 
 既存の flavor に属さないノード（異なる CPU アーキテクチャや異なる GPU モデルなど）を追加する場合、新しい flavor を作成する必要がある。
@@ -352,7 +371,7 @@ kubectl label node <node-name> cjob.io/flavor=<flavor名>
 kubectl taint node <node-name> role=computing:NoSchedule
 ```
 
-taint を使わない運用（他のワークロードとノードを共有する場合）では taint の付与を行わない。
+計算ノードは cjob 専用とし、他のワークロードとは共有しない。taint の付与を省略できるのは、`JOB_NODE_TAINT` を空文字列にしている場合だけである（条件は [deployment.md](deployment.md) §16 を参照）。
 
 ### 8.2 Kueue ResourceFlavor を作成する
 
@@ -364,11 +383,12 @@ metadata:
 spec:
   nodeLabels:
     cjob.io/flavor: "<flavor名>"    # §8.1 で付与したラベルと一致させる
-  nodeTaints:               # taint を使わない場合は省略
+  topologyName: cjob-topology       # 必須（既存の flavor と同じ Topology を指定する）
+  nodeTaints:               # JOB_NODE_TAINT が空文字列の場合は省略
     - key: "role"
       value: "computing"
       effect: "NoSchedule"
-  tolerations:              # taint を使わない場合は省略
+  tolerations:              # JOB_NODE_TAINT が空文字列の場合は省略
     - key: "role"
       operator: "Equal"
       value: "computing"
@@ -381,6 +401,12 @@ taint を使う場合、ConfigMap `JOB_NODE_TAINT`・ResourceFlavor の `nodeTai
 
 ```bash
 kubectl apply -f <flavor名>-resourceflavor.yaml
+```
+
+**`topologyName` を設定せずに §8.3 に進むと、既存の flavor のジョブもすべて admit されなくなる**（[kueue.md](architecture/kueue.md) §1.4 参照）。§8.3 の前に、全 flavor の `TOPOLOGYNAME` に値があることを確認する。
+
+```bash
+kubectl get resourceflavors -o custom-columns=NAME:.metadata.name,TOPOLOGYNAME:.spec.topologyName
 ```
 
 ### 8.3 ClusterQueue に flavor を追加する
@@ -450,6 +476,94 @@ cjobctl cluster show-quota
 # ジョブ投入の確認
 cjob add --flavor <flavor名> -- echo hello
 ```
+
+### 8.7 ResourceFlavor を作り直す
+
+`topologyName` を設定した ResourceFlavor の `spec` は変更できない。次の変更をするときは、全 flavor の ResourceFlavor を作り直す。
+
+- **Taint の変更**: `JOB_NODE_TAINT` は全 flavor で共通のため、全 flavor の ResourceFlavor とノードを合わせて変更する
+- **Topology Aware Scheduling の無効化**: `topologyName` のない flavor が混在すると、残りの flavor のジョブが admit されなくなるため、全 flavor で外す
+
+ノードのラベルは flavor 名と一致させるため（§8.1）、この手順では変更しない。flavor 名を変える場合は、新しい flavor として追加する。
+
+作業中は、全 flavor の新しいジョブの admit が止まる。実行中のジョブは継続する。
+
+1. Dispatcher を停止し、Kueue の admit を止める
+
+   ```bash
+   kubectl scale deployment dispatcher -n cjob-system --replicas=0
+   kubectl patch clusterqueue cjob-cluster-queue --type=merge -p '{"spec":{"stopPolicy":"Hold"}}'
+   ```
+
+   Dispatcher を止めるだけでは、dispatch 済みで Kueue の admit を待っているジョブが、作業の途中で admit される。`HoldAndDrain` は実行中のジョブを中断するため、指定しない
+
+2. **Taint を変更する場合だけ**、実行中のジョブがなくなるまで待つ
+
+   ```bash
+   cjobctl jobs list --status RUNNING
+   ```
+
+   実行中の sweep の後続の Pod は、変更前の Taint に対する toleration しか持たない。先にノードの Taint を変更すると、後続の Pod が配置されないまま制限時間に達する
+
+3. ClusterQueue の flavor の設定を保存する
+
+   ```bash
+   kubectl get clusterqueue cjob-cluster-queue -o jsonpath='{.spec.resourceGroups}' > resource-groups.json
+   cat resource-groups.json
+   ```
+
+   **全 flavor の `nominalQuota` が表示されることを確認してから、手順 4 に進む。** 手順 4 の後にこの手順を実行すると、保存した設定が空の内容で上書きされる。中断した作業を再開するときは、保存済みのファイルを使う
+
+4. ClusterQueue から flavor の参照をすべて外す
+
+   ```bash
+   kubectl patch clusterqueue cjob-cluster-queue --type=merge -p '{"spec":{"resourceGroups":[]}}'
+   ```
+
+   ClusterQueue が参照している ResourceFlavor は、削除が完了しない。一部の flavor だけを外すと、Watcher がその flavor の行を `flavor_quotas` から削除し、設定済みの `drf_weight`（§3.1）が失われる。全 flavor を外した場合は、Watcher は同期を見送り、警告を記録する
+
+5. 全 flavor の ResourceFlavor を削除し、変更後の定義で作成する
+
+   ```bash
+   kubectl delete resourceflavor <flavor名>
+   kubectl apply -f <flavor名>-resourceflavor.yaml
+   ```
+
+   Taint を変更する場合は、`nodeTaints` と `tolerations` の両方を変更する。続けて、全 flavor のノードの Taint と `JOB_NODE_TAINT` も同じ値に変更する。`JOB_NODE_TAINT` は、手順 9 で Dispatcher を起動したときに反映される
+
+   ```bash
+   kubectl taint node <node-name> <変更後の Taint>
+   kubectl taint node <node-name> <変更前の Taint>-
+   cjobctl config set JOB_NODE_TAINT <変更後の Taint>
+   ```
+
+6. ClusterQueue の flavor を元に戻す
+
+   ```bash
+   kubectl patch clusterqueue cjob-cluster-queue --type=merge -p "{\"spec\":{\"resourceGroups\":$(cat resource-groups.json)}}"
+   ```
+
+7. kueue-controller-manager を再起動する
+
+   ```bash
+   kubectl rollout restart deployment kueue-controller-manager -n kueue-system
+   kubectl rollout status deployment kueue-controller-manager -n kueue-system
+   ```
+
+   ResourceFlavor を作り直すと、Kueue は実行中のジョブに割り当てたノードの枠を忘れる（[kueue.md](architecture/kueue.md) §1.4 参照）。再起動せずに手順 8 に進むと、実行中の sweep の枠に他のジョブが admit される
+
+8. Kueue の admit を再開し、ClusterQueue が Active になるまで待つ。再起動の直後は、反映されるまで数十秒かかる場合がある
+
+   ```bash
+   kubectl patch clusterqueue cjob-cluster-queue --type=merge -p '{"spec":{"stopPolicy":"None"}}'
+   kubectl wait --for=condition=Active clusterqueue/cjob-cluster-queue --timeout=120s
+   ```
+
+9. Dispatcher を起動し、§8.6 の方法で確認する
+
+   ```bash
+   kubectl scale deployment dispatcher -n cjob-system --replicas=1
+   ```
 
 ## 9. CLI バイナリの管理
 
