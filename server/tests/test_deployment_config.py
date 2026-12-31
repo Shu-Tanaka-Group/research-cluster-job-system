@@ -149,9 +149,46 @@ class TestLocalClusterScript:
         documented = set(re.findall(r"kueue/releases/download/([^/]+)/", docs))
         assert documented == {_verify_script_constant("KUEUE_VERSION")}
 
+    def test_kueue_feature_gates_match_the_docs(self):
+        docs = (REPO_ROOT / "docs" / "deployment.md").read_text()
+        (block,) = re.findall(r"^```yaml\n(featureGates:\n.*?)^```", docs, re.M | re.S)
+        gates = yaml.safe_load(_verify_script_constant("KUEUE_FEATURE_GATES"))
+        assert yaml.safe_load(block) == {"featureGates": gates}
+
     def test_loop_interval_is_well_below_the_max_loop_age(self):
         interval = int(_base_config_map()["DISPATCH_BUDGET_CHECK_INTERVAL_SEC"])
         assert interval * 2 <= int(_verify_script_constant("MAX_LOOP_AGE"))
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/architecture/kueue.md",
+        "docs/deployment.md",
+        "docs/operations.md",
+        "k8s/overlay-local-verify/cluster-resources.yaml",
+    ],
+)
+def test_every_flavor_uses_the_topology(path):
+    """docs/architecture/kueue.md section 1.4
+
+    The docs are included because administrators copy the manifests from them.
+    """
+
+    def names(path, kind, *keys):
+        text = (REPO_ROOT / path).read_text()
+        if path.endswith(".md"):
+            text = "---\n".join(re.findall(r"^```yaml\n(.*?)^```", text, re.M | re.S))
+        manifests = re.split(r"^---$", text, flags=re.M)
+        for manifest in manifests:
+            if re.search(rf"^kind: {kind}$", manifest, re.M):
+                value = yaml.safe_load(manifest)
+                for key in keys:
+                    value = value.get(key)
+                yield value
+
+    (topology,) = names("docs/architecture/kueue.md", "Topology", "metadata", "name")
+    assert set(names(path, "ResourceFlavor", "spec", "topologyName")) == {topology}
 
 
 def test_ci_uses_the_uv_and_python_versions_of_the_images():

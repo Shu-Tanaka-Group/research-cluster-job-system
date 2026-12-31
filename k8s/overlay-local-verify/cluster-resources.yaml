@@ -4,12 +4,21 @@
 # Kueue の導入後に適用する必要があるため、kustomization.yaml には含めない。
 # 構成は docs/architecture/kueue.md と docs/deployment.md §11 に合わせる。
 apiVersion: kueue.x-k8s.io/v1beta2
+kind: Topology
+metadata:
+  name: cjob-topology
+spec:
+  levels:
+    - nodeLabel: "kubernetes.io/hostname"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor
 metadata:
   name: cpu
 spec:
   nodeLabels:
     cjob.io/flavor: "cpu"
+  topologyName: cjob-topology
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ClusterQueue
