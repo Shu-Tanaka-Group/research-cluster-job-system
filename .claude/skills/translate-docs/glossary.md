@@ -70,6 +70,10 @@
 | dominant share | dominant share | DRF 用語のため原語 |
 | in-flight ジョブ | in-flight job | |
 | 候補 | candidate | |
+| Topology Aware Scheduling | Topology Aware Scheduling | Kueue の機能名のため原語。略称は `TAS` |
+| 枠（ジョブに割り当てたノードの容量） | slot | |
+| 割り当てる / 割り当て（Kueue がジョブのノードを決める） | assign / assignment | `allocate` は使わない（`allocatable` と紛らわしい） |
+| 中断する（Kueue が admit 済みのジョブを） | evict | |
 | 閾値 | threshold | |
 | サイクル | cycle | 日本語側の使い分けに従う（`reconcile cycle` / `scan cycle` / `dispatch cycle` / `polling cycle`） |
 

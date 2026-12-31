@@ -613,6 +613,16 @@ integrations:
     # - Pos # ← Remove Pod, Deployment, etc. from scope
 ```
 
+Add the following `featureGates` at the top level of the same `controller_manager_config.yaml` (the same level as `integrations`). This prevents tasks running on healthy nodes from being evicted when a node stops (see [architecture/kueue.md](architecture/kueue.md) §1.4).
+
+```yaml
+featureGates:
+  TASFailedNodeReplacementFailFast: false
+  TASReplaceNodeOnPodTermination: false
+```
+
+Feature gates can also be specified with the Deployment's `--feature-gates` startup argument, but do not use it. If both are specified, kueue-controller-manager does not start.
+
 ### 15.1 Prometheus Metrics Scrape Configuration
 
 #### CJob Application Metrics
@@ -666,24 +676,25 @@ Verify enablement by searching for `kueue_cluster_queue_resource_usage` in Grafa
 
 ### 15.3 Creating Kueue Resources
 
-The ClusterQueue and ResourceFlavor YAML files are intentionally not shipped with this repository. Values such as `nominalQuota`, `nodeLabels`, `nodeTaints`, and flavor names depend on each cluster's node topology, and shipping defaults would risk operators applying them blindly and running with misconfigured quotas. Administrators are expected to author these manifests per environment.
+The Topology, ResourceFlavor, and ClusterQueue YAML files are intentionally not shipped with this repository. Values such as `nominalQuota`, `nodeLabels`, `nodeTaints`, and flavor names depend on each cluster's node topology, and shipping defaults would risk operators applying them blindly and running with misconfigured quotas. Administrators are expected to author these manifests per environment.
 
 Refer to [architecture/kueue.md](architecture/kueue.md) for templates and worked examples:
 
-- §1 ResourceFlavor — naming rules, templates, and worked examples for CPU / GPU nodes
+- §1 ResourceFlavor — naming rules, templates, and worked examples for CPU / GPU nodes, and Topology (§1.4)
 - §2 ClusterQueue — template, how to set `nominalQuota` per flavor, and the design rationale for `queueingStrategy` / `preemption`
 
 LocalQueue is created per user namespace and is covered by the namespace setup script in §11 (not discussed here).
 
-Apply the manifests you wrote, ResourceFlavor first (ClusterQueue references it):
+Apply the manifests you wrote:
 
 ```bash
 # Replace with the paths to the files you authored
+kubectl apply -f <path-to-topology.yaml>
 kubectl apply -f <path-to-resource-flavor.yaml>
 kubectl apply -f <path-to-cluster-queue.yaml>
 ```
 
-After applying, run `cjobctl cluster show-quota` and confirm that the ClusterQueue nominalQuota matches your intent. See §16.3 for the procedure to add a flavor later.
+Create the referenced resources first (the ClusterQueue references the ResourceFlavors, and the ResourceFlavors reference the Topology). Set `topologyName` on the ResourceFlavor of every flavor included in the ClusterQueue. If even one lacks it, no jobs are admitted for the flavors that have `topologyName` (see [architecture/kueue.md](architecture/kueue.md) §1.4). After applying, run `cjobctl cluster show-quota` and confirm that the ClusterQueue nominalQuota matches your intent. See §16.3 for the procedure to add a flavor later.
 
 ---
 
@@ -693,7 +704,7 @@ Apply the common key `cjob.io/flavor` label to compute nodes with the flavor nam
 
 **Important:** The ConfigMap `JOB_NODE_TAINT`, Kueue ResourceFlavor `nodeTaints`, and node Taint must all have the same value. Mismatches will prevent Job Pods from being scheduled.
 
-**Operations without taints (shared nodes):** In environments without dedicated nodes, set `JOB_NODE_TAINT` to an empty string, omit `nodeTaints` from the Kueue ResourceFlavor, and do not apply taints to nodes.
+**Compute nodes are dedicated to cjob:** Do not place Pods other than cjob jobs and DaemonSets on compute nodes (see [architecture/prerequisites.md](architecture/prerequisites.md) §1). Sharing nodes with non-cjob workloads is not supported. The taint can be omitted only if another method (such as restrictions by an admission policy) guarantees that no non-cjob Pods are placed on them. To omit it, set `JOB_NODE_TAINT` to an empty string, omit `nodeTaints` and `tolerations` from the Kueue ResourceFlavor, and do not apply taints to nodes.
 
 ### maxPods Adjustment
 
@@ -772,6 +783,7 @@ metadata:
 spec:
   nodeLabels:
     cjob.io/flavor: "<flavor-name>"    # Must match the label applied in step 1
+  topologyName: cjob-topology       # Required (use the same Topology as the existing flavors)
   nodeTaints:
     - key: "role"
       value: "computing"
@@ -781,6 +793,12 @@ spec:
       operator: "Equal"
       value: "computing"
       effect: "NoSchedule"
+```
+
+**Important:** If you proceed to step 3 without setting `topologyName`, no jobs of the existing flavors are admitted either (see [architecture/kueue.md](architecture/kueue.md) §1.4). Once `topologyName` is set, the `spec` can no longer be changed. To change it, recreate the ResourceFlavor with the procedure in [operations.md](operations.md) §8.7. Before step 3, confirm that `TOPOLOGYNAME` has a value for every flavor.
+
+```bash
+kubectl get resourceflavors -o custom-columns=NAME:.metadata.name,TOPOLOGYNAME:.spec.topologyName
 ```
 
 #### 3. Add Flavor to ClusterQueue
@@ -927,8 +945,10 @@ kubectl apply -k /path/to/my-overlay
 # It uses IF NOT EXISTS, so it is safe to re-run on redeployment.
 
 # 5. Create the Kueue resources
-#    The ResourceFlavor / ClusterQueue YAML is environment-specific, so the administrator creates it.
+#    Install Kueue beforehand with the settings in §15 (integrations and featureGates).
+#    The Topology / ResourceFlavor / ClusterQueue YAML is environment-specific, so the administrator creates it.
 #    See §15.3 and the templates in architecture/kueue.md.
+kubectl apply -f <path-to-topology.yaml>
 kubectl apply -f <path-to-resource-flavor.yaml>
 kubectl apply -f <path-to-cluster-queue.yaml>
 

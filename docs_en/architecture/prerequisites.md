@@ -15,7 +15,8 @@ This system is built on the following assumptions.
 - Kueue is deployed to the Kubernetes cluster
 - PostgreSQL is used for state management (new deployment)
 - A ReadWriteMany-capable StorageClass is installed (e.g., NFS subdir external provisioner)
-- Nodes dedicated to the job queue system are labeled `cjob.io/flavor=<flavor-name>` and tainted with `role=computing:NoSchedule`
+- Compute nodes are dedicated to cjob. No Pods other than cjob jobs and DaemonSets are placed on them, because Kueue's Topology Aware Scheduling cannot prevent non-cjob Pods that are placed later from using the node slots assigned to jobs (see [kueue.md](kueue.md) §1.4)
+- Compute nodes are labeled `cjob.io/flavor=<flavor-name>` and tainted with `role=computing:NoSchedule`. The taint can be omitted only if another method guarantees that no non-cjob Pods are placed on them (see [deployment.md](../deployment.md) §16)
 - Expected scale: currently 10 users and 2 nodes. The operation model adds nodes proportionally to users, and the estimated limit for long-running job-centric workloads is 150-200 users for CPU-only workloads and 100-130 users for mixed CPU and GPU workloads (see [performance.md](performance.md) §6.3 for details)
 
 ## 2. Execution Environment Prerequisites

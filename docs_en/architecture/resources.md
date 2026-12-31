@@ -116,7 +116,7 @@ See [watcher.md](watcher.md) §3 Step 11 for details on image pull failure detec
 
 | Setting | Location | Value | Manager | Scope | Description |
 |---|---|---|---|---|---|
-| `NODE_BIN_PACKING_ENABLED` | ConfigMap | true | Dispatcher | Global | Enables/disables the per-node bin-packing pre-check. Setting to false skips the pre-check and reverts to the legacy behavior, where admission is decided solely by Kueue's flavor-level nominalQuota. |
+| `NODE_BIN_PACKING_ENABLED` | ConfigMap | true | Dispatcher | Global | Enables/disables the per-node bin-packing pre-check. Setting to false skips the pre-check, and jobs that do not fit on any node are also dispatched. Kueue's Topology Aware Scheduling ([kueue.md](kueue.md) §1.4) does not admit such jobs, and they wait in `DISPATCHED`. |
 
 See [dispatcher.md](dispatcher.md) §2.6 for details on the per-node bin-packing pre-check.
 
