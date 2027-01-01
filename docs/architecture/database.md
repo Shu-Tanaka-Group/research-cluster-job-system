@@ -304,12 +304,10 @@ DELETE FROM node_resources WHERE node_name != ALL(:current_node_names);
 
 ### 6.2 参照パターン
 
-**Submit API（リソース超過リジェクト判定）**: 指定された flavor のノードに限定して各リソースの最大値を取得する。`flavor_quotas` テーブルの nominalQuota と合わせて、有効上限を `min(最大ノード allocatable, nominalQuota)` で決定する。要求リソースが有効上限を超える場合、400 でリジェクトする。
+**Submit API（リソース超過リジェクト判定）**: 指定された flavor のノードの行をすべて取得し、各リソースの最大値を求める。`flavor_quotas` テーブルの nominalQuota と合わせて、有効上限を `min(最大ノード allocatable, nominalQuota)` で決定する。要求リソースが有効上限を超える場合と、すべての要求を同時に満たすノードがない場合は、400 でリジェクトする。sweep では、allocatable の合計と、ノードごとに置ける Pod の数の合計も判定する（[api.md](api.md) §2・§2.1 参照）。
 
 ```sql
-SELECT MAX(cpu_millicores) AS max_cpu,
-       MAX(memory_mib) AS max_memory,
-       MAX(gpu) AS max_gpu
+SELECT cpu_millicores, memory_mib, gpu
 FROM node_resources
 WHERE flavor = :flavor;
 ```
@@ -345,7 +343,7 @@ WHERE flavor = :flavor;
 
 ### 6.3 設計判断
 
-- **ノードごとに行を持つ理由**: Submit API のリジェクト判定には「単一ノードの最大 allocatable」が必要であり、クラスタ合計だけでは不十分。ノードごとのデータを保持することで、MAX() によるリジェクト判定と SUM() による DRF 正規化の両方を単一テーブルで実現する
+- **ノードごとに行を持つ理由**: Submit API のリジェクト判定には「要求がどのノードに収まるか」の判定が必要であり、クラスタ合計だけでは不十分。ノードごとのデータを保持することで、ノード単位のリジェクト判定と SUM() による DRF 正規化の両方を単一テーブルで実現する
 - **updated_at**: cjobctl でノード情報の鮮度を確認するために使用する。Watcher が停止した場合に古いデータを検知可能にする
 - **行数の見積もり**: 計算ノード数と同数。10〜50 ノード程度を想定しており、クエリのコストは無視できる
 - **テーブルが空の場合のフォールバック**: Watcher 未起動時は `node_resources` が空となる。Submit API はバリデーションをスキップし、Dispatcher は DRF ソートを無効化して namespace 名順にフォールバックする。これにより Watcher 起動前でもシステムが動作する

@@ -137,6 +137,12 @@ CLI はこの API を呼ぶ薄いクライアントとして実装する。
 { "detail": "Requested memory (2Ti) exceeds the quota (512000Mi) for flavor 'gpu-a100'" }
 ```
 
+CPU・メモリ・GPU の要求がそれぞれ上限以内でも、すべてを同時に満たすノードがなければ 400 を返す。有効上限はリソースごとに最大のノードから求めるため、構成の異なるノードが混在する flavor では、CPU とメモリの上限が別々のノードの値になる場合がある。
+
+```json
+{ "detail": "Requested CPU (100), memory (800Gi), and GPU (0) do not fit together on any node for flavor 'cpu'" }
+```
+
 `resources.gpu > 0` の場合、指定 flavor の `gpu_resource_name` が未設定（GPU なし flavor）なら 400 を返す。GPU ノードが登録されていなければ 400 を返す。要求 GPU が flavor の有効上限（`min(最大ノード GPU, nominalQuota GPU)`）を超える場合も 400 を返す。
 
 ```json
@@ -238,13 +244,18 @@ CLI が受け付ける `_INDEX_` プレースホルダーは CLI クライアン
 
 ### バリデーション
 
-`POST /v1/jobs` と共通のバリデーション（リソースの形式と下限、単一ノードリソース超過、GPU バリデーション、time_limit、image 解決、ジョブ数上限、DELETING チェック）に加え、以下の sweep 固有バリデーションを行う。
+`POST /v1/jobs` と共通のバリデーション（リソースの形式と下限、単一ノードリソース超過、1 台のノードに収まること、GPU バリデーション、time_limit、image 解決、ジョブ数上限、DELETING チェック）に加え、以下の sweep 固有バリデーションを行う。
 
 - `completions` が 1 未満 → 400
 - `completions` が `MAX_SWEEP_COMPLETIONS`（デフォルト 1000）を超える → 400
 - `parallelism` が 1 未満 → 400
 - `parallelism` が `completions` を超える → 400
 - `parallelism × Pod リソース` が指定 flavor の有効上限（`min(allocatable 合計, nominalQuota)`）を超える → 400
+- `parallelism` が、指定 flavor のノードに配置できる Pod の数を超える → 400
+
+配置できる Pod の数は、ノードごとに、有効 allocatable（[database.md](database.md) §6 参照）に収まる Pod の数を求めて合計する。例えば 128 コアのノード 2 台に 80 コアの Pod は 2 つしか置けないため、`parallelism` が 3 なら、合計（240 コア）が flavor の合計（256 コア）に収まっていても拒否する。受理すると、クラスタが空いても開始できない。
+
+指定 flavor のノードが `node_resources` テーブルに存在しない場合は、合計と Pod の数の検証をスキップする。
 
 ```json
 { "detail": "completions must be between 1 and 1000" }
@@ -264,6 +275,10 @@ CLI が受け付ける `_INDEX_` プレースホルダーは CLI クライアン
 
 ```json
 { "detail": "parallelism × requested GPU (8) exceeds the total GPU (4) for flavor 'gpu-a100'" }
+```
+
+```json
+{ "detail": "parallelism (3) exceeds the number of tasks that fit on the nodes (2) for flavor 'cpu'" }
 ```
 
 ## 2.2 image の解決順序
@@ -669,7 +684,9 @@ image が変更された場合、`SET` イベントの `payload_json` にも `im
 
 ### バリデーション
 
-バリデーションは指定フィールドと未指定フィールドの現在値をマージした状態に対して行う。バリデーションルールは §2（POST /v1/jobs）と同じ（flavor 存在チェック、リソースの形式と下限、CPU/メモリ上限、GPU 互換性、time_limit 範囲）。未指定フィールドの現在値も検証の対象になる。
+バリデーションは指定フィールドと未指定フィールドの現在値をマージした状態に対して行う。バリデーションルールは §2（POST /v1/jobs）と同じ（flavor 存在チェック、リソースの形式と下限、CPU/メモリ上限、1 台のノードに収まること、GPU 互換性、time_limit 範囲）。未指定フィールドの現在値も検証の対象になる。
+
+sweep の場合は、変更後のリソースと現在の `parallelism` に対して、§2.1 の合計と Pod の数の検証も行う。`completions` と `parallelism` は変更できない。
 
 ```json
 { "detail": "Please specify at least one parameter to modify" }

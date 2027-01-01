@@ -1,6 +1,11 @@
 import pytest
 
-from cjob.resource_utils import parse_count, parse_cpu_millicores, parse_memory_mib
+from cjob.resource_utils import (
+    count_placeable_pods,
+    parse_count,
+    parse_cpu_millicores,
+    parse_memory_mib,
+)
 
 
 class TestParseCpuMillicores:
@@ -111,3 +116,24 @@ class TestParseMemoryMib:
     def test_invalid(self, value):
         with pytest.raises((ValueError, OverflowError)):
             parse_memory_mib(value)
+
+
+class TestCountPlaceablePods:
+    NODES = [
+        {"cpu": 127_633, "mem": 500_000, "gpu": 4},
+        {"cpu": 64_000, "mem": 100_000, "gpu": 0},
+    ]
+
+    @pytest.mark.parametrize(("requested", "expected"), [
+        ((1000, 1, 0), 127 + 64),  # the fraction of a core is not usable
+        ((1000, 50_000, 0), 10 + 2),
+        ((1000, 1, 2), 2),
+        ((100_000, 1, 0), 1),
+        ((200_000, 1, 0), 0),
+        ((0, 50_000, 0), 10 + 2),
+    ])
+    def test_count(self, requested, expected):
+        assert count_placeable_pods(self.NODES, *requested) == expected
+
+    def test_no_nodes(self):
+        assert count_placeable_pods([], 1000, 1024, 0) == 0

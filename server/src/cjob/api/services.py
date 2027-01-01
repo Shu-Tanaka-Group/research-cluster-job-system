@@ -1,5 +1,6 @@
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from typing import NamedTuple
 
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.orm import Session
@@ -10,6 +11,7 @@ from cjob.metrics import JOBS_COMPLETED_TOTAL, JOBS_SUBMITTED_TOTAL
 from cjob.models import Job, JobEvent, UserJobCounter
 from cjob.resource_utils import (
     MAX_INTEGER,
+    count_placeable_pods,
     parse_cpu_millicores,
     parse_flavor_quota,
     parse_memory_mib,
@@ -103,13 +105,30 @@ def _fetch_flavor_quota(session: Session, flavor: str) -> dict[str, int] | None:
     return parse_flavor_quota(row) if row else None
 
 
+def _fetch_flavor_nodes(session: Session, flavor: str) -> list[Mapping]:
+    """Fetch {"cpu", "mem", "gpu"} of each node of a flavor. Empty if not synced."""
+    return session.execute(
+        text(
+            "SELECT cpu_millicores AS cpu, memory_mib AS mem, gpu "
+            "FROM node_resources WHERE flavor = :flavor"
+        ),
+        {"flavor": flavor},
+    ).mappings().all()
+
+
+class FlavorCapacity(NamedTuple):
+    nodes: list[Mapping]  # see _fetch_flavor_nodes
+    quota: dict[str, int] | None  # see _fetch_flavor_quota
+
+
 def _validate_resources(
     session: Session, flavor: str, cpu: str, memory: str, gpu: int,
     time_limit_seconds: int,
-) -> None:
+) -> FlavorCapacity:
     """Validate resource format and lower bounds, flavor limits, node allocatable, quotas, and time limit bounds.
 
     All parameters must be fully resolved (no None defaults). Raises HTTPException on failure.
+    Returns the capacity of the flavor for _validate_sweep_capacity.
     """
     from fastapi import HTTPException
 
@@ -136,24 +155,15 @@ def _validate_resources(
         )
 
     # Check resource exceeds max node allocatable (per-flavor)
-    max_resources = session.execute(
-        text(
-            "SELECT MAX(cpu_millicores) AS max_cpu, "
-            "       MAX(memory_mib) AS max_memory, "
-            "       MAX(gpu) AS max_gpu "
-            "FROM node_resources "
-            "WHERE flavor = :flavor"
-        ),
-        {"flavor": flavor},
-    ).mappings().first()
+    nodes = _fetch_flavor_nodes(session, flavor)
 
     # Fetch nominalQuota for the flavor
     quota = _fetch_flavor_quota(session, flavor)
 
-    if max_resources and max_resources["max_cpu"] is not None:
-        effective_cpu = max_resources["max_cpu"]
+    if nodes:
+        effective_cpu = max(node["cpu"] for node in nodes)
         cpu_source = "maximum node capacity"
-        effective_memory = max_resources["max_memory"]
+        effective_memory = max(node["mem"] for node in nodes)
         memory_source = "maximum node capacity"
 
         if quota:
@@ -184,7 +194,7 @@ def _validate_resources(
                 status_code=400,
                 detail=f"flavor '{flavor}' does not support GPU",
             )
-        max_gpu = max_resources["max_gpu"] if max_resources and max_resources["max_gpu"] is not None else 0
+        max_gpu = max((node["gpu"] for node in nodes), default=0)
         if max_gpu == 0:
             raise HTTPException(
                 status_code=400,
@@ -202,6 +212,14 @@ def _validate_resources(
                        f"({effective_gpu}) for flavor '{flavor}'",
             )
 
+    # The limits above can come from different nodes
+    if nodes and count_placeable_pods(nodes, req_cpu, req_mem, gpu) == 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Requested CPU ({cpu}), memory ({memory}), and GPU ({gpu}) do not fit together "
+                   f"on any node for flavor '{flavor}'",
+        )
+
     # Validate time_limit bounds
     if time_limit_seconds > settings.MAX_TIME_LIMIT_SECONDS:
         raise HTTPException(
@@ -214,12 +232,63 @@ def _validate_resources(
             detail="time_limit_seconds must be 1 or greater",
         )
 
+    return FlavorCapacity(nodes, quota)
+
+
+def _validate_sweep_capacity(
+    capacity: FlavorCapacity, flavor: str, cpu: str, memory: str, gpu: int, parallelism: int,
+) -> None:
+    """Validate that all parallel tasks of a sweep fit on the nodes at once.
+
+    ``capacity`` is the result of _validate_resources for the same resources. Skipped
+    when the flavor has no nodes in node_resources. Raises HTTPException on failure.
+    See docs/architecture/api.md section 2.1.
+    """
+    from fastapi import HTTPException
+
+    nodes, quota = capacity
+    if not nodes:
+        return
+
+    req_cpu = parse_cpu_millicores(cpu)
+    req_mem = parse_memory_mib(memory)
+
+    # Check parallelism * per_pod_resource <= flavor total (capped by nominalQuota)
+    limits = {res: sum(node[res] for node in nodes) for res in ("cpu", "mem", "gpu")}
+    if quota:
+        limits = {res: min(limits[res], quota[res]) for res in limits}
+
+    for res, label, requested, unit in (
+        ("cpu", "CPU", req_cpu, "m"),
+        ("mem", "memory", req_mem, "Mi"),
+        ("gpu", "GPU", gpu, ""),
+    ):
+        total = requested * parallelism
+        if total > limits[res]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"parallelism × requested {label} ({total}{unit}) exceeds the total {label} "
+                       f"({limits[res]}{unit}) for flavor '{flavor}'",
+            )
+
+    # The totals can suffice even though a node has no room for another task
+    placeable = count_placeable_pods(nodes, req_cpu, req_mem, gpu)
+    if parallelism > placeable:
+        raise HTTPException(
+            status_code=400,
+            detail=f"parallelism ({parallelism}) exceeds the number of tasks that fit on the nodes "
+                   f"({placeable}) for flavor '{flavor}'",
+        )
+
 
 def _validate_common(
     session: Session, namespace: str, resources: ResourceSpec,
     time_limit_seconds: int | None,
-) -> tuple[int, str]:
-    """Shared validation for submit_job and submit_sweep. Returns (resolved_time_limit, resolved_flavor)."""
+) -> tuple[int, str, FlavorCapacity]:
+    """Shared validation for submit_job and submit_sweep.
+
+    Returns (resolved_time_limit, resolved_flavor, capacity of the flavor).
+    """
     from fastapi import HTTPException
 
     settings = get_settings()
@@ -257,9 +326,11 @@ def _validate_common(
         )
 
     # Validate resources, GPU, and time limit
-    _validate_resources(session, flavor, resources.cpu, resources.memory, resources.gpu, time_limit)
+    capacity = _validate_resources(
+        session, flavor, resources.cpu, resources.memory, resources.gpu, time_limit
+    )
 
-    return time_limit, flavor
+    return time_limit, flavor, capacity
 
 
 def _resolve_image(flavor: str, image: str | None, fallback_image: str | None) -> str:
@@ -300,7 +371,9 @@ def submit_job(
         raise HTTPException(status_code=400, detail="command cannot be empty")
 
     settings = get_settings()
-    time_limit, flavor = _validate_common(session, namespace, req.resources, req.time_limit_seconds)
+    time_limit, flavor, _ = _validate_common(
+        session, namespace, req.resources, req.time_limit_seconds
+    )
     image = _resolve_image(flavor, req.image, req.fallback_image)
 
     # Allocate job_id
@@ -353,7 +426,9 @@ def submit_sweep(
         raise HTTPException(status_code=400, detail="command cannot be empty")
 
     settings = get_settings()
-    time_limit, flavor = _validate_common(session, namespace, req.resources, req.time_limit_seconds)
+    time_limit, flavor, capacity = _validate_common(
+        session, namespace, req.resources, req.time_limit_seconds
+    )
     image = _resolve_image(flavor, req.image, req.fallback_image)
 
     # Sweep-specific validation
@@ -369,58 +444,10 @@ def submit_sweep(
             detail="parallelism must be between 1 and completions",
         )
 
-    # Check parallelism * per_pod_resource <= flavor total (capped by nominalQuota)
-    flavor_totals = session.execute(
-        text(
-            "SELECT COALESCE(SUM(cpu_millicores), 0) AS total_cpu, "
-            "       COALESCE(SUM(memory_mib), 0) AS total_memory, "
-            "       COALESCE(SUM(gpu), 0) AS total_gpu "
-            "FROM node_resources "
-            "WHERE flavor = :flavor"
-        ),
-        {"flavor": flavor},
-    ).mappings().first()
-
-    # Fetch nominalQuota for sweep cluster-wide check
-    quota = _fetch_flavor_quota(session, flavor)
-
-    if flavor_totals and flavor_totals["total_cpu"] > 0:
-        req_cpu = parse_cpu_millicores(req.resources.cpu)
-        req_mem = parse_memory_mib(req.resources.memory)
-        total_cpu = req_cpu * req.parallelism
-        total_mem = req_mem * req.parallelism
-
-        effective_total_cpu = flavor_totals["total_cpu"]
-        effective_total_mem = flavor_totals["total_memory"]
-        if quota:
-            effective_total_cpu = min(effective_total_cpu, quota["cpu"])
-            effective_total_mem = min(effective_total_mem, quota["mem"])
-
-        if total_cpu > effective_total_cpu:
-            raise HTTPException(
-                status_code=400,
-                detail=f"parallelism × requested CPU ({total_cpu}m) exceeds the total CPU "
-                       f"({effective_total_cpu}m) for flavor '{flavor}'",
-            )
-        if total_mem > effective_total_mem:
-            raise HTTPException(
-                status_code=400,
-                detail=f"parallelism × requested memory ({total_mem}Mi) exceeds the total memory "
-                       f"({effective_total_mem}Mi) for flavor '{flavor}'",
-            )
-
-    if req.resources.gpu > 0 and flavor_totals:
-        total_gpu = req.resources.gpu * req.parallelism
-        flavor_gpu = flavor_totals["total_gpu"]
-        effective_gpu = flavor_gpu
-        if quota:
-            effective_gpu = min(effective_gpu, quota["gpu"])
-        if effective_gpu == 0 or total_gpu > effective_gpu:
-            raise HTTPException(
-                status_code=400,
-                detail=f"parallelism × requested GPU ({total_gpu}) exceeds the total GPU "
-                       f"({effective_gpu}) for flavor '{flavor}'",
-            )
+    _validate_sweep_capacity(
+        capacity, flavor, req.resources.cpu, req.resources.memory, req.resources.gpu,
+        req.parallelism,
+    )
 
     # Allocate job_id
     job_id = allocate_job_id(session, namespace)
@@ -776,7 +803,13 @@ def set_single(
     new_image = _resolve_set_image(job, image, flavor, new_flavor)
 
     # Validate the merged resource set
-    _validate_resources(session, new_flavor, new_cpu, new_memory, new_gpu, new_time_limit)
+    capacity = _validate_resources(
+        session, new_flavor, new_cpu, new_memory, new_gpu, new_time_limit
+    )
+    if job.completions is not None:
+        _validate_sweep_capacity(
+            capacity, new_flavor, new_cpu, new_memory, new_gpu, job.parallelism
+        )
 
     new_values = {
         "cpu": new_cpu, "memory": new_memory, "gpu": new_gpu,

@@ -989,6 +989,17 @@ def _make_sweep_request(**overrides):
     return SweepSubmitRequest(**defaults)
 
 
+def _insert_two_gpu_nodes(session):
+    """Two nodes of 128 cores, 500 GiB, and 5 GPUs."""
+    session.execute(
+        text(
+            "INSERT INTO node_resources (node_name, cpu_millicores, memory_mib, gpu, flavor) "
+            "VALUES ('node-1', 128000, 512000, 5, 'gpu'), ('node-2', 128000, 512000, 5, 'gpu')"
+        )
+    )
+    session.flush()
+
+
 class TestSubmitSweep:
     def test_basic_sweep(self, db_session):
         req = _make_sweep_request()
@@ -1066,6 +1077,29 @@ class TestSubmitSweep:
             submit_sweep(db_session, NS, "alice", req)
         assert exc_info.value.status_code == 400
         assert "memory" in exc_info.value.detail
+
+    @pytest.mark.parametrize(("resources", "placeable"), [
+        # The totals of the two nodes suffice for 3 tasks in every case
+        (ResourceSpec(cpu="80", memory="1Gi", gpu=0, flavor="gpu"), 2),
+        (ResourceSpec(cpu="1", memory="300Gi", gpu=0, flavor="gpu"), 2),
+        (ResourceSpec(cpu="1", memory="1Gi", gpu=3, flavor="gpu"), 2),
+    ])
+    def test_sweep_does_not_fit_node_by_node(self, db_session, resources, placeable):
+        _insert_two_gpu_nodes(db_session)
+        with pytest.raises(HTTPException) as exc_info:
+            submit_sweep(db_session, NS, "alice", _make_sweep_request(
+                parallelism=placeable + 1, resources=resources,
+            ))
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == (
+            f"parallelism ({placeable + 1}) exceeds the number of tasks that fit "
+            f"on the nodes ({placeable}) for flavor 'gpu'"
+        )
+
+        resp = submit_sweep(db_session, NS, "alice", _make_sweep_request(
+            parallelism=placeable, resources=resources,
+        ))
+        assert resp.status == "QUEUED"
 
     def test_sweep_deleting_blocks(self, db_session):
         _insert_job(db_session, 1, status="DELETING")
@@ -1461,7 +1495,9 @@ class TestMetrics:
 
 
 def _submit_with(session, **resources):
-    submit_job(session, NS, "alice", _make_request(resources=ResourceSpec(**resources)))
+    return submit_job(
+        session, NS, "alice", _make_request(resources=ResourceSpec(**resources))
+    )
 
 
 def _sweep_with(session, **resources):
@@ -1644,6 +1680,64 @@ class TestSetJob:
             set_single(db_session, NS, 1, cpu="16", memory=None, gpu=None, flavor=None, image=None, time_limit_seconds=None)
         assert exc_info.value.status_code == 400
         assert "CPU" in exc_info.value.detail
+
+    @pytest.mark.parametrize(("params", "detail"), [
+        ({"cpu": "128"}, "parallelism × requested CPU (384000m) exceeds the total CPU (256000m)"),
+        ({"cpu": "80"}, "parallelism (3) exceeds the number of tasks that fit on the nodes (2)"),
+        ({"memory": "300Gi"}, "parallelism (3) exceeds the number of tasks that fit on the nodes (2)"),
+        ({"gpu": 3}, "parallelism (3) exceeds the number of tasks that fit on the nodes (2)"),
+        ({"flavor": "cpu"}, "parallelism (3) exceeds the number of tasks that fit on the nodes (2)"),
+    ])
+    def test_set_sweep_checks_all_parallel_tasks(self, db_session, params, detail):
+        _insert_two_gpu_nodes(db_session)
+        db_session.execute(
+            text(
+                "INSERT INTO node_resources (node_name, cpu_millicores, memory_mib, gpu, flavor) "
+                "VALUES ('node-3', 60000, 512000, 0, 'cpu'), ('node-4', 39000, 512000, 0, 'cpu')"
+            )
+        )
+        _insert_job(db_session, 1, flavor="gpu", cpu="32", completions=10, parallelism=3)
+        with pytest.raises(HTTPException) as exc_info:
+            set_single(db_session, NS, 1, **SetParams(**params).model_dump())
+        assert exc_info.value.status_code == 400
+        assert detail in exc_info.value.detail
+
+    def test_set_sweep_that_fits(self, db_session):
+        _insert_two_gpu_nodes(db_session)
+        _insert_job(db_session, 1, flavor="gpu", completions=10, parallelism=2)
+        result = set_single(db_session, NS, 1, **SetParams(cpu="128").model_dump())
+        assert result["status"] == "QUEUED"
+        assert db_session.get(Job, (NS, 1)).cpu_millicores == 128000
+
+    def test_limits_from_different_nodes_are_not_combined(self, db_session):
+        """Submit and set reject a job that no single node can hold."""
+        db_session.execute(
+            text(
+                "INSERT INTO node_resources (node_name, cpu_millicores, memory_mib, gpu, flavor) "
+                "VALUES ('node-1', 128000, 262144, 0, 'gpu'), ('node-2', 64000, 1048576, 4, 'gpu')"
+            )
+        )
+        db_session.flush()
+
+        for resources in (
+            {"cpu": "100", "memory": "800Gi", "gpu": 0},
+            {"cpu": "100", "memory": "1Gi", "gpu": 1},
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                _submit_with(db_session, flavor="gpu", **resources)
+            assert exc_info.value.status_code == 400
+            assert exc_info.value.detail == (
+                f"Requested CPU (100), memory ({resources['memory']}), and "
+                f"GPU ({resources['gpu']}) do not fit together on any node for flavor 'gpu'"
+            )
+
+        job_id = _submit_with(db_session, flavor="gpu", cpu="100", memory="200Gi").job_id
+        with pytest.raises(HTTPException, match="do not fit together"):
+            set_single(db_session, NS, job_id, **SetParams(memory="800Gi").model_dump())
+        result = set_single(
+            db_session, NS, job_id, **SetParams(cpu="64", memory="800Gi").model_dump()
+        )
+        assert result["status"] == "QUEUED"
 
     def test_set_time_limit_exceeds_max(self, db_session):
         _insert_job(db_session, 1, status="QUEUED")
