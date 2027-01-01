@@ -121,7 +121,8 @@ ORDER BY CEIL(q.rn * 1.0 / :round_size) ASC,  -- round-robin (fetch round_size j
          COALESCE(d.drf_score, 0)              -- DRF: weighted sum of per-flavor dominant shares
            / COALESCE(w.weight, 1)             -- divide by namespace weight
            ASC NULLS FIRST,                    -- namespaces with no consumption records (NULL) have highest priority
-         q.namespace ASC                       -- deterministic tie-breaking by namespace name
+         q.namespace ASC,                      -- deterministic tie-breaking by namespace name
+         q.rn ASC                              -- submission order within the same namespace
 LIMIT :fetch_limit;                            -- fetch excess candidates (DISPATCH_BATCH_SIZE × DISPATCH_FETCH_MULTIPLIER)
 ```
 
@@ -148,6 +149,7 @@ QUEUED jobs in a flavor whose CPU or memory nominalQuota is set to `0` are not e
 1. `CEIL(rn / round_size)` — round-robin group
 2. DRF dominant share / weight — namespace priority within a group
 3. Namespace name — deterministic tie-breaking
+4. `rn` — submission order within the same namespace. Candidates are in submission order even if `round_size` is 2 or more. The protection in §2.6.7 relies on this order
 
 DRF materially affects dispatch results only when the number of jobs within a single round-robin group exceeds `DISPATCH_BATCH_SIZE` and truncation to `DISPATCH_BATCH_SIZE` occurs. A smaller `round_size` results in fewer jobs per group, limiting DRF to ordering adjustments. A larger `round_size` results in more jobs per group, allowing DRF to determine the allocation of dispatch slots itself.
 
@@ -270,9 +272,12 @@ class Dispatcher:
         self.check_interval = int(os.environ["DISPATCH_BUDGET_CHECK_INTERVAL_SEC"])
         self.batch_size = int(os.environ["DISPATCH_BATCH_SIZE"])
         self.fetch_multiplier = int(os.environ["DISPATCH_FETCH_MULTIPLIER"])
+        self.node_waits = NodeWaitTracker()   # Records of the waiting time (§2.6.7)
 
     def run(self):
         while True:
+            # Remove the waiting time records of jobs that are no longer QUEUED (§2.6.7)
+            self.node_waits.prune(session)
             # Query from §1.2 (retention reset → round-robin/DRF priority/LIMIT fetch_limit for excess fetching)
             candidates = db.fetch_dispatchable_jobs()
             # Gap-filling filter from §2.4 (limit candidates for namespaces with stalled jobs)
@@ -280,7 +285,7 @@ class Dispatcher:
             # ResourceQuota pre-check from §2.5 (limit candidates based on namespace remaining resources)
             candidates = filter_by_resource_quota(session, candidates)
             # Per-node bin-packing pre-check from §2.6 (limit candidates that cannot be placed on any node)
-            candidates = filter_by_node_capacity(session, candidates, settings)
+            candidates = filter_by_node_capacity(session, candidates, settings, self.node_waits)
             # Trim to first DISPATCH_BATCH_SIZE after filtering (cap on dispatches per cycle)
             candidates = candidates[:self.batch_size]
             # Extract only the keys first, so that they stay usable even if a row is deleted during processing
@@ -381,6 +386,8 @@ Stalled jobs represent "jobs passed to Kueue but not yet admitted due to insuffi
 
 `unschedulable_count > 0` is part of the condition because `retry_after` is also set by the `RETRY` path for transient K8s API errors and the `DEFERRED` path for ResourceQuota races (see [database.md](database.md) §1). Those are transient rollbacks that clear within tens of seconds and mean something different from a resource stall, so they are not included as gap filling triggers.
 
+**Jobs waiting in the pre-check are not included:** A job excluded by the per-node bin-packing pre-check (§2.6) is not dispatched. It stays `QUEUED` with `unschedulable_count` at 0, so it does not match this query. These jobs are protected within the pre-check (§2.6.7).
+
 If the threshold is too short, jobs currently being processed normally by Kueue may also be treated as stalled. If the threshold is too long, countermeasures are delayed. 5 minutes is a conservative value that accounts for normal cluster operation.
 
 **Scope of stalling:** The impact of stalled jobs is limited to the same `(namespace, flavor)` unit. If a GPU flavor job stalls, dispatching of CPU flavor jobs in the same namespace is not restricted. Because resource pools are independent per flavor, resource shortage in one flavor does not affect dispatch in other flavors.
@@ -473,8 +480,8 @@ Directly modifying the SQL query in `fetch_dispatchable_jobs` would require embe
 
 | Setting | ConfigMap Key | Default Value | Description |
 |---|---|---|---|
-| Stall detection threshold | `GAP_FILLING_STALL_THRESHOLD_SEC` | 300 (5 min) | Jobs in DISPATCHED state for longer than this many seconds are considered stalled |
-| Gap filling enable/disable | `GAP_FILLING_ENABLED` | true | Set to false to skip gap-filling logic (legacy behavior) |
+| Stall detection threshold | `GAP_FILLING_STALL_THRESHOLD_SEC` | 300 (5 min) | Jobs in DISPATCHED state for longer than this many seconds are considered stalled. Also used as the number of seconds before a job waiting in the per-node bin-packing pre-check is protected (§2.6.7) |
+| Gap filling enable/disable | `GAP_FILLING_ENABLED` | true | Set to false to skip gap-filling logic (legacy behavior). The protection in §2.6.7 is disabled as well |
 
 #### 2.4.6 Pseudocode
 
@@ -553,6 +560,7 @@ def apply_gap_filling(
 - **Resource estimation accuracy**: Since only RUNNING jobs are aggregated, resource consumption of recently DISPATCHED jobs admitted by Kueue but not yet transitioned to RUNNING is not reflected. This may result in a slight overestimate of available resources. While DRF scores add estimated consumption of DISPATCHING/DISPATCHED jobs via the in-flight CTE (see §1.2), gap-filling resource estimation is based on actual ClusterQueue consumption (RUNNING only), so a similar correction is not applied. Kueue makes the final admission decision, so there is no practical harm
 - **Node placement is not considered**: Gap-filling resource estimation uses per-flavor totals and does not consider individual node availability. Cases where the total fits but a specific node has no capacity are filtered by the per-node bin-packing pre-check in §2.6
 - **When time_limit_seconds significantly deviates from actual runtime**: If a user sets time_limit much longer than the actual runtime, T estimation becomes too conservative and the effectiveness of gap filling diminishes. However, this only biases control in the conservative direction (fewer dispatches) and does not worsen starvation
+- **Jobs waiting because of insufficient ResourceQuota are not protected**: A job excluded by the ResourceQuota pre-check (§2.5) is neither a stalled job nor covered by the protection in §2.6.7. If small jobs in the same `(namespace, flavor)` that fit in the remaining quota keep being dispatched first, a large job may be unable to start. When Notebook or other Pods use the quota, it is impossible to predict when it will be freed, so later jobs are not held back
 - **Sweeps whose remaining Pods are not placed are not covered by the detection**: Stalled job detection only covers DISPATCHED jobs and requeued jobs. A sweep in which some tasks have run becomes RUNNING (see [watcher.md](watcher.md) §4.3), so gap filling is not triggered even if its remaining Pods are waiting to be placed. Because Topology Aware Scheduling reserves the slots for the sweep's parallelism until the sweep finishes ([kueue.md](kueue.md) §1.4), a sweep normally does not wait because other jobs have taken its slots. The remaining Pods wait to be placed in the following cases
   - **An assigned node has stopped**: Kueue looks for a replacement node, but if the other nodes have no free capacity, the Pods wait until some becomes available. The Dispatcher keeps dispatching other jobs in the meantime, so if small jobs keep taking the freed capacity first, the sweep may reach its time limit without a replacement node being found
   - **An assigned node has been cordoned, or non-cjob Pods have used the slots**: The Pods can only run on their assigned node, so holding back the dispatch of other jobs does not resolve the wait
@@ -608,7 +616,7 @@ This pre-check lowers the probability of a stall; stalls that slip through becau
 candidates = fetch_dispatchable_jobs(session, settings)
 candidates = apply_gap_filling(session, candidates, settings)
 candidates = filter_by_resource_quota(session, candidates)
-candidates = filter_by_node_capacity(session, candidates, settings)  # added
+candidates = filter_by_node_capacity(session, candidates, settings, node_waits)
 ```
 
 #### 2.6.1 Computing Remaining Capacity
@@ -635,14 +643,15 @@ For each candidate job, attempt bin-packing against the node remaining capacitie
 3. **Sweep jobs**: pass only if all `parallelism` pods can be placed; exclude if even one cannot be placed. TAS also admits only sweeps whose Pods all fit, so the same condition is used
 4. The resources consumed by passed candidates are subtracted from the selected node's remaining capacity and reflected in subsequent candidate decisions (intra-cycle cumulative tracking prevents over-dispatch)
 5. If no node corresponding to the candidate's `flavor` exists in `node_resources`, pass through without restriction (e.g., immediately after flavor configuration changes)
+6. If a candidate that has waited for a certain time does not fit, restrict the later candidates of the same `(namespace, flavor)` (§2.6.7)
 
 #### 2.6.3 Design Decisions
 
 - **Choice of least-loaded strategy**: Provisional placement subtracts consumption starting from the nodes with the most free capacity. The actual assignment is made by Kueue, which prefers nodes with less free capacity ([kueue.md](kueue.md) §1.4), so it does not match the provisional placement. The choice of strategy only affects the subtraction for jobs whose node is not yet determined and the intra-cycle cumulative subtraction. All Pods of one candidate have the same size, so whether the candidate fits does not depend on the strategy. See §2.6.5 for the effect of the difference
 - **Least-loaded provisional placement for DISPATCHING/DISPATCHED**: An optimistic evaluation that subtracts only RUNNING dispatches too many jobs against the same remaining capacity when multiple jobs are submitted during the few to tens of seconds before the Watcher records `node_name`. By pseudo-assigning in-flight jobs to nodes via least-loaded provisional placement, per-node remaining capacity can be evaluated consistently, including races between cycles
 - **Even distribution for sweep RUNNING jobs**: Because the `node_name` recorded by the Watcher is a cumulative record, the currently running pod count cannot be accurately mapped per node. Even distribution is an approximation, but cluster-wide total consumption is accurate, and it provides a reasonable per-node estimate in typical cases. State updates in the next cycle naturally correct it
-- **Requiring all pods to fit for new sweep dispatch**: TAS admits only sweeps whose Pods all fit. Dispatching a sweep of which only some Pods fit just makes it wait in Kueue. TAS protects the slots of already-running sweeps, so this pre-check does not need to protect them. As a tradeoff, large sweeps may experience delayed startup, but gap filling (§2.4) acts as a last resort after `GAP_FILLING_STALL_THRESHOLD_SEC` elapses
-- **Relationship with existing gap filling (§2.4)**: Gap filling activates only when stalled jobs exist in the same `(namespace, flavor)` and judges based on per-flavor total available resources. This pre-check operates in every dispatch cycle and judges based on per-node remaining capacity. The two operate independently, and the introduction of this pre-check is expected to reduce stall events that proceed to gap filling
+- **Requiring all pods to fit for new sweep dispatch**: TAS admits only sweeps whose Pods all fit. Dispatching a sweep of which only some Pods fit just makes it wait in Kueue. TAS protects the slots of already-running sweeps, so this pre-check does not need to protect them. As a tradeoff, large sweeps may experience delayed startup, so once the waiting time exceeds the threshold, small jobs in the same `(namespace, flavor)` are stopped from overtaking them (§2.6.7)
+- **Relationship with existing gap filling (§2.4)**: Gap filling activates only when stalled jobs exist in the same `(namespace, flavor)` and judges based on per-flavor total available resources. This pre-check operates in every dispatch cycle and judges based on per-node remaining capacity. A job waiting in this pre-check does not become a stalled job, so this pre-check itself stops small jobs from overtaking it (§2.6.7)
 - **K8s API is not queried**: per-node remaining capacity is computed solely from the DB's `node_resources` table. This prevents K8s API failures from propagating to the Dispatcher. Synchronization delay of `node_resources` (`NODE_RESOURCE_SYNC_INTERVAL_SEC`, default 300 seconds) manifests as a detection delay for node additions/removals, but in-flight job least-loaded provisional placement and RUNNING job subtraction are performed on real-time DB state, so per-node remaining capacity changes from job inflow are reflected immediately
 
 #### 2.6.4 Configuration Values
@@ -671,6 +680,7 @@ def filter_by_node_capacity(
     session: Session,
     candidates: list[Job],
     settings: Settings,
+    node_waits: NodeWaitTracker,
 ) -> list[Job]:
     """Filter dispatch candidates based on per-node remaining capacity."""
     if not settings.NODE_BIN_PACKING_ENABLED:
@@ -683,6 +693,8 @@ def filter_by_node_capacity(
     if not residuals:
         # node_resources is empty (Watcher not yet started) → no restriction
         return candidates
+    # Values before subtraction. Used to decide whether a job fits on empty nodes (§2.6.7)
+    capacity = copy(residuals)
 
     # Subtract RUNNING job consumption (normal: from node_name, sweep: even distribution)
     _subtract_running_consumption(session, residuals)
@@ -691,7 +703,16 @@ def filter_by_node_capacity(
     _subtract_in_flight_least_loaded(session, residuals)
 
     result = []
+    # (namespace, flavor) whose overtaking is restricted (§2.6.7)
+    held: set[tuple[str, str]] = set()
+    # (namespace, flavor) → estimated time T until the next slots are freed. Infinity if there is none
+    next_release: dict[tuple[str, str], float] = defaultdict(lambda: math.inf)
     for job in candidates:
+        key = (job.namespace, job.flavor)
+        if key in held and job.time_limit_seconds > next_release[key]:
+            node_waits.record(job)
+            continue
+
         nodes = residuals.get(job.flavor)
         if nodes is None:
             # No nodes corresponding to flavor → no restriction
@@ -717,10 +738,19 @@ def filter_by_node_capacity(
 
         if placements is None:
             logger.debug("Node bin-packing: skipping %s/%d", job.namespace, job.job_id)
+            waited = node_waits.record(job)   # Seconds since the job was first excluded
+            if (settings.GAP_FILLING_ENABLED
+                    and key not in held
+                    and waited >= settings.GAP_FILLING_STALL_THRESHOLD_SEC
+                    and count_placeable_pods(capacity[job.flavor], cpu, mem, gpu) >= num_pods):
+                held.add(key)
+                # stalled: the result of fetch_stalled_jobs() (§2.4.2), fetched at most once per cycle
+                next_release[key] = min(next_release[key], _estimate_next_release(session, *key, stalled))
             continue
 
         # All pods can be placed → admit and definitively subtract from selected nodes
         result.append(job)
+        next_release[key] = min(next_release[key], job.time_limit_seconds)
         for idx in placements:
             nodes[idx]["cpu"] -= cpu
             nodes[idx]["mem"] -= mem
@@ -738,6 +768,58 @@ def _find_least_loaded(nodes, cpu, mem, gpu):
                 best_idx, best_remaining = i, n["cpu"]
     return best_idx
 ```
+
+#### 2.6.7 Protecting Waiting Jobs
+
+A job excluded by this pre-check waits in `QUEUED`. If later small jobs keep being dispatched, they use the freed slots and a large job cannot start. To prevent this, when a job has waited for a certain time, the later candidates of the same `(namespace, flavor)` are restricted. The purpose is the same as gap filling (§2.4), and the gap-filling settings (§2.4.5) also control whether it is enabled and its threshold.
+
+**Recording the waiting time:**
+
+- When a candidate is excluded, the time at which it was first excluded is recorded in the Dispatcher's memory. An existing record is not changed. The time is recorded not only when the candidate does not fit on the nodes but also when it is excluded by the restriction described below. Otherwise, a large job that waited during a restriction would not be protected for the length of the threshold after the restriction ends
+- The record is removed when the job is no longer `QUEUED`. This is checked at the start of each cycle
+- The record is not removed in the following cases, because the waiting time would be counted from the beginning again
+  - The job was not among the candidates of this pre-check, because of insufficient budget, the ResourceQuota pre-check, and so on
+  - The job passed this pre-check but was cut when the candidates were trimmed to `DISPATCH_BATCH_SIZE`, or was requeued because of a transient K8s API error or a ResourceQuota race
+
+**Conditions for the restriction:** Within a `(namespace, flavor)`, candidates are evaluated in submission order (§1.2). If a candidate meets all of the following conditions, the later candidates of the same `(namespace, flavor)` are restricted in that cycle.
+
+1. It still does not fit in this cycle
+2. At least `GAP_FILLING_STALL_THRESHOLD_SEC` has passed since it was first excluded
+3. All of its Pods could be placed if every node were empty
+
+**What is restricted:** The time T until the next slots are freed is estimated, and candidates whose `time_limit_seconds` exceeds T are excluded. Candidates within T finish before the next slots are freed and are unlikely to delay the start of the waiting job, so they are evaluated as usual. T is the minimum of the following values for the jobs of the same `(namespace, flavor)`.
+
+- The shortest remaining time of the `RUNNING` jobs (§2.4.3)
+- The `time_limit_seconds` of the jobs that will soon be `RUNNING`. Without them, T would be longer (or the restriction would be lifted) only until these jobs become `RUNNING`, and jobs with long time limits would enter all at once. The following jobs qualify
+  - `DISPATCHING` jobs
+  - Jobs for which `GAP_FILLING_STALL_THRESHOLD_SEC` has not yet passed since they became `DISPATCHED`. After that they are stalled jobs (§2.4.2), and it is unknown when they will start. Including them would keep holding back later jobs even though none of the user's jobs is running
+  - Candidates that have passed this pre-check so far in the same cycle. They are still `QUEUED` in the DB. T is also updated when a candidate behind the waiting job passes
+
+If there are none, T cannot be determined and nothing is restricted. This also applies when there are only stalled jobs, for the same reason that §2.4.4 exempts jobs from the time condition. Even then, once one later candidate passes, the candidates after it are restricted.
+
+The resource condition based on the free capacity of the ClusterQueue (§2.4.3) is not applied.
+
+**Design Decisions:**
+
+- **Why the decision is made in the pre-check instead of treating these jobs as stalled jobs (§2.4.2)**: While the nodes are full, not only the large job but also the later small jobs are excluded, and all of them become "waiting jobs" once the threshold has passed. Filtering candidates by waiting time alone, before checking whether they fit, leads to one of the following
+  - If all waiting jobs are exempt from the restriction, small jobs take the freed slots first and the large job is not protected
+  - If only the oldest job is exempt, jobs of the same size are dispatched only one per cycle even when many slots are freed at once
+
+  Checking whether jobs fit in submission order, and restricting from the first job found not to fit, avoids both
+- **Why the record is kept in memory**: The Dispatcher runs as a single Pod, so no DB column is needed. A restart counts the waiting time from the beginning again, which delays the start of the protection by at most the threshold
+- **Why jobs that cannot be placed do not cause a restriction**: If nodes are removed after a job is accepted, a job that cannot be placed no matter how long it waits may remain. Holding back later jobs for it would not enable it to start. The Submit API rejects such jobs at submission and modification (see [api.md](api.md) §2, §2.1, and §11)
+
+**Constraints and Limitations:**
+
+- **Small jobs wait longer**: A job whose time limit exceeds T waits even if slots are free. When a job with a short time limit passes, T becomes shorter as well, and jobs with longer time limits wait until the next slots are freed. Even when the waiting job is not large, later and even smaller jobs are restricted in the same way
+- **The start is not guaranteed**: Jobs in other namespaces are not restricted (for the same reason as in §2.4.4). Under congestion, other users' jobs may use the freed slots and the job may keep waiting
+- **Nothing is restricted if none of the user's jobs is running or will soon be running**: If the same `(namespace, flavor)` has neither `RUNNING` jobs nor jobs that will soon be `RUNNING`, and jobs in other namespaces are using the nodes, later jobs are dispatched first. With a restriction, none of this user's jobs might run for as long as other users' jobs continue
+- **Candidates with short time limits may not be evaluated**: For each `(namespace, flavor)`, the number of jobs fetched as candidates, in submission order, is at most `DISPATCH_BUDGET_PER_NAMESPACE` minus the number of active jobs (§1.2). Restricted jobs stay `QUEUED` and count toward this number, so jobs behind them are not dispatched even if they would finish within T
+- **The protection may start later by the length of the threshold**: In the following cases, the waiting time of a waiting large job is counted from the beginning
+  - The stall guard requeued the job from `DISPATCHED` (see [watcher.md](watcher.md) §3 Step 10). The record is removed when the job is no longer `QUEUED`, so the time is counted again after `retry_after` has passed
+  - Gap filling (§2.4) had excluded the job from the candidates. This pre-check does not evaluate the job, so nothing is recorded, and the time is counted once the stalled job is gone
+- **Lowering nominalQuota may let a job that cannot start hold back later jobs**: Whether a job can be placed is decided from the node capacity only. If nominalQuota is lowered below the requested amount after the job was accepted, later jobs are restricted for a job that Kueue cannot admit. Canceling or holding the job resolves this
+- **Nothing is restricted in cycles where the job is excluded because of insufficient ResourceQuota**: If the waiting job is excluded in §2.5, this pre-check does not evaluate it (see §2.4.7)
 
 ### 2.7 Startup Initialization
 

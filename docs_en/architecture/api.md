@@ -139,6 +139,12 @@ If the `flavor_quotas` table has no data, or if nominalQuota cannot be converted
 { "detail": "Requested memory (2Ti) exceeds the quota (512000Mi) for flavor 'gpu-a100'" }
 ```
 
+Even if each of the CPU, memory, and GPU requests is within its limit, returns 400 if no node satisfies all of them at the same time. The effective limit is determined from the largest node for each resource, so in a flavor that mixes nodes of different configurations, the CPU and memory limits may be values of different nodes.
+
+```json
+{ "detail": "Requested CPU (100), memory (800Gi), and GPU (0) do not fit together on any node for flavor 'cpu'" }
+```
+
 If `resources.gpu > 0` and the specified flavor has no `gpu_resource_name` configured (a non-GPU flavor), returns 400. If no GPU nodes are registered, returns 400. If the requested GPU exceeds the effective limit (`min(max node GPU, nominalQuota GPU)`) for the flavor, also returns 400.
 
 ```json
@@ -240,13 +246,18 @@ The `_INDEX_` placeholder accepted by the CLI is replaced with `$CJOB_INDEX` on 
 
 ### Validation
 
-In addition to the validation shared with `POST /v1/jobs` (resource format and lower bounds, single node resource excess, GPU validation, time_limit, image resolution, job count limit, DELETING check), the following sweep-specific validation is performed.
+In addition to the validation shared with `POST /v1/jobs` (resource format and lower bounds, single node resource excess, fitting on a single node, GPU validation, time_limit, image resolution, job count limit, DELETING check), the following sweep-specific validation is performed.
 
 - `completions` is less than 1 → 400
 - `completions` exceeds `MAX_SWEEP_COMPLETIONS` (default 1000) → 400
 - `parallelism` is less than 1 → 400
 - `parallelism` exceeds `completions` → 400
 - `parallelism × Pod resources` exceeds the effective limit for the specified flavor (`min(total allocatable, nominalQuota)`) → 400
+- `parallelism` exceeds the number of Pods that can be placed on the nodes of the specified flavor → 400
+
+The number of Pods that can be placed is the sum, over the nodes, of the number of Pods that fit in the effective allocatable of each node (see [database.md](database.md) §6). For example, two 128-core nodes can hold only two 80-core Pods, so a `parallelism` of 3 is rejected even though the total (240 cores) is within the flavor total (256 cores). If it were accepted, it could not start even on an empty cluster.
+
+If no node of the specified flavor exists in the `node_resources` table, the validation of the total and of the number of Pods is skipped.
 
 ```json
 { "detail": "completions must be between 1 and 1000" }
@@ -266,6 +277,10 @@ In addition to the validation shared with `POST /v1/jobs` (resource format and l
 
 ```json
 { "detail": "parallelism × requested GPU (8) exceeds the total GPU (4) for flavor 'gpu-a100'" }
+```
+
+```json
+{ "detail": "parallelism (3) exceeds the number of tasks that fit on the nodes (2) for flavor 'cpu'" }
 ```
 
 ## 2.2 Image Resolution Order
@@ -671,7 +686,9 @@ When the image changes, the before/after values of `image` are also recorded in 
 
 ### Validation
 
-Validation is performed against the merged state of the specified fields and the current values of unspecified fields. Validation rules are the same as §2 (POST /v1/jobs): flavor existence check, resource format and lower bounds, CPU/memory limits, GPU compatibility, time_limit range. The current values of unspecified fields are also subject to validation.
+Validation is performed against the merged state of the specified fields and the current values of unspecified fields. Validation rules are the same as §2 (POST /v1/jobs): flavor existence check, resource format and lower bounds, CPU/memory limits, fitting on a single node, GPU compatibility, time_limit range. The current values of unspecified fields are also subject to validation.
+
+For a sweep, the total and the number of Pods in §2.1 are also validated against the modified resources and the current `parallelism`. `completions` and `parallelism` cannot be modified.
 
 ```json
 { "detail": "Please specify at least one parameter to modify" }

@@ -260,7 +260,7 @@ In the current configuration (2 nodes, ~10 users), the polling approach provides
 | Short jobs cycle too slowly | Shorten Watcher polling interval, consider migrating to Watch API (§4.3) |
 | Increase in concurrent active users | Lower `DISPATCH_BUDGET_PER_NAMESPACE` (§4.7), migrate to Watch API (§4.3) |
 | Many small tasks (parameter sweep) | Use `cjob sweep` (§4.6, already implemented). Tune completions / parallelism to control load |
-| Large jobs stall in Kueue (starvation) | Gap-filling feature handles this automatically (already implemented, see [dispatcher.md](dispatcher.md) §2.4). Adjust the detection threshold via `GAP_FILLING_STALL_THRESHOLD_SEC` |
+| Large jobs keep waiting in Kueue or in the per-node bin-packing pre-check (starvation) | Gap-filling feature handles this automatically (already implemented, see [dispatcher.md](dispatcher.md) §2.4 and §2.6.7). Adjust the detection threshold via `GAP_FILLING_STALL_THRESHOLD_SEC` |
 | Jobs stall in DISPATCHED due to insufficient ResourceQuota | ResourceQuota pre-check handles this automatically (already implemented, see [dispatcher.md](dispatcher.md) §2.5). Adjust the sync interval via `RESOURCE_QUOTA_SYNC_INTERVAL_SEC` |
 | Jobs stall in DISPATCHED because they fit total quota but cannot be placed on any single node | The per-node bin-packing pre-check keeps jobs that do not fit on any node in QUEUED instead of dispatching them (already implemented, see [dispatcher.md](dispatcher.md) §2.6). Toggle on/off via `NODE_BIN_PACKING_ENABLED` |
 | Other jobs take slots while a sweep is running, and the remaining tasks are not placed | Kueue's Topology Aware Scheduling reserves the slots for the parallelism until the sweep finishes (see [kueue.md](kueue.md) §1.4) |

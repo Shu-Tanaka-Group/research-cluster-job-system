@@ -83,7 +83,7 @@ Difference between ResourceQuota and ClusterQueue nominalQuota: ResourceQuota is
 | Setting | Location | Value | Manager | Scope | Description |
 |---|---|---|---|---|---|
 | `GAP_FILLING_ENABLED` | ConfigMap | true | Dispatcher | Global | Enables/disables the gap-filling logic. Setting to false reverts to legacy behavior. |
-| `GAP_FILLING_STALL_THRESHOLD_SEC` | ConfigMap | 300 (5 min) | Dispatcher | Per job | Jobs where the elapsed time since DISPATCHED exceeds this value are considered stalled. |
+| `GAP_FILLING_STALL_THRESHOLD_SEC` | ConfigMap | 300 (5 min) | Dispatcher | Per job | Jobs where the elapsed time since DISPATCHED exceeds this value are considered stalled. Also used as the number of seconds before a job waiting in the per-node bin-packing pre-check is protected ([dispatcher.md](dispatcher.md) §2.6.7) |
 
 See [dispatcher.md](dispatcher.md) §2.4 for details on gap filling.
 
