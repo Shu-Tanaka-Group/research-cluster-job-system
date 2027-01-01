@@ -201,7 +201,7 @@ CREATE TABLE namespace_daily_usage (
 | Became FAILED without RUNNING being observed | No only when confirmed as never started | The job may have failed quickly, or its containers may never have started |
 | Cancelled before RUNNING was observed (including a later reset) | Only when judged to have run | Even after the job starts running, its status stays DISPATCHED until the Watcher observes it |
 | Became FAILED due to an image pull failure | Only when judged to have run | The Pods that failed to pull never ran, but other tasks of the sweep may have |
-| Requeued to QUEUED by the stall guard | No | A job judged to have run is not requeued ([watcher.md](watcher.md) §3 Step 10) |
+| Requeued to QUEUED, or became FAILED, by the stall guard | No | A job judged to have run is not targeted ([watcher.md](watcher.md) §3 Step 10) |
 | Became FAILED because the K8s Job disappeared while DISPATCHED | No (exception to the principle) | Whether it ran cannot be confirmed, but this is rare ([watcher.md](watcher.md) §3 Step 8) |
 | Cancelled before RUNNING was observed, then immediately deleted with `cjob delete` | No (exception to the principle) | The information needed for the addition does not remain in the DB. This is accepted because each such run is short ([watcher.md](watcher.md) §3 Step 5) |
 
@@ -532,6 +532,7 @@ QUEUED
        ├─ DISPATCHED (Kubernetes Job creation succeeded)
        │    ├─ CANCELLED (user cancels → Watcher deletes K8s Job)
        │    ├─ QUEUED (stall guard: Watcher detects the job cannot be placed, deletes the K8s Job and requeues it with a retry_after backoff)
+       │    ├─ FAILED (stall guard: Watcher detects a job whose containers keep failing to start, deletes the K8s Job and transitions it)
        │    ├─ FAILED (image pull failure: Watcher detects a Pod whose image cannot be pulled and transitions the job after deleting the K8s Job)
        │    ├─ SUCCEEDED / FAILED (when the K8s Job completes or fails before RUNNING is observed)
        │    ├─ FAILED (K8s Job disappeared: the K8s Job no longer exists due to TTL expiration or manual deletion)

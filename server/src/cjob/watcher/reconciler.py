@@ -255,6 +255,10 @@ class JobPods:
     has_ready_pod: bool = False
     # Failed Pods confirmed to have never started a container.
     unstarted_pod_count: int = 0
+    # Some of them were rejected by their node, which a retry may resolve.
+    has_rejected_pod: bool = False
+    # Why one of them failed to start its container, as a last_error message.
+    start_error: str | None = None
     # A container has started, or a finished Pod is not confirmed as unstarted.
     has_possibly_run_pod: bool = False
 
@@ -307,6 +311,14 @@ def _never_started(pod: k8s_client.V1Pod) -> bool:
     return pod.status.phase == "Failed" and all(
         _container_started(c) is False for c in pod.status.container_statuses or []
     )
+
+
+def _start_error(pod: k8s_client.V1Pod) -> str:
+    """Describe why the container of a Pod failed to start."""
+    container = pod.status.container_statuses[0]
+    terminated = container.state.terminated
+    cause = ": ".join(filter(None, [terminated.reason, terminated.message]))
+    return f"container failed to start: {cause} (image: {container.image})"
 
 
 def _has_started_container(pod: k8s_client.V1Pod) -> bool:
@@ -389,6 +401,11 @@ class NamespacePodNodeResolver:
                 continue
             if _never_started(pod):
                 job_pods.unstarted_pod_count += 1
+                if not pod.status.container_statuses:
+                    job_pods.has_rejected_pod = True
+                elif meta.deletion_timestamp is None:
+                    # Deleting a Pod while it starts may itself cause the failure.
+                    job_pods.start_error = _start_error(pod)
             elif (
                 pod.status.phase in ("Succeeded", "Failed")
                 or _has_started_container(pod)
@@ -750,7 +767,7 @@ def _fail_image_pull_errors(
     return guard_exempt, pods_unknown
 
 
-def _requeue_stalled_dispatched(
+def _settle_stalled_dispatched(
     session: Session,
     k8s_map: dict[tuple[str, int], LightK8sJob],
     db_jobs: dict[tuple[str, int], Row],
@@ -762,7 +779,7 @@ def _requeue_stalled_dispatched(
     pods_unknown: set[tuple[str, int]],
     pods_unknown_extra_sec: int,
 ):
-    """Requeue DISPATCHED jobs that never started (watcher.md §3 Step 10).
+    """Requeue or fail DISPATCHED jobs that never started (watcher.md §3 Step 10).
 
     cjob does not set ``activeDeadlineSeconds`` on K8s Jobs, so a job that
     cannot be placed on any node would otherwise sit in DISPATCHED forever,
@@ -773,11 +790,14 @@ def _requeue_stalled_dispatched(
     DISPATCHED job with no K8s Job belongs to Step 8 (FAILED transition), and
     requeueing it here would disable that self-healing path.
 
+    Jobs whose finished Pods all failed to start their container are failed
+    instead, because running them again would not help.
+
     The detection is purely time based; why a Pod is not placed is not inspected
     (see watcher.md §3 Step 10 for the rationale). Jobs whose Pods show that they
     started after the K8s Jobs were listed are left to the next cycle, which
-    observes them as RUNNING or finished. A requeued job has therefore not run,
-    and is not charged. Two results of Step 11 also modify the detection: jobs in
+    observes them as RUNNING or finished. The remaining jobs have therefore not
+    run, and are not charged. Two results of Step 11 also modify the detection: jobs in
     ``guard_exempt`` are skipped, and jobs in ``pods_unknown`` get
     ``pods_unknown_extra_sec`` more, because a failed Pod fetch hides whether
     Step 11 is still waiting for them. The K8s Job is deleted first and
@@ -809,12 +829,13 @@ def _requeue_stalled_dispatched(
         if not k8s_job_name:
             logger.error(
                 "Dispatch timeout for %s/%d but k8s_job_name is unknown; "
-                "skipping requeue",
+                "skipping it",
                 ns, jid,
             )
             continue
 
-        if _has_run(kj, pod_resolver.get(ns, kj.uid)):
+        pods = pod_resolver.get(ns, kj.uid)
+        if _has_run(kj, pods):
             continue
 
         if not _delete_k8s_job(ns, k8s_job_name):
@@ -825,6 +846,13 @@ def _requeue_stalled_dispatched(
                 "will retry next cycle",
                 ns, jid,
             )
+            continue
+
+        # No Pod has run, so without a rejected one every finished Pod failed to
+        # start its container.
+        if pods is not None and pods.start_error and not pods.has_rejected_pod:
+            if _fail_job(session, ns, jid, "DISPATCHED", pods.start_error):
+                logger.info("Marked %s/%d as FAILED: %s", ns, jid, pods.start_error)
             continue
 
         attempt = (job.unschedulable_count or 0) + 1
@@ -876,7 +904,8 @@ def reconcile_cycle(
 
     ``dispatch_timeout_sec`` and ``dispatch_backoff_max_sec`` drive Step 10's
     DISPATCHED stall guard: jobs that stay DISPATCHED longer than the timeout
-    are requeued with an exponential backoff capped at the maximum
+    are requeued with an exponential backoff capped at the maximum, or failed if
+    their containers keep failing to start
     (``Settings.WATCHER_DISPATCH_TIMEOUT_SEC`` /
     ``Settings.WATCHER_DISPATCH_BACKOFF_MAX_SEC`` in production).
 
@@ -1051,7 +1080,12 @@ def _run_steps(
         # observed, unless the job is confirmed to have failed without starting.
         record_usage = new_status is not None and db_job.started_at is None
         if record_usage and new_status == "FAILED":
-            record_usage = not _confirmed_unstarted(kj, pod_resolver.get(ns, kj.uid))
+            pods = pod_resolver.get(ns, kj.uid)
+            if _confirmed_unstarted(kj, pods):
+                record_usage = False
+                # The job leaves no log that would tell the user why.
+                if pods.start_error:
+                    values.setdefault("last_error", pods.start_error)
         updated = _update_job(
             session, ns, jid, old_status, values,
             event_type=new_status,
@@ -1081,10 +1115,10 @@ def _run_steps(
         timeout_sec=image_pull_timeout_sec,
     )
 
-    # Step 10: Requeue DISPATCHED jobs that never reached RUNNING. Runs after
+    # Step 10: Requeue or fail DISPATCHED jobs that never reached RUNNING. Runs after
     # Step 9 (disjoint candidate sets) and before Step 8 so the jobs it moves
     # to QUEUED are not picked up by the DISPATCHED disappearance query.
-    _requeue_stalled_dispatched(
+    _settle_stalled_dispatched(
         session,
         k8s_map,
         db_jobs,

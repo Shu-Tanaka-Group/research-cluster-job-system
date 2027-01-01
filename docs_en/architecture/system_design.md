@@ -65,7 +65,7 @@ The following features are required to realize this system.
 - Detect the start of execution (transition to RUNNING)
 - Determine completion / failure
 - Enforce the time limit (`time_limit_seconds`)
-- Requeue jobs that stall in DISPATCHED to QUEUED (stall guard)
+- Requeue jobs that stall in DISPATCHED to QUEUED (stall guard). Jobs whose containers keep failing to start become FAILED
 - Detect jobs whose image cannot be pulled
 - Detect orphan Jobs
 - Apply cancellations
