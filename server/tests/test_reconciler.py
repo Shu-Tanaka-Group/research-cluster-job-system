@@ -2367,13 +2367,15 @@ def _with_container(container_state, phase="Failed"):
     }
 
 
-def _exited(started_at, reason="Error", exit_code=1):
+def _exited(started_at, reason="Error", exit_code=1, message=None):
     return _with_container({"terminated": {
         "exitCode": exit_code, "reason": reason, "startedAt": started_at,
+        "message": message,
     }})
 
 
 START_ERROR = _exited("1970-01-01T00:00:00Z", "StartError", 128)
+START_ERROR_MESSAGE = "container failed to start: StartError (image: test:1.0)"
 RAN = _exited("2026-12-26T11:04:25Z")
 RUNNING = _with_container(
     {"running": {"startedAt": "2026-12-26T11:04:25Z"}}, phase="Running"
@@ -2382,6 +2384,7 @@ READY = RUNNING | {"conditions": [{"type": "Ready", "status": "True"}]}
 STATUS_UNKNOWN = _exited(None, "ContainerStatusUnknown", 137)
 # The control plane can fail the Pod of a lost node, leaving a stale status.
 STALE_WAITING = _with_container({"waiting": {"reason": "ContainerCreating"}})
+CREATING = STALE_WAITING | {"phase": "Pending"}
 
 
 def _pod_from_status(status, **metadata):
@@ -2401,7 +2404,8 @@ def _set_pods(core_v1_api, statuses):
         core_v1_api.list_namespaced_pod.side_effect = ApiException(status=503)
     else:
         core_v1_api.list_namespaced_pod.return_value.items = [
-            _pod_from_status(status) for status in statuses
+            status if isinstance(status, V1Pod) else _pod_from_status(status)
+            for status in statuses
         ]
 
 
@@ -2436,6 +2440,53 @@ class TestUnstartedJobUsage:
 
         assert self._charged(db_session, core_v1_api, pods, failed=1) == charged
         assert core_v1_api.list_namespaced_pod.call_count == 1
+
+    @pytest.mark.parametrize("statuses, last_error", [
+        ([START_ERROR], START_ERROR_MESSAGE),
+        ([REJECTED, START_ERROR], START_ERROR_MESSAGE),
+        ([REJECTED], None),
+        ([START_ERROR, RAN], None),
+        ([RAN], None),
+    ], ids=["start_error", "one_rejected", "rejected", "one_ran", "ran"])
+    def test_start_error_is_recorded(
+        self, mock_delete, core_v1_api, db_session, statuses, last_error
+    ):
+        pods = [_pod_from_status(status) for status in statuses]
+
+        self._charged(db_session, core_v1_api, pods, failed=len(pods))
+
+        assert db_session.get(Job, (NS, 1)).last_error == last_error
+
+    def test_start_error_of_regular_job(self, mock_delete, core_v1_api, db_session):
+        _insert_job(db_session, 1)
+        _set_pods(core_v1_api, [START_ERROR])
+        k8s_job = _make_sweep_k8s_job(
+            NS, 1, "cjob-alice-1", failed=1,
+            conditions=[V1JobCondition(type="Failed", status="True")],
+        )
+
+        reconcile_cycle(db_session, [k8s_job])
+
+        db_session.expire_all()
+        job = db_session.get(Job, (NS, 1))
+        assert (job.status, job.last_error) == ("FAILED", START_ERROR_MESSAGE)
+
+    def test_start_error_does_not_replace_the_deadline(
+        self, mock_delete, core_v1_api, db_session
+    ):
+        _insert_job(db_session, 1, completions=3, parallelism=2)
+        _set_pods(core_v1_api, [START_ERROR])
+        k8s_job = _make_sweep_k8s_job(
+            NS, 1, "cjob-alice-1", failed=1,
+            conditions=[V1JobCondition(
+                type="Failed", status="True", reason="DeadlineExceeded"
+            )],
+        )
+
+        reconcile_cycle(db_session, [k8s_job])
+
+        db_session.expire_all()
+        assert db_session.get(Job, (NS, 1)).last_error == "time limit exceeded"
 
     def test_charged_without_pods(self, mock_delete, core_v1_api, db_session):
         assert self._charged(db_session, core_v1_api, [], failed=1)
@@ -2528,7 +2579,7 @@ class TestUsageBeforeRunningObserved:
     EVIDENCE = {
         "waiting_for_admission": ({"active": 0}, [], False),
         "waiting_for_node": ({"active": 1}, [], False),
-        "container_creating": ({"active": 1}, [STALE_WAITING | {"phase": "Pending"}], False),
+        "container_creating": ({"active": 1}, [CREATING], False),
         "rejected": ({"failed": 1}, [REJECTED], False),
         "ready": ({"active": 1, "ready": 1}, [], True),
         "succeeded": ({"succeeded": 1}, [], True),
@@ -2652,24 +2703,24 @@ class TestUsageBeforeRunningObserved:
         assert db_session.get(Job, (NS, 1)).status == "FAILED"
 
 
+def _run_stalled_cycle(session, core_v1_api, pod_statuses, *, completions=1000, **counts):
+    """Run a cycle long after the dispatch timeout, with no Ready Pod."""
+    if session.get(Job, (NS, 1)) is None:
+        _insert_job(
+            session, 1, completions=completions, parallelism=1,
+            time_limit_seconds=100, k8s_job_name="cjob-alice-1",
+            dispatched_at=datetime.now(timezone.utc) - timedelta(hours=2),
+        )
+    _set_pods(core_v1_api, pod_statuses)
+    k8s_job = _make_sweep_k8s_job(NS, 1, "cjob-alice-1", active=1, ready=0, **counts)
+    reconcile_cycle(session, [k8s_job])
+    session.expire_all()
+    return session.get(Job, (NS, 1))
+
+
 @patch("cjob.watcher.reconciler._delete_k8s_job", return_value=True)
 class TestSweepRunningOnFinishedTask:
     """A sweep whose tasks end between scans becomes RUNNING (watcher.md §4.3)."""
-
-    @staticmethod
-    def _run(session, core_v1_api, pod_statuses, *, completions=1000, **counts):
-        """Run a cycle long after the dispatch timeout, with no Ready Pod."""
-        if session.get(Job, (NS, 1)) is None:
-            _insert_job(
-                session, 1, completions=completions, parallelism=1,
-                time_limit_seconds=100, k8s_job_name="cjob-alice-1",
-                dispatched_at=datetime.now(timezone.utc) - timedelta(hours=2),
-            )
-        _set_pods(core_v1_api, pod_statuses)
-        k8s_job = _make_sweep_k8s_job(NS, 1, "cjob-alice-1", active=1, ready=0, **counts)
-        reconcile_cycle(session, [k8s_job])
-        session.expire_all()
-        return session.get(Job, (NS, 1))
 
     @pytest.mark.parametrize("counts, pod_statuses", [
         ({"succeeded": 1}, []),
@@ -2681,7 +2732,7 @@ class TestSweepRunningOnFinishedTask:
     def test_becomes_running(
         self, mock_delete, core_v1_api, db_session, counts, pod_statuses
     ):
-        job = self._run(db_session, core_v1_api, pod_statuses, **counts)
+        job = _run_stalled_cycle(db_session, core_v1_api, pod_statuses, **counts)
 
         assert job.status == "RUNNING"
         assert job.started_at is not None
@@ -2693,12 +2744,12 @@ class TestSweepRunningOnFinishedTask:
     def test_time_limit_applies_while_the_rest_is_pending(
         self, mock_delete, core_v1_api, db_session
     ):
-        job = self._run(db_session, core_v1_api, [RAN], failed=1)
-        assert self._run(db_session, core_v1_api, [RAN], failed=1).status == "RUNNING"
+        job = _run_stalled_cycle(db_session, core_v1_api, [RAN], failed=1)
+        assert _run_stalled_cycle(db_session, core_v1_api, [RAN], failed=1).status == "RUNNING"
 
         job.started_at = datetime.now(timezone.utc) - timedelta(seconds=110)
         db_session.commit()
-        job = self._run(db_session, core_v1_api, [RAN], failed=1)
+        job = _run_stalled_cycle(db_session, core_v1_api, [RAN], failed=1)
 
         assert job.status == "FAILED"
         assert job.last_error == "time limit exceeded"
@@ -2708,7 +2759,7 @@ class TestSweepRunningOnFinishedTask:
     def test_unstarted_failures_leave_it_to_the_stall_guard(
         self, mock_delete, core_v1_api, db_session
     ):
-        job = self._run(db_session, core_v1_api, [REJECTED, START_ERROR], failed=2)
+        job = _run_stalled_cycle(db_session, core_v1_api, [REJECTED, START_ERROR], failed=2)
 
         assert job.status == "QUEUED"
         assert job.started_at is None
@@ -2717,10 +2768,79 @@ class TestSweepRunningOnFinishedTask:
     def test_regular_job_waits_for_its_final_status(
         self, mock_delete, core_v1_api, db_session
     ):
-        job = self._run(db_session, core_v1_api, [RAN], completions=None, failed=1)
+        job = _run_stalled_cycle(db_session, core_v1_api, [RAN], completions=None, failed=1)
 
         assert job.status == "DISPATCHED"
         mock_delete.assert_not_called()
+
+
+@patch("cjob.watcher.reconciler._delete_k8s_job", return_value=True)
+class TestStalledStartFailure:
+    """The stall guard fails jobs that cannot start (watcher.md §3 Step 10)."""
+
+    MESSAGE = 'exec: "/bin/bash": stat /bin/bash: no such file or directory'
+
+    def test_sweep_fails(self, mock_delete, core_v1_api, db_session):
+        before = JOBS_COMPLETED_TOTAL.labels(status="failed")._value.get()
+        start_error = _exited(
+            "1970-01-01T00:00:00Z", "StartError", 128, message=self.MESSAGE
+        )
+
+        job = _run_stalled_cycle(db_session, core_v1_api, [start_error, CREATING], failed=1)
+
+        assert job.status == "FAILED"
+        assert job.last_error == (
+            f"container failed to start: StartError: {self.MESSAGE} (image: test:1.0)"
+        )
+        assert job.finished_at is not None
+        assert job.started_at is None
+        assert job.unschedulable_count == 0
+        assert job.retry_after is None
+        assert [e.event_type for e in db_session.query(JobEvent)] == ["FAILED"]
+        assert db_session.query(NamespaceDailyUsage).count() == 0
+        mock_delete.assert_called_once_with(NS, "cjob-alice-1")
+        assert JOBS_COMPLETED_TOTAL.labels(status="failed")._value.get() == before + 1
+
+    @pytest.mark.parametrize("completions", [None, 1000], ids=["job", "sweep"])
+    def test_failure_not_counted_yet(
+        self, mock_delete, core_v1_api, db_session, completions
+    ):
+        """The Pod failed after the K8s Job list was taken."""
+        job = _run_stalled_cycle(
+            db_session, core_v1_api, [START_ERROR], completions=completions
+        )
+
+        assert job.status == "FAILED"
+        assert job.last_error == START_ERROR_MESSAGE
+
+    @pytest.mark.parametrize("pod_statuses, counts", [
+        ([REJECTED], {"failed": 1}),
+        ([START_ERROR, REJECTED], {"failed": 2}),
+        ([START_ERROR, REJECTED], {"failed": 1}),
+        ([CREATING], {}),
+        ([_pod_from_status(START_ERROR, terminating=True)], {"failed": 1}),
+    ], ids=[
+        "rejected", "one_rejected", "rejection_not_counted_yet", "still_creating",
+        "terminating",
+    ])
+    def test_otherwise_requeued(
+        self, mock_delete, core_v1_api, db_session, pod_statuses, counts
+    ):
+        job = _run_stalled_cycle(db_session, core_v1_api, pod_statuses, **counts)
+
+        assert job.status == "QUEUED"
+        assert job.last_error is None
+        assert job.unschedulable_count == 1
+
+    def test_delete_failure_keeps_dispatched(
+        self, mock_delete, core_v1_api, db_session
+    ):
+        mock_delete.return_value = False
+
+        job = _run_stalled_cycle(db_session, core_v1_api, [START_ERROR], failed=1)
+
+        assert job.status == "DISPATCHED"
+        assert job.last_error is None
 
 
 @pytest.fixture

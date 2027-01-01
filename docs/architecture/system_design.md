@@ -63,7 +63,7 @@
 - 実行開始（RUNNING への遷移）の検知
 - 完了 / 失敗判定
 - 制限時間（`time_limit_seconds`）の強制
-- DISPATCHED のまま滞留したジョブの QUEUED への差し戻し（滞留ガード）
+- DISPATCHED のまま滞留したジョブの QUEUED への差し戻し（滞留ガード）。コンテナの起動に失敗し続けるジョブは FAILED にする
 - イメージを取得できないジョブの検知
 - orphan Job 検出
 - cancel 反映

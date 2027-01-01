@@ -199,7 +199,7 @@ CREATE TABLE namespace_daily_usage (
 | RUNNING を観測せず FAILED になった | 未起動と確認できた場合だけしない | 短時間で失敗した場合と、コンテナが起動しなかった場合がある |
 | RUNNING を観測する前にキャンセルされた（その後の reset を含む） | 実行されたと判定した場合だけする | 実行が始まっても、Watcher が観測するまで status は DISPATCHED のままである |
 | イメージ pull 失敗で FAILED になった | 実行されたと判定した場合だけする | pull に失敗した Pod は実行されていないが、sweep の他のタスクは実行済みの場合がある |
-| 滞留ガードで QUEUED に差し戻された | しない | 実行されたと判定したジョブは差し戻さない（[watcher.md](watcher.md) §3 ステップ 10） |
+| 滞留ガードで QUEUED に差し戻された、または FAILED になった | しない | 実行されたと判定したジョブは対象にならない（[watcher.md](watcher.md) §3 ステップ 10） |
 | RUNNING を観測する前にキャンセルされ、直後に `cjob delete` で削除された | しない（原則の例外） | 加算に必要な情報が DB に残らない。1 回あたりの計算が短いため許容する（[watcher.md](watcher.md) §3 ステップ 5） |
 | DISPATCHED のまま K8s Job が消失して FAILED になった | しない（原則の例外） | 実行の有無を確認できないが、発生がまれである（[watcher.md](watcher.md) §3 ステップ 8） |
 
@@ -530,6 +530,7 @@ QUEUED
        ├─ DISPATCHED（Kubernetes Job 作成成功）
        │    ├─ CANCELLED（ユーザーがキャンセル → Watcher が K8s Job を削除）
        │    ├─ QUEUED（滞留ガード：Watcher が配置不能を検知し K8s Job 削除後に retry_after バックオフ付きで差し戻し）
+       │    ├─ FAILED（滞留ガード：Watcher がコンテナの起動に失敗し続けるジョブを検知し K8s Job 削除後に遷移）
        │    ├─ FAILED（イメージ pull 失敗：Watcher がイメージを取得できない Pod を検知し K8s Job 削除後に遷移）
        │    ├─ SUCCEEDED / FAILED（RUNNING を観測する前に K8s Job が完了・失敗した場合）
        │    ├─ FAILED（K8s Job 消失：TTL による自動削除や手動削除で K8s Job が存在しない場合）
