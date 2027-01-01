@@ -59,7 +59,7 @@ DISPATCHED のまま長時間経過しているジョブ（隙間充填の対象
 cjobctl jobs stalled
 ```
 
-`WATCHER_DISPATCH_TIMEOUT_SEC`（デフォルト 1800 秒 = 30 分）を超えて DISPATCHED に留まったジョブは、Watcher の滞留ガードが K8s Job を削除して `QUEUED` に差し戻す（[watcher.md](architecture/watcher.md) §3 ステップ 10 参照）。差し戻されたジョブは `status = 'DISPATCHED'` ではなくなるため本コマンドには現れない。バックオフ待機中の滞留ジョブは以下で確認する。
+`WATCHER_DISPATCH_TIMEOUT_SEC`（デフォルト 1800 秒 = 30 分）を超えて DISPATCHED に留まったジョブは、Watcher の滞留ガードが K8s Job を削除して `QUEUED` に差し戻す（[watcher.md](architecture/watcher.md) §3 ステップ 10 参照）。差し戻されたジョブは `status = 'DISPATCHED'` ではなくなるため本コマンドには現れない。per-node bin-packing プレチェックで待っているジョブも、`QUEUED` のままなので現れない（[dispatcher.md](architecture/dispatcher.md) §2.6.7 参照）。バックオフ待機中の滞留ジョブは以下で確認する。
 
 - **クラスタ全体の件数**: Grafana ダッシュボードの「配置待ちバックオフ中」パネル（[monitoring.md](architecture/monitoring.md) §3.2 Row 3）
 - **差し戻しの発生ペース**: Prometheus の `cjob_jobs_unschedulable_requeued_total`（Watcher の `/metrics`）
