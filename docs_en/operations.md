@@ -61,7 +61,7 @@ Check jobs that have been in DISPATCHED state for an extended period (targets fo
 cjobctl jobs stalled
 ```
 
-A job that stays DISPATCHED beyond `WATCHER_DISPATCH_TIMEOUT_SEC` (default 1800 seconds = 30 minutes) is requeued to `QUEUED` by the Watcher's stall guard, which deletes its K8s Job first (see [watcher.md](architecture/watcher.md) §3 Step 10). Requeued jobs are no longer `status = 'DISPATCHED'`, so they do not appear in this command. Use the following to inspect stalled jobs that are waiting out their backoff.
+A job that stays DISPATCHED beyond `WATCHER_DISPATCH_TIMEOUT_SEC` (default 1800 seconds = 30 minutes) is requeued to `QUEUED` by the Watcher's stall guard, which deletes its K8s Job first (see [watcher.md](architecture/watcher.md) §3 Step 10). Requeued jobs are no longer `status = 'DISPATCHED'`, so they do not appear in this command. Jobs waiting in the per-node bin-packing pre-check do not appear either, because they stay `QUEUED` (see [dispatcher.md](architecture/dispatcher.md) §2.6.7). Use the following to inspect stalled jobs that are waiting out their backoff.
 
 - **Cluster-wide count**: the "Awaiting Placement (Backoff)" panel on the Grafana dashboard ([monitoring.md](architecture/monitoring.md) §3.2 Row 3)
 - **Rate of requeues**: the Prometheus counter `cjob_jobs_unschedulable_requeued_total` (Watcher's `/metrics`)

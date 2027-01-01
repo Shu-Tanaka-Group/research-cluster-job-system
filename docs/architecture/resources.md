@@ -81,7 +81,7 @@ ResourceQuota と ClusterQueue nominalQuota の違い：ResourceQuota は User P
 | 設定 | 設定箇所 | 値 | 管理主体 | 適用単位 | 説明 |
 |---|---|---|---|---|---|
 | `GAP_FILLING_ENABLED` | ConfigMap | true | Dispatcher | 全体 | 隙間充填ロジックの有効/無効。false にすると従来動作 |
-| `GAP_FILLING_STALL_THRESHOLD_SEC` | ConfigMap | 300 (5分) | Dispatcher | ジョブごと | DISPATCHED からの経過秒数がこの値を超えたジョブを滞留とみなす |
+| `GAP_FILLING_STALL_THRESHOLD_SEC` | ConfigMap | 300 (5分) | Dispatcher | ジョブごと | DISPATCHED からの経過秒数がこの値を超えたジョブを滞留とみなす。per-node bin-packing プレチェックで待っているジョブを保護するまでの秒数にも使う（[dispatcher.md](dispatcher.md) §2.6.7） |
 
 隙間充填の詳細は [dispatcher.md](dispatcher.md) §2.4 を参照。
 

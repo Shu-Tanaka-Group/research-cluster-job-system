@@ -29,6 +29,8 @@ Jobs beyond the 32nd or those exceeding the total limit will wait in queued stat
 
 Generally, jobs are executed in submission order, but depending on resource availability, smaller jobs submitted later may execute first.
 
+While a large job has been waiting for free resources for 5 minutes or more (default setting), jobs submitted later to the same flavor with a long `--time-limit` may wait even if resources are free. This prevents small jobs from continually overtaking the large job and keeping it from starting. If you want later jobs to run first, hold the large job with `cjob hold`, or shorten the `--time-limit` of the later jobs to a value close to their actual execution time. If many jobs are waiting, a shorter `--time-limit` may not make a job run earlier.
+
 > [!NOTE]
 > Completed jobs remain internally for a certain period (5 minutes by default). During this time, they are still counted toward the total job count, so when many jobs complete in a short period, the actual number of jobs that can run may be fewer than the limit. Slots are automatically freed when the retention period expires. You can check the current job count in the Resource Quota section of `cjob usage`.
 
@@ -116,6 +118,8 @@ cjob sweep -n 10 --parallel 2 --gpu 1 -- python train.py --trial _INDEX_
 - `--gpu`: Number of GPUs per task (default: 0, i.e., no GPU)
 
 For example, with `--parallel 5 --cpu 2 --memory 4Gi`, up to 5 tasks run simultaneously, consuming a total of 10 CPU cores and 20GiB of memory. If the cluster lacks sufficient resources, tasks will wait in queued state, so adjust parallelism and resource amounts as needed.
+
+Each task must fit on a single node. If the nodes cannot hold as many tasks as the parallelism, submission fails with an error even if the total is within the cluster's resources. For example, with two 128-core nodes, only one `--cpu 80` task fits on each node, so `--parallel 3` cannot be specified. If you get this error, reduce `--parallel` or the resources per task.
 
 ### 2.5 Time Limit
 

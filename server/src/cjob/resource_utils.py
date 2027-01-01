@@ -6,7 +6,7 @@ cli/src/quantity.rs and ctl/src/quantity.rs implement the same rules.
 
 import logging
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +80,24 @@ def parse_memory_mib(memory: str) -> int:
     # Decimal suffixes and plain bytes
     number, multiplier = _split_decimal_suffix(memory)
     return int(math.ceil(float(number) * multiplier / MIB))
+
+
+def count_placeable_pods(
+    nodes: Iterable[Mapping], cpu: int, mem: int, gpu: int
+) -> int:
+    """Count the pods of one size that fit on the nodes, each on a single node.
+
+    ``nodes`` holds {"cpu", "mem", "gpu"} in millicores, MiB, and GPUs. Resources
+    requested as 0 do not limit the count, but at least one must be positive.
+    """
+    requested = {
+        res: amount
+        for res, amount in (("cpu", cpu), ("mem", mem), ("gpu", gpu))
+        if amount > 0
+    }
+    return sum(
+        min(node[res] // amount for res, amount in requested.items()) for node in nodes
+    )
 
 
 def parse_flavor_quota(row: Mapping) -> dict[str, int] | None:

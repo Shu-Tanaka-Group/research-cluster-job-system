@@ -306,12 +306,10 @@ DELETE FROM node_resources WHERE node_name != ALL(:current_node_names);
 
 ### 6.2 Access Patterns
 
-**Submit API (resource over-limit reject validation)**: Fetches the maximum value of each resource restricted to nodes of the specified flavor. Combined with the nominalQuota from the `flavor_quotas` table, determines the effective upper limit as `min(max node allocatable, nominalQuota)`. Rejects with 400 if requested resources exceed the effective upper limit.
+**Submit API (resource over-limit reject validation)**: Fetches all rows of the nodes of the specified flavor and determines the maximum value of each resource. Combined with the nominalQuota from the `flavor_quotas` table, determines the effective upper limit as `min(max node allocatable, nominalQuota)`. Rejects with 400 if requested resources exceed the effective upper limit, or if no node satisfies all requests at the same time. For a sweep, the total allocatable and the sum of the number of Pods that fit on each node are also validated (see [api.md](api.md) §2 and §2.1).
 
 ```sql
-SELECT MAX(cpu_millicores) AS max_cpu,
-       MAX(memory_mib) AS max_memory,
-       MAX(gpu) AS max_gpu
+SELECT cpu_millicores, memory_mib, gpu
 FROM node_resources
 WHERE flavor = :flavor;
 ```
@@ -347,7 +345,7 @@ WHERE flavor = :flavor;
 
 ### 6.3 Design Decisions
 
-- **Per-node rows**: Submit API reject validation requires "maximum allocatable of a single node"; cluster totals alone are insufficient. Maintaining per-node data enables both MAX()-based reject validation and SUM()-based DRF normalization from a single table
+- **Per-node rows**: Submit API reject validation requires deciding "which node the request fits on"; cluster totals alone are insufficient. Maintaining per-node data enables both per-node reject validation and SUM()-based DRF normalization from a single table
 - **updated_at**: Used in cjobctl to check the freshness of node information. Enables detection of stale data when the Watcher stops
 - **Row count estimate**: Same as the number of compute nodes. Approximately 10-50 nodes are assumed, making query cost negligible
 - **Fallback when table is empty**: When Watcher is not running, `node_resources` is empty. The Submit API skips validation, and the Dispatcher disables DRF sorting and falls back to namespace name order. This allows the system to operate before the Watcher starts

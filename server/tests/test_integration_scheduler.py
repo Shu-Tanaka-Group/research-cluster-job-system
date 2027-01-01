@@ -9,16 +9,20 @@ Run with:
 """
 
 from datetime import timedelta
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import text
 
+from cjob.dispatcher import scheduler
 from cjob.dispatcher.scheduler import (
+    NodeWaitTracker,
     _cleanup_old_usage,
     defer_to_queue,
     estimate_shortest_remaining,
     fetch_dispatchable_jobs,
     fetch_stalled_jobs,
+    filter_by_node_capacity,
     increment_retry,
 )
 from cjob.models import Job, JobEvent, NamespaceDailyUsage
@@ -663,3 +667,89 @@ class TestFetchDispatchableJobsDRF:
             {"ns": NS_ALICE},
         ).mappings().all()
         assert len(rows) == 0
+
+
+# ── protection of jobs held by the node precheck (dispatcher.md §2.6.7) ──
+
+
+class TestWaitingJobProtection:
+    @pytest.mark.parametrize("with_nodes", [True, False])
+    def test_candidates_of_a_round_are_in_submission_order(
+        self, pg_session, pg_settings, with_nodes
+    ):
+        """The protection relies on this order, also when a round holds several jobs."""
+        if with_nodes:
+            _insert_node(pg_session, "node-1")
+        pg_settings.DISPATCH_ROUND_SIZE = pg_settings.DISPATCH_BUDGET_PER_NAMESPACE
+        now = _pg_now(pg_session)
+        for namespace in (NS_ALICE, NS_BOB):
+            for i in range(1, 9):
+                _insert_job(
+                    pg_session, i, namespace=namespace,
+                    flavor="cpu" if i % 2 else "gpu",
+                    created_at=now - timedelta(seconds=(i * 5) % 8),
+                )
+
+        jobs = fetch_dispatchable_jobs(pg_session, pg_settings)
+
+        for namespace in (NS_ALICE, NS_BOB):
+            created = [j.created_at for j in jobs if j.namespace == namespace]
+            assert len(created) == 8
+            assert created == sorted(created)
+
+    def test_large_job_is_not_overtaken(self, pg_session, pg_settings):
+        pg_settings.GAP_FILLING_ENABLED = True
+        _insert_node(pg_session, "node-1", cpu=128000)
+        now = _pg_now(pg_session)
+        for i in (1, 2, 3):
+            _insert_job(
+                pg_session, i, status="RUNNING", node_name="node-1", cpu_millicores=32000,
+                time_limit_seconds=3600, started_at=now - timedelta(seconds=600 * i),
+            )
+        _insert_job(
+            pg_session, 4, cpu_millicores=128000, created_at=now - timedelta(seconds=30)
+        )
+        for i, limit in ((5, 3600), (6, 1000)):
+            _insert_job(
+                pg_session, i, cpu_millicores=32000, time_limit_seconds=limit,
+                created_at=now - timedelta(seconds=30 - i),
+            )
+        waits = NodeWaitTracker()
+
+        def cycle(clock):
+            with patch.object(scheduler.time, "monotonic", return_value=clock):
+                waits.prune(pg_session)
+                candidates = fetch_dispatchable_jobs(pg_session, pg_settings)
+                return [
+                    job.job_id for job in filter_by_node_capacity(
+                        pg_session, candidates, pg_settings, waits
+                    )
+                ]
+
+        assert cycle(0) == [5]
+        # The shortest remaining time is 1800 s: job 5 is held, job 6 is not
+        assert cycle(300) == [6]
+        pg_session.execute(text("UPDATE jobs SET status = 'SUCCEEDED' WHERE job_id <= 3"))
+        assert cycle(310) == [4]
+
+    @pytest.mark.parametrize("dispatched_ago, expected", [(60, []), (600, [2])])
+    def test_dispatched_job_limits_the_time_until_it_stalls(
+        self, pg_session, pg_settings, dispatched_ago, expected
+    ):
+        pg_settings.GAP_FILLING_ENABLED = True
+        _insert_node(pg_session, "node-1", cpu=128000)
+        now = _pg_now(pg_session)
+        _insert_job(
+            pg_session, 3, status="DISPATCHED", time_limit_seconds=3600,
+            dispatched_at=now - timedelta(seconds=dispatched_ago),
+        )
+        large = _insert_job(pg_session, 1, cpu_millicores=128000)
+        small = _insert_job(pg_session, 2, time_limit_seconds=3601)
+        waits = NodeWaitTracker()
+        with patch.object(scheduler.time, "monotonic", return_value=0):
+            waits.record(large)
+        with patch.object(scheduler.time, "monotonic", return_value=300):
+            result = filter_by_node_capacity(
+                pg_session, [large, small], pg_settings, waits
+            )
+        assert [job.job_id for job in result] == expected

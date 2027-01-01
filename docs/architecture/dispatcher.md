@@ -119,7 +119,8 @@ ORDER BY CEIL(q.rn * 1.0 / :round_size) ASC,  -- ラウンドロビン（各 nam
          COALESCE(d.drf_score, 0)              -- DRF: flavor 単位 dominant share の重み付き合算
            / COALESCE(w.weight, 1)             -- namespace weight で割る
            ASC NULLS FIRST,                    -- 消費量レコードなし(NULL)の namespace が最優先
-         q.namespace ASC                       -- 同率の場合は namespace 名で決定的に順序付け
+         q.namespace ASC,                      -- 同率の場合は namespace 名で決定的に順序付け
+         q.rn ASC                              -- 同じ namespace の中では投入順
 LIMIT :fetch_limit;                            -- 候補を余剰取得（DISPATCH_BATCH_SIZE × DISPATCH_FETCH_MULTIPLIER）
 ```
 
@@ -146,6 +147,7 @@ CPU またはメモリの nominalQuota を `0` にした flavor の QUEUED ジ�
 1. `CEIL(rn / round_size)` — ラウンドロビングループ
 2. DRF dominant share / weight — グループ内の namespace 優先度
 3. namespace 名 — 同率タイブレイク
+4. `rn` — 同じ namespace の中の投入順。`round_size` が 2 以上の場合も、候補を投入順に並べる。§2.6.7 の保護は、この順序を前提とする
 
 DRF が dispatch 結果を実質的に変えるのは、1 つのラウンドロビングループ内のジョブ数が `DISPATCH_BATCH_SIZE` を超え、`DISPATCH_BATCH_SIZE` への切り詰めが発生するときである。`round_size` が小さいと各グループの件数が少なくなり、DRF は順序の調整にとどまる。`round_size` が大きいと各グループの件数が多くなり、DRF が dispatch 枠の配分自体を左右する。
 
@@ -268,9 +270,12 @@ class Dispatcher:
         self.check_interval = int(os.environ["DISPATCH_BUDGET_CHECK_INTERVAL_SEC"])
         self.batch_size = int(os.environ["DISPATCH_BATCH_SIZE"])
         self.fetch_multiplier = int(os.environ["DISPATCH_FETCH_MULTIPLIER"])
+        self.node_waits = NodeWaitTracker()   # §2.6.7 の待ち時間の記録
 
     def run(self):
         while True:
+            # QUEUED でなくなったジョブの待ち時間の記録を消す（§2.6.7）
+            self.node_waits.prune(session)
             # §1.2 のクエリ（期間リセット → ラウンドロビン・DRF 優先・LIMIT fetch_limit で余剰取得）
             candidates = db.fetch_dispatchable_jobs()
             # §2.4 の隙間充填フィルタ（滞留ジョブがある namespace の候補を制限）
@@ -278,7 +283,7 @@ class Dispatcher:
             # §2.5 の ResourceQuota プレチェック（namespace の残リソースで候補を制限）
             candidates = filter_by_resource_quota(session, candidates)
             # §2.6 の per-node bin-packing プレチェック（どのノードにも配置できない候補を制限）
-            candidates = filter_by_node_capacity(session, candidates, settings)
+            candidates = filter_by_node_capacity(session, candidates, settings, self.node_waits)
             # フィルタ通過後の先頭 DISPATCH_BATCH_SIZE 件に絞り込む（1サイクルの dispatch 数上限）
             candidates = candidates[:self.batch_size]
             # 行が処理中に削除されても参照できるように、キーだけを先に取り出す
@@ -379,6 +384,8 @@ WHERE (status = 'DISPATCHED'
 
 `unschedulable_count > 0` を条件に含めるのは、`retry_after` が K8s API 一時障害の `RETRY` や ResourceQuota race の `DEFERRED` でも設定されるためである（[database.md](database.md) §1 参照）。これらは数十秒で解消する一時的な差し戻しであり、リソース不足による滞留とは意味が異なるため、隙間充填のトリガーには含めない。
 
+**プレチェックで待っているジョブは含めない:** per-node bin-packing プレチェック（§2.6）で除外されたジョブは dispatch されず、`QUEUED` のまま `unschedulable_count` も 0 であるため、このクエリには該当しない。これらのジョブは、プレチェックの中で保護する（§2.6.7）。
+
 閾値が短すぎると Kueue の通常処理中のジョブも滞留扱いになる。閾値が長すぎると対策の発動が遅れる。5 分はクラスタの通常動作を考慮した保守的な値である。
 
 **滞留のスコープ:** 滞留ジョブの影響は `(namespace, flavor)` 単位に限定する。GPU flavor のジョブが滞留しても、同一 namespace の CPU flavor のジョブの dispatch は制限しない。flavor ごとにリソースプールが独立しているため、ある flavor のリソース不足が他の flavor の dispatch を阻害する理由はない。
@@ -471,8 +478,8 @@ dispatch サイクル:
 
 | 設定 | ConfigMap キー | デフォルト値 | 説明 |
 |---|---|---|---|
-| 滞留検知閾値 | `GAP_FILLING_STALL_THRESHOLD_SEC` | 300 (5分) | DISPATCHED から経過した秒数がこの値を超えたジョブを滞留とみなす |
-| 隙間充填の有効/無効 | `GAP_FILLING_ENABLED` | true | false にすると隙間充填ロジックをスキップする（従来動作） |
+| 滞留検知閾値 | `GAP_FILLING_STALL_THRESHOLD_SEC` | 300 (5分) | DISPATCHED から経過した秒数がこの値を超えたジョブを滞留とみなす。per-node bin-packing プレチェックで待っているジョブを保護するまでの秒数にも使う（§2.6.7） |
+| 隙間充填の有効/無効 | `GAP_FILLING_ENABLED` | true | false にすると隙間充填ロジックをスキップする（従来動作）。§2.6.7 の保護も行わない |
 
 #### 2.4.6 擬似コード
 
@@ -551,6 +558,7 @@ def apply_gap_filling(
 - **リソース推定の精度**: RUNNING ジョブのみを集計するため、最近 DISPATCHED されて Kueue に admit 済みだがまだ RUNNING に遷移していないジョブのリソース消費は反映されない。結果として利用可能リソースを若干過大評価する場合がある。DRF スコアでは in-flight CTE により DISPATCHING/DISPATCHED ジョブの予測消費量を加算しているが（§1.2 参照）、隙間充填のリソース推定は ClusterQueue の実消費（RUNNING のみ）に基づくため、同様の補正は行わない。Kueue が最終的な admission を判断するため実害はない
 - **ノード配置は考慮しない**: 隙間充填のリソース推定は flavor ごとの合計値で行い、個々のノードの空き状況は考慮しない。合計では収まるが特定ノードに空きがない場合は §2.6 の per-node bin-packing プレチェックでフィルタされる
 - **time_limit_seconds が実行時間と大きく乖離する場合**: ユーザーが time_limit を実際の実行時間より大幅に長く設定すると、T の推定が保守的になりすぎて隙間充填の効果が薄れる。ただしこれは制御が保守的な方向（dispatch を控える）にずれるだけで、starvation を悪化させることはない
+- **ResourceQuota の不足で待つジョブは保護されない**: ResourceQuota プレチェック（§2.5）で除外されたジョブは、滞留ジョブにも、§2.6.7 の保護の対象にもならない。残りの枠に収まる同じ `(namespace, flavor)` の小さいジョブが先に dispatch され続けると、大型ジョブが開始できない場合がある。Notebook などの Pod が枠を使っている場合は、いつ空くか予測できないため、後続のジョブを止めない
 - **残りの Pod が配置されない sweep は検知の対象外である**: 滞留ジョブの検知は DISPATCHED のジョブと差し戻されたジョブだけを対象とする。一部のタスクが実行された sweep は RUNNING になるため（[watcher.md](watcher.md) §4.3 参照）、残りの Pod が配置を待っていても隙間充填は発動しない。sweep の並列数分の枠は Topology Aware Scheduling が終了まで確保するため（[kueue.md](kueue.md) §1.4）、通常は他のジョブに枠を取られて待つことはない。残りの Pod が配置を待つのは、次の場合である
   - **割り当てられたノードが停止した場合**: Kueue が代わりのノードを探すが、他のノードに空きがなければ、空くまで待つ。その間も Dispatcher は他のジョブを dispatch するため、空いた枠を小さいジョブが先に使い続けると、代わりのノードが見つからないまま sweep が制限時間に達する場合がある
   - **割り当てられたノードが cordon された場合と、cjob 以外の Pod が枠を使った場合**: Pod は割り当てられたノードでしか実行できないため、他のジョブの dispatch を控えても解消しない
@@ -606,7 +614,7 @@ Dispatcher は dispatch 候補に対してノード単位の残量を確認し�
 candidates = fetch_dispatchable_jobs(session, settings)
 candidates = apply_gap_filling(session, candidates, settings)
 candidates = filter_by_resource_quota(session, candidates)
-candidates = filter_by_node_capacity(session, candidates, settings)  # 追加
+candidates = filter_by_node_capacity(session, candidates, settings, node_waits)
 ```
 
 #### 2.6.1 残量の算出
@@ -633,14 +641,15 @@ candidates = filter_by_node_capacity(session, candidates, settings)  # 追加
 3. **sweep ジョブ**: `parallelism` 個の pod 全てが配置できる場合のみ通過、1 つでも配置できなければ除外。TAS も全 Pod が収まる sweep だけを admit するため、同じ条件で判定する
 4. 通過した候補が消費するリソースは選択されたノードの残量から控除し、後続候補の判定に反映する（同サイクル内累積追跡で過剰 dispatch を防止）
 5. 候補の `flavor` に対応するノードが `node_resources` に存在しない場合は制限なしとして通過させる（flavor 設定変更直後など）
+6. 一定時間以上待っている候補が収まらない場合は、同じ `(namespace, flavor)` の後続の候補を制限する（§2.6.7）
 
 #### 2.6.3 設計判断
 
 - **least-loaded 戦略の選択**: 仮配置では、消費を空きの大きいノードから順に控除する。実際の割り当て先は Kueue が選び、空きの少ないノードを優先するため（[kueue.md](kueue.md) §1.4）、仮配置とは一致しない。仮配置の選び方が影響するのは、ノードが未確定のジョブの控除と、同一サイクル内の累積控除だけである。1 つの候補の Pod はすべて同じ大きさなので、候補が収まるかどうかの判定は選び方によらない。ずれの影響は §2.6.5 を参照
 - **DISPATCHING/DISPATCHED の least-loaded 仮配置**: RUNNING のみを控除する楽観評価では、Watcher が `node_name` を記録するまでの数秒〜十数秒の間に複数ジョブが投入された場合、同じ残量に対して過剰に dispatch する。least-loaded 仮配置で in-flight ジョブを擬似的にノードへ割り当てることで、サイクル間の race も含めて per-node 残量を一貫した状態で評価できる
 - **sweep RUNNING ジョブの均等分配**: Watcher が記録する `node_name` は累積記録のため、現在実行中の pod 数を per-node に正確にマッピングできない。均等分配は近似だが、cluster-wide で合計消費量が正確であり、典型ケースで合理的な per-node 推定となる。次サイクルで状態が更新されれば自然に補正される
-- **sweep 新規 dispatch で全 pod fit を要求**: TAS は全 Pod が収まる sweep だけを admit する。一部の Pod しか収まらない sweep を dispatch しても、Kueue で待つだけである。起動済みの sweep の枠は TAS が保護するため、本プレチェックで保護する必要はない。代わりに大型 sweep の起動が遅れる場合があるが、隙間充填（§2.4）が `GAP_FILLING_STALL_THRESHOLD_SEC` 経過後に最終救済として効く
-- **既存の隙間充填（§2.4）との関係**: 隙間充填は同一 `(namespace, flavor)` の滞留ジョブが存在する場合のみ起動し、flavor 単位の合計利用可能リソースで判定する。本プレチェックは全 dispatch サイクルで動作し、per-node 残量で判定する。両者は独立に動作し、本プレチェックの導入により隙間充填まで進む滞留事象自体が減ることが期待される
+- **sweep 新規 dispatch で全 pod fit を要求**: TAS は全 Pod が収まる sweep だけを admit する。一部の Pod しか収まらない sweep を dispatch しても、Kueue で待つだけである。起動済みの sweep の枠は TAS が保護するため、本プレチェックで保護する必要はない。代わりに大型 sweep の起動が遅れる場合があるため、待ち時間が閾値を超えると、同じ `(namespace, flavor)` の小さいジョブによる追い越しを止める（§2.6.7）
+- **既存の隙間充填（§2.4）との関係**: 隙間充填は同一 `(namespace, flavor)` の滞留ジョブが存在する場合のみ起動し、flavor 単位の合計利用可能リソースで判定する。本プレチェックは全 dispatch サイクルで動作し、per-node 残量で判定する。本プレチェックで待っているジョブは滞留ジョブにならないため、小さいジョブによる追い越しは本プレチェックの中で止める（§2.6.7）
 - **K8s API は参照しない**: per-node 残量は DB の `node_resources` テーブルのみから算出する。これにより K8s API 障害が Dispatcher に波及しない。`node_resources` の同期遅延（`NODE_RESOURCE_SYNC_INTERVAL_SEC`、デフォルト 300 秒）はノード追加・撤去の検知遅延として現れるが、in-flight ジョブの least-loaded 仮配置と RUNNING ジョブの控除はリアルタイムの DB 状態で行われるため、ジョブ流入による per-node 残量変動は即座に反映される
 
 #### 2.6.4 設定値
@@ -669,6 +678,7 @@ def filter_by_node_capacity(
     session: Session,
     candidates: list[Job],
     settings: Settings,
+    node_waits: NodeWaitTracker,
 ) -> list[Job]:
     """per-node 残量に基づき dispatch 候補をフィルタリングする。"""
     if not settings.NODE_BIN_PACKING_ENABLED:
@@ -681,6 +691,8 @@ def filter_by_node_capacity(
     if not residuals:
         # node_resources が空（Watcher 未起動）→ 制限なし
         return candidates
+    # 控除前の値。空のノードに配置できるかの判定に使う（§2.6.7）
+    capacity = copy(residuals)
 
     # RUNNING ジョブの控除（通常: node_name から、sweep: 均等分配）
     _subtract_running_consumption(session, residuals)
@@ -689,7 +701,16 @@ def filter_by_node_capacity(
     _subtract_in_flight_least_loaded(session, residuals)
 
     result = []
+    # 追い越しを制限している (namespace, flavor)（§2.6.7）
+    held: set[tuple[str, str]] = set()
+    # (namespace, flavor) → 次に枠が空くまでの推定時間 T。なければ無限大
+    next_release: dict[tuple[str, str], float] = defaultdict(lambda: math.inf)
     for job in candidates:
+        key = (job.namespace, job.flavor)
+        if key in held and job.time_limit_seconds > next_release[key]:
+            node_waits.record(job)
+            continue
+
         nodes = residuals.get(job.flavor)
         if nodes is None:
             # flavor に対応するノードがない → 制限なし
@@ -715,10 +736,19 @@ def filter_by_node_capacity(
 
         if placements is None:
             logger.debug("Node bin-packing: skipping %s/%d", job.namespace, job.job_id)
+            waited = node_waits.record(job)   # 最初に除外されてからの秒数
+            if (settings.GAP_FILLING_ENABLED
+                    and key not in held
+                    and waited >= settings.GAP_FILLING_STALL_THRESHOLD_SEC
+                    and count_placeable_pods(capacity[job.flavor], cpu, mem, gpu) >= num_pods):
+                held.add(key)
+                # stalled: fetch_stalled_jobs()（§2.4.2）の結果。サイクルごとに最大 1 回だけ取得する
+                next_release[key] = min(next_release[key], _estimate_next_release(session, *key, stalled))
             continue
 
         # 全 pod 配置可 → admit し、選択ノードの残量を確定控除
         result.append(job)
+        next_release[key] = min(next_release[key], job.time_limit_seconds)
         for idx in placements:
             nodes[idx]["cpu"] -= cpu
             nodes[idx]["mem"] -= mem
@@ -736,6 +766,58 @@ def _find_least_loaded(nodes, cpu, mem, gpu):
                 best_idx, best_remaining = i, n["cpu"]
     return best_idx
 ```
+
+#### 2.6.7 待っているジョブの保護
+
+本プレチェックで除外されたジョブは `QUEUED` のまま待つ。後続の小さいジョブを dispatch し続けると、空いた枠を小さいジョブが使い、大型ジョブが開始できない。これを防ぐため、一定時間以上待っているジョブがあれば、同じ `(namespace, flavor)` の後続の候補を制限する。目的は隙間充填（§2.4）と同じであり、有効/無効と閾値も隙間充填の設定（§2.4.5）に従う。
+
+**待ち時間の記録:**
+
+- 候補が除外されたとき、最初に除外された時刻を Dispatcher のメモリに記録する。記録がすでにあれば変えない。ノードに収まらない場合だけでなく、下記の制限によって除外した場合も記録する。記録しないと、制限中に待っていた大型ジョブが、制限が終わってから閾値の分だけ保護されない
+- ジョブが `QUEUED` でなくなったときに記録を消す。サイクルの開始時に確認する
+- 次の場合は消さない。消すと、待ち時間を数え直すことになる
+  - budget の不足や ResourceQuota プレチェックなどで、本プレチェックの候補に入らなかった
+  - 本プレチェックを通過したが、`DISPATCH_BATCH_SIZE` 件への絞り込みで外れた、または K8s API の一時障害や ResourceQuota race で差し戻された
+
+**制限の条件:** 候補は `(namespace, flavor)` の中では投入順に判定される（§1.2）。次の条件をすべて満たす候補があれば、そのサイクルでは、同じ `(namespace, flavor)` の後続の候補を制限する。
+
+1. 今回も収まらない
+2. 最初に除外されてから `GAP_FILLING_STALL_THRESHOLD_SEC` 以上経過している
+3. ノードがすべて空であれば、全 Pod を配置できる
+
+**制限の内容:** 次に枠が空くまでの時間 T を推定し、`time_limit_seconds` が T を超える候補を除外する。T 以内の候補は、次に枠が空くまでに終わり、待っているジョブの開始を遅らせにくいため、通常どおり判定する。T は、同じ `(namespace, flavor)` のジョブについて、次の値の最小値とする。
+
+- `RUNNING` ジョブの最短残り時間（§2.4.3）
+- まもなく `RUNNING` になるジョブの `time_limit_seconds`。含めないと、これらのジョブが `RUNNING` になるまでの間だけ T が長くなり（または制限が外れ）、制限時間の長いジョブが一度に入る。次のジョブが該当する
+  - `DISPATCHING` のジョブ
+  - `DISPATCHED` になってから `GAP_FILLING_STALL_THRESHOLD_SEC` を過ぎていないジョブ。過ぎたものは滞留ジョブ（§2.4.2）であり、いつ開始するか分からない。これを含めると、自分のジョブが 1 つも動いていないのに後続のジョブを止め続ける
+  - 同じサイクルで、それまでに本プレチェックを通過した候補。DB 上ではまだ `QUEUED` である。待っているジョブより後ろの候補が通過したときも、T を更新する
+
+どれもなければ、T を求められないため制限しない。滞留ジョブしかない場合も同じであり、§2.4.4 で時間条件を免除するのと同じ理由による。この場合も、後続の候補が 1 つ通過すれば、それ以降の候補は制限される。
+
+ClusterQueue の空きによるリソース条件（§2.4.3）は適用しない。
+
+**設計判断:**
+
+- **滞留ジョブ（§2.4.2）に含めず、プレチェックの中で判定する理由**: ノードが満杯の間は、大型ジョブだけでなく後続の小さいジョブも除外され、閾値を過ぎればどれも「待っているジョブ」になる。収まるかどうかを確認する前に待ち時間だけで候補を絞ると、次のどちらかになる
+  - 待っているジョブをすべて制限から外すと、空いた枠に小さいジョブが先に入り、大型ジョブを保護できない
+  - 最も古いジョブだけを制限から外すと、枠が一度に空いても、同じ大きさのジョブが 1 サイクルに 1 件ずつしか dispatch されない
+
+  投入順に収まるかを確認し、収まらないジョブが見つかった時点から制限すれば、どちらも起きない
+- **メモリに記録する理由**: Dispatcher は 1 つの Pod で動作するため、DB に列を追加しなくてよい。再起動すると待ち時間を数え直すため、保護の開始が最大で閾値の分だけ遅れる
+- **配置できないジョブで制限しない理由**: ジョブを受理した後にノードが減ると、空きを待っても配置できないジョブが残る。このジョブのために後続を止めても、開始できるようにはならない。投入時と変更時は Submit API が拒否する（[api.md](api.md) §2・§2.1・§11 参照）
+
+**制約と限界:**
+
+- **小さいジョブの待ち時間が延びる**: 制限時間が T を超えるジョブは、枠が空いていても待つ。制限時間の短いジョブが通過すると T も短くなり、それより長いジョブは、次に枠が空くまで待つ。待っているジョブが大型でない場合も、後続のさらに小さいジョブを同じように制限する
+- **開始は保証されない**: 他の namespace のジョブは制限しない（理由は §2.4.4 と同じ）。混雑時には、空いた枠を他のユーザーのジョブが使い、待ち続ける場合がある
+- **自分のジョブが動いておらず、まもなく動くジョブもなければ制限しない**: 同じ `(namespace, flavor)` に `RUNNING` のジョブもまもなく `RUNNING` になるジョブもなく、他の namespace のジョブがノードを使っている場合は、後続のジョブが先に dispatch される。制限すると、他のユーザーのジョブが続く限り、このユーザーのジョブが 1 つも動かなくなるおそれがある
+- **制限時間の短い候補が判定されない場合がある**: 候補として取得するのは、`(namespace, flavor)` ごとに、投入順で `DISPATCH_BUDGET_PER_NAMESPACE` から active ジョブ数を引いた件数までである（§1.2）。制限されたジョブも `QUEUED` のままこの件数に含まれるため、それより後ろのジョブは、T 以内に終わるものでも dispatch されない
+- **保護の開始が閾値の分だけ遅れる場合がある**: 次の場合は、待っていた大型ジョブの待ち時間を最初から数える
+  - 滞留ガードが `DISPATCHED` のジョブを差し戻した（[watcher.md](watcher.md) §3 Step 10）。`QUEUED` でなくなった時点で記録を消すため、`retry_after` を過ぎてから数え直す
+  - 隙間充填（§2.4）によって候補から外れていた。本プレチェックで判定されないため記録されず、滞留ジョブがなくなってから数え始める
+- **nominalQuota を下げると、開始できないジョブが後続を止める場合がある**: 配置できるかどうかはノードの容量だけで判定する。受理した後に nominalQuota を要求量より小さくすると、Kueue が admit できないジョブのために後続を制限する。ジョブをキャンセルするか保留すると解消する
+- **ResourceQuota の不足で除外されたサイクルでは制限しない**: 待っているジョブが §2.5 で除外されると、本プレチェックでは判定されない（§2.4.7 参照）
 
 ### 2.7 起動時の初期化処理
 

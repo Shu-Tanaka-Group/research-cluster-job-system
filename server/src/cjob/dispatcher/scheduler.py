@@ -1,13 +1,16 @@
 import logging
+import math
+import time
+from collections import defaultdict
 from datetime import datetime, timezone
 
-from sqlalchemy import text
+from sqlalchemy import select, text, tuple_
 from sqlalchemy.orm import Session
 
 from cjob.config import Settings
 from cjob.metrics import JOBS_COMPLETED_TOTAL
 from cjob.models import Job, JobEvent
-from cjob.resource_utils import parse_flavor_quota
+from cjob.resource_utils import count_placeable_pods, parse_flavor_quota
 
 logger = logging.getLogger(__name__)
 
@@ -115,7 +118,8 @@ def fetch_dispatchable_jobs(session: Session, settings: Settings) -> list[Job]:
                 "  AND q.flavor_rn <= :dispatch_limit - COALESCE(a.active_count, 0) "
                 "  AND COALESCE(w.weight, 1) > 0 "
                 "ORDER BY CEIL(q.rn * 1.0 / :round_size) ASC, "
-                "  q.namespace ASC "
+                "  q.namespace ASC, "
+                "  q.rn ASC "
                 "LIMIT :fetch_limit"
             ),
             {
@@ -235,7 +239,8 @@ def fetch_dispatchable_jobs(session: Session, settings: Settings) -> list[Job]:
                 "ORDER BY CEIL(q.rn * 1.0 / :round_size) ASC, "
                 "  COALESCE(d.drf_score, 0)"
                 "    / COALESCE(w.weight, 1) ASC NULLS FIRST, "
-                "  q.namespace ASC "
+                "  q.namespace ASC, "
+                "  q.rn ASC "
                 "LIMIT :fetch_limit"
             ),
             params,
@@ -429,6 +434,33 @@ def estimate_shortest_remaining(
         return None
     remaining = int(row["min_remaining"])
     return max(remaining, 0)
+
+
+def _estimate_next_release(
+    session: Session, namespace: str, flavor: str, stalled: set[tuple[str, int]]
+) -> float:
+    """Estimate the seconds until a job of (namespace, flavor) frees its resources.
+
+    Considers the RUNNING jobs and the dispatched ones, which will soon be
+    RUNNING unless they are in ``stalled``, the (namespace, job_id) of the
+    stalled jobs. Returns infinity if there are none.
+    See docs/architecture/dispatcher.md §2.6.7.
+    """
+    in_flight = session.execute(
+        select(Job.job_id, Job.time_limit_seconds).where(
+            Job.namespace == namespace,
+            Job.flavor == flavor,
+            Job.status.in_(("DISPATCHING", "DISPATCHED")),
+        )
+    )
+    limits = [
+        row.time_limit_seconds for row in in_flight
+        if (namespace, row.job_id) not in stalled
+    ]
+    remaining = estimate_shortest_remaining(session, namespace, flavor)
+    if remaining is not None:
+        limits.append(remaining)
+    return min(limits, default=math.inf)
 
 
 def estimate_available_cluster_resources(
@@ -828,8 +860,44 @@ def _subtract_in_flight_least_loaded(
             nodes[idx]["gpu"] = int(nodes[idx]["gpu"]) - gpu
 
 
+class NodeWaitTracker:
+    """Remembers since when the node precheck has held back each QUEUED job.
+
+    Kept in memory only: the Dispatcher runs as a single pod, and a restart
+    merely delays the protection. See docs/architecture/dispatcher.md §2.6.7.
+    """
+
+    def __init__(self):
+        self._since: dict[tuple[str, int], float] = {}
+
+    def record(self, job: Job) -> float:
+        """Record that the job was held back. Returns the seconds since the first time."""
+        now = time.monotonic()
+        return now - self._since.setdefault((job.namespace, job.job_id), now)
+
+    def prune(self, session: Session) -> None:
+        """Forget the jobs that are no longer QUEUED.
+
+        Passing the precheck is no reason to forget a job: it may still be cut by
+        DISPATCH_BATCH_SIZE or requeued after a K8s API error.
+        """
+        if not self._since:
+            return
+        rows = session.execute(
+            select(Job.namespace, Job.job_id).where(
+                Job.status == "QUEUED",
+                tuple_(Job.namespace, Job.job_id).in_(list(self._since)),
+            )
+        )
+        queued = {(row.namespace, row.job_id) for row in rows}
+        self._since = {key: t for key, t in self._since.items() if key in queued}
+
+
 def filter_by_node_capacity(
-    session: Session, candidates: list[Job], settings: Settings
+    session: Session,
+    candidates: list[Job],
+    settings: Settings,
+    node_waits: NodeWaitTracker,
 ) -> list[Job]:
     """Filter dispatch candidates by per-node residual capacity.
 
@@ -844,6 +912,11 @@ def filter_by_node_capacity(
     candidates from the residuals so that later candidates see the updated
     state.
 
+    When a candidate that has waited for GAP_FILLING_STALL_THRESHOLD_SEC still
+    does not fit, later candidates of the same (namespace, flavor) are held
+    unless they end before another job frees its resources. Otherwise small
+    jobs would keep taking the capacity that the waiting job needs (§2.6.7).
+
     See docs/architecture/dispatcher.md §2.6.
     """
     if not settings.NODE_BIN_PACKING_ENABLED:
@@ -855,12 +928,29 @@ def filter_by_node_capacity(
     if not residuals:
         # node_resources is empty (Watcher not yet running) → unrestricted
         return candidates
+    capacity = {flavor: [dict(n) for n in nodes] for flavor, nodes in residuals.items()}
 
     _subtract_running_consumption(session, residuals)
     _subtract_in_flight_least_loaded(session, residuals)
 
     result: list[Job] = []
+    # (namespace, flavor) with a waiting job
+    held: set[tuple[str, str]] = set()
+    # (namespace, flavor) → seconds until one of its jobs frees resources. Covers
+    # the jobs admitted in this cycle and, once the key is held, those in the DB
+    next_release: dict[tuple[str, str], float] = defaultdict(lambda: math.inf)
+    stalled: set[tuple[str, int]] | None = None  # fetched only if needed
     for job in candidates:
+        key = (job.namespace, job.flavor)
+        if key in held and job.time_limit_seconds > next_release[key]:
+            logger.debug(
+                "Node bin-packing: holding %s/%d for a waiting job "
+                "(time_limit=%ds > remaining=%ds)",
+                job.namespace, job.job_id, job.time_limit_seconds, next_release[key],
+            )
+            node_waits.record(job)
+            continue
+
         nodes = residuals.get(job.flavor)
         if nodes is None:
             # flavor not present in node_resources → treat as unrestricted
@@ -893,9 +983,29 @@ def filter_by_node_capacity(
                 "Node bin-packing: skipping %s/%d (pods=%d cpu=%d mem=%d gpu=%d)",
                 job.namespace, job.job_id, num_pods, cpu, mem, gpu,
             )
+            waited = node_waits.record(job)
+            if (
+                settings.GAP_FILLING_ENABLED
+                and key not in held
+                and waited >= settings.GAP_FILLING_STALL_THRESHOLD_SEC
+                # A job that not even empty nodes can hold would block forever
+                and count_placeable_pods(capacity[job.flavor], cpu, mem, gpu) >= num_pods
+            ):
+                held.add(key)
+                if stalled is None:
+                    stalled = {
+                        (stalled_job.namespace, stalled_job.job_id)
+                        for stalled_job in fetch_stalled_jobs(
+                            session, settings.GAP_FILLING_STALL_THRESHOLD_SEC
+                        )
+                    }
+                next_release[key] = min(
+                    next_release[key], _estimate_next_release(session, *key, stalled)
+                )
             continue
 
         result.append(job)
+        next_release[key] = min(next_release[key], job.time_limit_seconds)
         for idx in placements:
             nodes[idx]["cpu"] = int(nodes[idx]["cpu"]) - cpu
             nodes[idx]["mem"] = int(nodes[idx]["mem"]) - mem

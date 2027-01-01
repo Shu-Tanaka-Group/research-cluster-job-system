@@ -22,6 +22,7 @@ from .k8s_job import (
     create_k8s_job,
 )
 from .scheduler import (
+    NodeWaitTracker,
     apply_gap_filling,
     cas_update_to_dispatching,
     defer_to_queue,
@@ -134,13 +135,17 @@ def run():
         settings.DISPATCH_BATCH_SIZE,
     )
 
+    node_waits = NodeWaitTracker()
     while not _shutdown:
         session = create_session()
         try:
+            node_waits.prune(session)
             candidates = fetch_dispatchable_jobs(session, settings)
             candidates = apply_gap_filling(session, candidates, settings)
             candidates = filter_by_resource_quota(session, candidates)
-            candidates = filter_by_node_capacity(session, candidates, settings)
+            candidates = filter_by_node_capacity(
+                session, candidates, settings, node_waits
+            )
             # Cap to DISPATCH_BATCH_SIZE after filtering. SQL over-fetched
             # DISPATCH_BATCH_SIZE * DISPATCH_FETCH_MULTIPLIER candidates so
             # that later-namespace jobs can still dispatch when DRF-prioritised

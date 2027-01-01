@@ -258,7 +258,7 @@ sweep 機能の導入後、`MAX_QUEUED_JOBS_PER_NAMESPACE` や `DISPATCH_BUDGET_
 | 短時間ジョブの回転が遅い | Watcher のポーリング間隔短縮、Watch API への移行検討（§4.3） |
 | 同時アクティブユーザー数の増加 | `DISPATCH_BUDGET_PER_NAMESPACE` の引き下げ（§4.7）、Watch API 移行（§4.3） |
 | 大量の小タスク（parameter sweep）| `cjob sweep` を使用（§4.6、実装済み）。completions / parallelism の調整で負荷を制御 |
-| 大きなジョブが Kueue で滞留する（starvation） | 隙間充填機能が自動で対処（実装済み、[dispatcher.md](dispatcher.md) §2.4 参照）。`GAP_FILLING_STALL_THRESHOLD_SEC` で検知閾値を調整 |
+| 大きなジョブが Kueue または per-node bin-packing プレチェックで待ち続ける（starvation） | 隙間充填機能が自動で対処（実装済み、[dispatcher.md](dispatcher.md) §2.4・§2.6.7 参照）。`GAP_FILLING_STALL_THRESHOLD_SEC` で検知閾値を調整 |
 | ResourceQuota 枠不足でジョブが DISPATCHED のまま滞留する | ResourceQuota プレチェックが自動で対処（実装済み、[dispatcher.md](dispatcher.md) §2.5 参照）。`RESOURCE_QUOTA_SYNC_INTERVAL_SEC` で同期間隔を調整 |
 | 合計 quota では収まるが個別ノードに配置できずジョブが DISPATCHED のまま滞留する | per-node bin-packing プレチェックが、ノードに収まらないジョブを dispatch せずに QUEUED に留める（実装済み、[dispatcher.md](dispatcher.md) §2.6 参照）。`NODE_BIN_PACKING_ENABLED` で有効/無効を切り替え |
 | sweep の実行中に他のジョブが枠を取り、残りのタスクが配置されない | Kueue の Topology Aware Scheduling が、並列数分の枠を sweep の終了まで確保する（[kueue.md](kueue.md) §1.4 参照） |
