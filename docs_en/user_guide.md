@@ -285,7 +285,7 @@ cjob sweep -n 10 --image your-registry/cjob-cuda:2.2.0 -- python train.py --tria
 2. The flavor's default image (set by the administrator)
 3. The same image as the Pod where you ran the command
 
-The images you can specify are limited to those the administrator allows. If you specify a disallowed image or a nonexistent tag, job submission itself succeeds but the job fails when execution starts. The reason for the failure can be checked in `last_error` of `cjob status`. If you specify a nonexistent tag, the system keeps retrying the image pull for a while, so it takes about 10 minutes (depending on the administrator's settings) for the job to become `FAILED`.
+The images you can specify are limited to those the administrator allows. If you specify a disallowed image or a nonexistent tag, job submission itself succeeds but the job fails when execution starts. The job also fails when execution starts if the specified image has no `/bin/bash`. The reason for the failure can be checked in `last_error` of `cjob status`. If you specify a nonexistent tag, the system keeps retrying the image pull for a while, so it takes about 10 minutes (depending on the administrator's settings) for the job to become `FAILED`.
 
 > **Note**: When running a job with an image different from the submitting environment, a Python virtual environment (venv) created under your home directory (`/home/jovyan`) is usable only if that image is built from the same base as the submitting environment. Flavor default images set by the administrator are chosen to satisfy this condition. When you specify an image yourself with `--image`, you may need to rebuild the venv.
 

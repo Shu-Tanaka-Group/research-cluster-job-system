@@ -69,6 +69,8 @@ A job that stays DISPATCHED beyond `WATCHER_DISPATCH_TIMEOUT_SEC` (default 1800 
 
 If "Awaiting Placement (Backoff)" is persistently non-zero, suspect a structural reason the per-node bin-packing pre-check keeps judging nodes as free (nodes occupied by non-cjob Pods, PVC node affinity, etc.; see [dispatcher.md](architecture/dispatcher.md) §2.6.5).
 
+Jobs whose containers keep failing to start (e.g. a sweep whose image has no `/bin/bash`) are not requeued; the Watcher transitions them to FAILED when `WATCHER_DISPATCH_TIMEOUT_SEC` is reached (see [watcher.md](architecture/watcher.md) §3 Step 10). If all tasks finish failing before that, or for a regular job, the job becomes FAILED at that point. In every case, the cause can be checked in `last_error` of `cjob status <job_id>`.
+
 Jobs whose image cannot be pulled are not requeued; the Watcher transitions them to FAILED (see [watcher.md](architecture/watcher.md) §3 Step 11). The cause can be checked in `last_error` of `cjob status <job_id>`. To avoid many jobs becoming FAILED during a registry failure, extend `WATCHER_IMAGE_PULL_TIMEOUT_SEC` (default 600 seconds = 10 minutes).
 
 ### 1.6 Remaining Time for RUNNING Jobs
